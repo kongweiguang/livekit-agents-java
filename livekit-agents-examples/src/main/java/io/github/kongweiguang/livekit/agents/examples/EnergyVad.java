@@ -13,9 +13,6 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -183,7 +180,7 @@ public final class EnergyVad implements Vad {
     private final class EnergyVadStream implements VadStream {
         private final CancellationToken cancellationToken;
         private final ReentrantLock stateLock = new ReentrantLock();
-        private final EventQueue events = new EventQueue(EVENT_CAPACITY);
+        private final AsyncStream.Channel<VadEvent> events = AsyncStream.channel(EVENT_CAPACITY);
         private final Deque<Duration> preRoll = new ArrayDeque<>();
         private volatile CancellationToken.Registration cancellationRegistration;
         private State state = State.SILENCE;
@@ -250,8 +247,13 @@ public final class EnergyVad implements Vad {
             if (alreadyEnded) {
                 return;
             }
-            publish(produced);
-            events.complete();
+            try {
+                publish(produced);
+                events.complete();
+            } finally {
+                // The stream owns the token registration only until input ends.
+                closeRegistration();
+            }
         }
 
         @Override
@@ -270,11 +272,16 @@ public final class EnergyVad implements Vad {
                 stateLock.unlock();
             }
             if (first) {
-                CancellationToken.Registration registration = cancellationRegistration;
-                if (registration != null) {
-                    registration.close();
-                }
-                events.abort();
+                closeRegistration();
+                events.close();
+            }
+        }
+
+        /** Releases the cancellation hook so ended or closed streams do not retain listeners. */
+        private void closeRegistration() {
+            CancellationToken.Registration registration = cancellationRegistration;
+            if (registration != null) {
+                registration.close();
             }
         }
 
@@ -341,7 +348,11 @@ public final class EnergyVad implements Vad {
                     }
                     state = State.MAYBE_SILENCE;
                     silenceDuration = frameDuration;
-                    speechDuration = speechDuration.plus(frameDuration);
+                    /*
+                     * Quiet frames are withheld from speechDuration until speech resumes; otherwise
+                     * trailing silence inflates the reported utterance duration and can trigger false
+                     * barge-in (mirrors SileroVad's trailing-silence accounting).
+                     */
                     rememberQuietFrame(frameDuration);
                     produced.add(new VadEvent(
                             VadEvent.Type.INFERENCE_DONE, elapsed, probability, speechDuration));
@@ -363,7 +374,6 @@ public final class EnergyVad implements Vad {
                         break;
                     }
                     silenceDuration = silenceDuration.plus(frameDuration);
-                    speechDuration = speechDuration.plus(frameDuration);
                     rememberQuietFrame(frameDuration);
                     produced.add(new VadEvent(
                             VadEvent.Type.INFERENCE_DONE, elapsed, probability, speechDuration));
@@ -439,7 +449,7 @@ public final class EnergyVad implements Vad {
 
         private void publish(List<VadEvent> produced) {
             for (VadEvent event : produced) {
-                events.send(event);
+                events.send(event, cancellationToken);
             }
         }
     }
@@ -457,144 +467,4 @@ public final class EnergyVad implements Vad {
         return Math.sqrt(sumSquares / samples.length);
     }
 
-    /**
-     * Bounded single-consumer event queue owned by one EnergyVad stream.
-     *
-     * <p>Uses a {@link ReentrantLock} condition so blocked producers and consumers wake on abort
-     * without pinning virtual-thread carriers.
-     */
-    private static final class EventQueue implements AsyncStream<VadEvent> {
-        private final int capacity;
-        private final Deque<VadEvent> queue;
-        private final ReentrantLock lock = new ReentrantLock();
-        private final Condition notEmpty = lock.newCondition();
-        private final Condition notFull = lock.newCondition();
-        private boolean completed;
-        private boolean aborted;
-
-        private EventQueue(int capacity) {
-            this.capacity = capacity;
-            this.queue = new ArrayDeque<>(capacity);
-        }
-
-        private void send(VadEvent event) {
-            lock.lock();
-            try {
-                while (queue.size() >= capacity && !aborted && !completed) {
-                    try {
-                        notFull.await();
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        throw new CancellationException("Interrupted while publishing VAD event");
-                    }
-                }
-                if (aborted) {
-                    throw new CancellationException("EnergyVad stream was closed");
-                }
-                if (completed) {
-                    throw new IllegalStateException("EnergyVad events are complete");
-                }
-                queue.addLast(event);
-                notEmpty.signal();
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private void complete() {
-            lock.lock();
-            try {
-                if (!aborted) {
-                    completed = true;
-                    notFull.signalAll();
-                    notEmpty.signalAll();
-                }
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private void abort() {
-            lock.lock();
-            try {
-                aborted = true;
-                queue.clear();
-                notFull.signalAll();
-                notEmpty.signalAll();
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        @Override
-        public Optional<VadEvent> next() {
-            lock.lock();
-            try {
-                while (queue.isEmpty() && !completed && !aborted) {
-                    try {
-                        notEmpty.await();
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        throw new CancellationException("Interrupted while waiting for VAD event");
-                    }
-                }
-                return pollLocked();
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        @Override
-        public Optional<VadEvent> poll(Duration timeout) {
-            Objects.requireNonNull(timeout, "timeout");
-            if (timeout.isNegative()) {
-                throw new IllegalArgumentException("timeout must not be negative");
-            }
-            long remaining = timeout.toNanos();
-            lock.lock();
-            try {
-                while (queue.isEmpty() && !completed && !aborted) {
-                    if (remaining <= 0) {
-                        return Optional.empty();
-                    }
-                    try {
-                        remaining = notEmpty.awaitNanos(remaining);
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        throw new CancellationException("Interrupted while polling VAD event");
-                    }
-                }
-                return pollLocked();
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        @Override
-        public boolean isEnded() {
-            lock.lock();
-            try {
-                return (completed || aborted) && queue.isEmpty();
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        @Override
-        public void close() {
-            abort();
-        }
-
-        private Optional<VadEvent> pollLocked() {
-            if (!queue.isEmpty()) {
-                VadEvent event = queue.removeFirst();
-                notFull.signal();
-                return Optional.of(event);
-            }
-            if (aborted) {
-                throw new CancellationException("EnergyVad stream was closed");
-            }
-            return Optional.empty();
-        }
-    }
 }

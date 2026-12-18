@@ -21,6 +21,7 @@ import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -67,9 +68,74 @@ class EnergyVadTest {
                     });
             assertThat(events.getFirst().timestamp()).isEqualTo(Duration.ZERO);
             assertThat(events.getFirst().speechDuration()).isEqualTo(Duration.ofMillis(60));
-            assertThat(events.getLast().speechDuration()).isEqualTo(Duration.ofMillis(120));
+            assertThat(events.getLast().speechDuration()).isEqualTo(Duration.ofMillis(80));
             assertThat(stream.events().isEnded()).isFalse();
         }
+    }
+
+    @Test
+    void trailingQuietFramesDoNotInflateSpeechDurationOrTriggerFalseBargeIn() {
+        EnergyVad vad = EnergyVad.builder()
+                .rmsThreshold(0.05)
+                .minSpeechDuration(Duration.ofMillis(60))
+                .minSilenceDuration(Duration.ofMillis(200))
+                .preRollFrames(2)
+                .build();
+        try (VadStream stream = vad.openStream(CancellationToken.none())) {
+            stream.pushFrame(frame(LOUD));
+            stream.pushFrame(frame(LOUD));
+            stream.pushFrame(frame(LOUD));
+            for (int index = 0; index < 5; index++) {
+                stream.pushFrame(frame(SILENT));
+            }
+
+            List<VadEvent> beforeEnd = drainAvailable(stream);
+            assertThat(beforeEnd).noneMatch(event ->
+                    event.type() == VadEvent.Type.END_OF_SPEECH);
+            assertThat(beforeEnd)
+                    .filteredOn(event -> event.type() == VadEvent.Type.INFERENCE_DONE)
+                    .allSatisfy(event -> assertThat(event.speechDuration())
+                            .as("trailing quiet frames must not extend speechDuration")
+                            .isEqualTo(Duration.ofMillis(60)));
+
+            for (int index = 0; index < 5; index++) {
+                stream.pushFrame(frame(SILENT));
+            }
+            List<VadEvent> afterEnd = drainAvailable(stream);
+            assertThat(afterEnd)
+                    .filteredOn(event -> event.type() == VadEvent.Type.END_OF_SPEECH)
+                    .singleElement()
+                    .satisfies(event -> assertThat(event.speechDuration())
+                            .isEqualTo(Duration.ofMillis(60)));
+            assertThat(afterEnd)
+                    .filteredOn(event -> event.type() == VadEvent.Type.INFERENCE_DONE)
+                    .allSatisfy(event -> assertThat(event.speechDuration())
+                            .isEqualTo(Duration.ofMillis(60)));
+        }
+    }
+
+    @Test
+    void endInputAndCloseReleaseCancellationRegistration() {
+        AtomicBoolean registrationClosed = new AtomicBoolean();
+        CancellationToken token = new CancellationToken() {
+            @Override
+            public boolean isCancelled() {
+                return false;
+            }
+
+            @Override
+            public Registration onCancel(Runnable listener) {
+                return () -> registrationClosed.set(true);
+            }
+        };
+        VadStream stream = new EnergyVad().openStream(token);
+        try {
+            stream.endInput();
+            assertThat(registrationClosed).isTrue();
+        } finally {
+            stream.close();
+        }
+        assertThat(registrationClosed).isTrue();
     }
 
     @Test

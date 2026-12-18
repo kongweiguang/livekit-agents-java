@@ -3,6 +3,11 @@
  */
 package io.github.kongweiguang.livekit.agents.examples;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.github.kongweiguang.livekit.agents.Agent;
 import io.github.kongweiguang.livekit.agents.AgentContext;
 import io.github.kongweiguang.livekit.agents.AgentSession;
@@ -14,16 +19,18 @@ import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.AgentHandoffItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
 import io.github.kongweiguang.livekit.agents.chat.ChatRole;
+import io.github.kongweiguang.livekit.agents.eou.onnx.OnnxTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
+import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Llm;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmRequest;
-import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Stt.SpeechData;
 import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Vad;
+import io.github.kongweiguang.livekit.agents.vad.silero.SileroVad;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
@@ -31,17 +38,14 @@ import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.LiveKitRtc;
 import io.github.kongweiguang.livekit.rtc.Room;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
+import java.io.IOException;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
-import java.util.ArrayDeque;
-import java.util.Deque;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
@@ -49,69 +53,164 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.ReentrantLock;
-import java.util.stream.Stream;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import okhttp3.Call;
+import okhttp3.Callback;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+import okio.BufferedSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Enterprise reference example for wiring custom HTTP ASR, streaming LLM, EOU, TTS, lifecycle
+ * Enterprise reference example for wiring custom HTTP ASR, streaming SSE LLM, EOU, TTS, lifecycle
  * hooks, and Direct Room output around {@code livekit-agents}.
  *
- * <p>The three HTTP providers use only {@link java.net.http.HttpClient}; adapt the endpoint
- * contracts to your vendor's JSON envelope without touching the session runtime. The example keeps
- * all external calls cancellable through {@link CancellationToken#onCancel(Runnable)} so barge-in
- * and session shutdown abort in-flight requests promptly.
+ * <p>All HTTP providers share one {@link OkHttpClient} and one Jackson {@link ObjectMapper}.
+ * Cancellation is cooperative and immediate: barge-in or session close invokes
+ * {@link Call#cancel()} through {@link CancellationToken#onCancel(Runnable)}, aborting an in-flight
+ * SSE response instead of waiting for its read timeout. The SSE bridge forwards deltas through the
+ * public {@link AsyncStream#channel(int)} so backpressure and abort semantics match the runtime.
+ *
+ * <p>{@link #main(String[])} uses the bundled {@link SileroVad} model, selects
+ * {@link HeuristicTurnDetector} by default, and swaps in {@link OnnxTurnDetector} when
+ * {@code EOU_MODEL_DIR} points at a local model directory. The explicit-constructor overloads keep
+ * lightweight {@link EnergyVad} wiring available for tests and custom hosts.
  */
 public final class CustomHttpAgentExample {
     private static final Logger LOGGER = LoggerFactory.getLogger(CustomHttpAgentExample.class);
+    private static final ObjectMapper JSON = new ObjectMapper();
     private static final int TTS_SAMPLE_RATE = 24_000;
     private static final int TTS_CHANNELS = 1;
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(30);
+    private static final String DEFAULT_DEV_ROOM = "http-agent-demo";
 
     private final URI asrEndpoint;
     private final URI llmEndpoint;
     private final URI ttsEndpoint;
     private final String apiKey;
     private final Vad vad;
-    private final HttpClient httpClient;
+    private final TurnDetector turnDetector;
+    private final OkHttpClient httpClient;
 
-    /** Creates the reference wiring using an explicit endpoint trio and optional bearer key. */
+    /**
+     * Creates a lightweight reference wiring with {@link EnergyVad} and
+     * {@link HeuristicTurnDetector} for tests or hosts without an ONNX model directory.
+     */
     public CustomHttpAgentExample(
             URI asrEndpoint, URI llmEndpoint, URI ttsEndpoint, String apiKey) {
-        this(asrEndpoint, llmEndpoint, ttsEndpoint, apiKey, new EnergyVad());
+        this(
+                asrEndpoint,
+                llmEndpoint,
+                ttsEndpoint,
+                apiKey,
+                new EnergyVad(),
+                new HeuristicTurnDetector());
     }
 
-    /** Creates the reference wiring with a caller-supplied VAD (for example a production plugin). */
+    /** Creates the reference wiring with a caller-supplied VAD and heuristic turn detector. */
     public CustomHttpAgentExample(
             URI asrEndpoint, URI llmEndpoint, URI ttsEndpoint, String apiKey, Vad vad) {
+        this(asrEndpoint, llmEndpoint, ttsEndpoint, apiKey, vad, new HeuristicTurnDetector());
+    }
+
+    /** Creates the reference wiring with explicit VAD and EOU providers owned by the caller. */
+    public CustomHttpAgentExample(
+            URI asrEndpoint,
+            URI llmEndpoint,
+            URI ttsEndpoint,
+            String apiKey,
+            Vad vad,
+            TurnDetector turnDetector) {
         this.asrEndpoint = Objects.requireNonNull(asrEndpoint, "asrEndpoint");
         this.llmEndpoint = Objects.requireNonNull(llmEndpoint, "llmEndpoint");
         this.ttsEndpoint = Objects.requireNonNull(ttsEndpoint, "ttsEndpoint");
         this.apiKey = apiKey == null || apiKey.isBlank() ? null : apiKey;
         this.vad = Objects.requireNonNull(vad, "vad");
-        this.httpClient = HttpClient.newBuilder()
+        this.turnDetector = Objects.requireNonNull(turnDetector, "turnDetector");
+        this.httpClient = new OkHttpClient.Builder()
                 .connectTimeout(Duration.ofSeconds(5))
+                .readTimeout(HTTP_TIMEOUT)
+                .writeTimeout(HTTP_TIMEOUT)
                 .build();
     }
 
     public static void main(String[] args) {
         try {
-            URI asr = URI.create(envOrDefault("ASR_ENDPOINT", "http://localhost:8091/transcribe"));
-            URI llm = URI.create(envOrDefault("LLM_ENDPOINT", "http://localhost:8092/chat"));
-            URI tts = URI.create(envOrDefault("TTS_ENDPOINT", "http://localhost:8093/synthesize"));
-            String room = envOrDefault("LIVEKIT_ROOM", "http-agent-demo");
-            String url = requireEnv("LIVEKIT_URL");
-            String token = requireEnv("LIVEKIT_TOKEN");
-            CustomHttpAgentExample example = new CustomHttpAgentExample(
-                    asr, llm, tts, System.getenv("HTTP_AGENT_API_KEY"));
-            example.runDirectRoom(url, token, room);
+            runMain();
         } catch (Throwable failure) {
             Throwable cause = unwrap(failure);
             LOGGER.error("Custom HTTP agent stopped: {}", cause.getMessage(), cause);
             System.exit(1);
         }
+    }
+
+    /**
+     * Loads optional ONNX resources once around the run, then closes them even when Room
+     * connection or startup fails.
+     */
+    private static void runMain() throws Exception {
+        URI asr = URI.create(envOrDefault("ASR_ENDPOINT", "http://localhost:8091/transcribe"));
+        URI llm = URI.create(envOrDefault("LLM_ENDPOINT", "http://localhost:8092/chat"));
+        URI tts = URI.create(envOrDefault("TTS_ENDPOINT", "http://localhost:8093/synthesize"));
+        Connection connection = resolveConnection(System.getenv());
+        SileroVad vad = SileroVad.load();
+        TurnDetector turnDetector = null;
+        try {
+            turnDetector = loadTurnDetector();
+            CustomHttpAgentExample example = new CustomHttpAgentExample(
+                    asr,
+                    llm,
+                    tts,
+                    System.getenv("HTTP_AGENT_API_KEY"),
+                    vad,
+                    turnDetector);
+            example.runDirectRoom(connection.url(), connection.token(), connection.room());
+        } finally {
+            try {
+                if (turnDetector instanceof AutoCloseable resource) {
+                    resource.close();
+                }
+            } finally {
+                vad.close();
+            }
+        }
+    }
+
+    /**
+     * Resolves connection settings from the environment. A supplied {@code LIVEKIT_TOKEN} carries
+     * its own room claim; otherwise {@code LIVEKIT_ROOM} (default {@code http-agent-demo}) is
+     * actually used to mint a local {@code devkey}/{@code secret} token, with optional
+     * {@code LIVEKIT_API_KEY}, {@code LIVEKIT_API_SECRET}, and {@code LIVEKIT_IDENTITY} overrides.
+     */
+    static Connection resolveConnection(Map<String, String> environment) {
+        Objects.requireNonNull(environment, "environment");
+        String url = requireEnv(environment, "LIVEKIT_URL");
+        String configuredRoom = env(environment, "LIVEKIT_ROOM");
+        String token = env(environment, "LIVEKIT_TOKEN");
+        if (token != null) {
+            return new Connection(url, token, configuredRoom, false);
+        }
+        String room = configuredRoom == null ? DEFAULT_DEV_ROOM : configuredRoom;
+        String apiKey = envOrDefault(environment, "LIVEKIT_API_KEY", "devkey");
+        String apiSecret = envOrDefault(environment, "LIVEKIT_API_SECRET", "secret");
+        String identity = envOrDefault(environment, "LIVEKIT_IDENTITY", "java-agent");
+        String devToken = DevAccessToken.generate(apiKey, apiSecret, room, identity);
+        return new Connection(url, devToken, room, true);
+    }
+
+    /** Uses the local ONNX EOU directory when configured, otherwise the zero-dependency heuristic. */
+    private static TurnDetector loadTurnDetector() throws IOException {
+        String directory = System.getenv("EOU_MODEL_DIR");
+        if (directory == null || directory.isBlank()) {
+            return new HeuristicTurnDetector();
+        }
+        return OnnxTurnDetector.fromDirectory(Path.of(directory));
     }
 
     /** Builds the EOU session options with HTTP batch ASR/TTS adapted into streaming providers. */
@@ -124,7 +223,7 @@ public final class CustomHttpAgentExample {
                 .llm(new StreamingHttpLlm(httpClient, llmEndpoint, apiKey))
                 .tts(Tts.adaptWithTokenizer(
                         new HttpBatchTts(httpClient, ttsEndpoint, apiKey)))
-                .turnDetector(new HeuristicTurnDetector())
+                .turnDetector(turnDetector)
                 .endpointing(EndpointingOptions.fixed(
                         Duration.ofMillis(350),
                         Duration.ofSeconds(2),
@@ -191,39 +290,28 @@ public final class CustomHttpAgentExample {
     public void runDirectRoom(String url, String token, String roomName) throws Exception {
         Objects.requireNonNull(url, "url");
         Objects.requireNonNull(token, "token");
-        Objects.requireNonNull(roomName, "roomName");
         Room room = new Room();
         AgentSession session = null;
         Thread shutdownHook = null;
         boolean hookAdded = false;
-        try {
-            room.connect(url, token).get(15, TimeUnit.SECONDS);
-            session = new AgentSession(sessionOptions());
-            AgentSession activeSession = session;
-            session.onEvent(CustomHttpAgentExample::logEvent);
-            shutdownHook = new Thread(() -> {
+        AtomicReference<AgentSession> sessionRef = new AtomicReference<>();
+        AtomicBoolean teardownStarted = new AtomicBoolean();
+        /*
+         * One idempotent teardown path is shared by Ctrl+C and main's finally block. The guard
+         * prevents concurrent session close, Room disconnect, native handle close, and runtime
+         * shutdown when JVM termination overlaps normal stack unwinding.
+         */
+        Runnable teardown = () -> {
+            if (!teardownStarted.compareAndSet(false, true)) {
+                return;
+            }
+            AgentSession activeSession = sessionRef.get();
+            if (activeSession != null) {
                 try {
                     activeSession.close();
                     activeSession.closed().get(3, TimeUnit.SECONDS);
                 } catch (Throwable ignored) {
-                    // Best-effort shutdown during JVM termination.
-                }
-                closeRoom(room);
-                LiveKitRtc.shutdown();
-            }, "custom-http-agent-shutdown");
-            Runtime.getRuntime().addShutdownHook(shutdownHook);
-            hookAdded = true;
-            session.start(agent(), room).get(15, TimeUnit.SECONDS);
-            System.out.println("Custom HTTP agent connected to room " + roomName
-                    + " — press Ctrl+C to stop.");
-            session.closed().join();
-        } finally {
-            if (session != null) {
-                try {
-                    session.close();
-                    session.closed().get(3, TimeUnit.SECONDS);
-                } catch (Throwable ignored) {
-                    // Best-effort cleanup after a failed run.
+                    // Best-effort cleanup after a failed run or during JVM termination.
                 }
             }
             try {
@@ -231,10 +319,28 @@ public final class CustomHttpAgentExample {
                     room.disconnect().get(3, TimeUnit.SECONDS);
                 }
             } catch (Throwable ignored) {
-                // The room may already be disconnected.
+                // The room may already be disconnected or this is JVM termination.
             }
             closeRoom(room);
             LiveKitRtc.shutdown();
+        };
+        try {
+            room.connect(url, token).get(15, TimeUnit.SECONDS);
+            session = new AgentSession(sessionOptions());
+            sessionRef.set(session);
+            session.onEvent(CustomHttpAgentExample::logEvent);
+            shutdownHook = new Thread(teardown, "custom-http-agent-shutdown");
+            Runtime.getRuntime().addShutdownHook(shutdownHook);
+            hookAdded = true;
+            session.start(agent(), room).get(15, TimeUnit.SECONDS);
+            String destination = roomName == null || roomName.isBlank()
+                    ? ""
+                    : " to room " + roomName;
+            System.out.println("Custom HTTP agent connected" + destination
+                    + " — press Ctrl+C to stop.");
+            session.closed().join();
+        } finally {
+            teardown.run();
             if (hookAdded) {
                 try {
                     Runtime.getRuntime().removeShutdownHook(shutdownHook);
@@ -274,13 +380,61 @@ public final class CustomHttpAgentExample {
         }
     }
 
+    /** Reads a successful OkHttp response body while the response is still open. */
+    @FunctionalInterface
+    private interface ResponseReader<T> {
+        T read(Response response) throws IOException;
+    }
+
+    /**
+     * Executes one OkHttp call asynchronously. Cancellation cancels the call itself and completes
+     * the future with cancellation so a blocked socket read cannot hold a virtual thread.
+     */
+    private static <T> CompletableFuture<T> executeAsync(
+            OkHttpClient client,
+            Request request,
+            CancellationToken cancellationToken,
+            ResponseReader<T> reader) {
+        cancellationToken.throwIfCancelled();
+        CompletableFuture<T> result = new CompletableFuture<>();
+        Call call = client.newCall(request);
+        CancellationToken.Registration registration = cancellationToken.onCancel(() -> {
+            call.cancel();
+            result.completeExceptionally(new CancellationException("HTTP request cancelled"));
+        });
+        call.enqueue(new Callback() {
+            @Override
+            public void onFailure(Call call, IOException failure) {
+                registration.close();
+                result.completeExceptionally(asCompletion(failure, cancellationToken));
+            }
+
+            @Override
+            public void onResponse(Call call, Response response) {
+                try (response) {
+                    if (!response.isSuccessful()) {
+                        result.completeExceptionally(
+                                new IllegalStateException("HTTP " + response.code()));
+                        return;
+                    }
+                    result.complete(reader.read(response));
+                } catch (Throwable failure) {
+                    result.completeExceptionally(asCompletion(failure, cancellationToken));
+                } finally {
+                    registration.close();
+                }
+            }
+        });
+        return result;
+    }
+
     /** Batch HTTP ASR: raw PCM16LE request body in, plain-text transcript out. */
     private static final class HttpBatchStt implements Stt.BatchStt {
-        private final HttpClient httpClient;
+        private final OkHttpClient httpClient;
         private final URI endpoint;
         private final String apiKey;
 
-        private HttpBatchStt(HttpClient httpClient, URI endpoint, String apiKey) {
+        private HttpBatchStt(OkHttpClient httpClient, URI endpoint, String apiKey) {
             this.httpClient = httpClient;
             this.endpoint = endpoint;
             this.apiKey = apiKey;
@@ -293,8 +447,8 @@ public final class CustomHttpAgentExample {
             Objects.requireNonNull(audio, "audio");
             Objects.requireNonNull(options, "options");
             byte[] pcm16le = toPcm16Le(audio.pcm16());
-            HttpRequest.Builder builder = HttpRequest.newBuilder(endpoint)
-                    .timeout(HTTP_TIMEOUT)
+            Request.Builder builder = new Request.Builder()
+                    .url(endpoint.toString())
                     .header("Content-Type", "application/octet-stream")
                     .header("Accept", "text/plain")
                     .header("X-Audio-Sample-Rate", Integer.toString(audio.sampleRate()))
@@ -303,23 +457,13 @@ public final class CustomHttpAgentExample {
             if (apiKey != null) {
                 builder.header("Authorization", "Bearer " + apiKey);
             }
-            CompletableFuture<HttpResponse<String>> response =
-                    httpClient.sendAsync(
-                            builder.POST(HttpRequest.BodyPublishers.ofByteArray(pcm16le))
-                                    .build(),
-                            HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            CancellationToken.Registration registration =
-                    cancellationToken.onCancel(() -> response.cancel(true));
-            return response.handle((httpResponse, failure) -> {
-                registration.close();
-                if (failure != null) {
-                    throw asCompletion(failure, cancellationToken);
-                }
-                if (httpResponse.statusCode() < 200 || httpResponse.statusCode() >= 300) {
-                    throw new CompletionException(new IllegalStateException(
-                            "ASR HTTP " + httpResponse.statusCode()));
-                }
-                String text = httpResponse.body() == null ? "" : httpResponse.body().strip();
+            Request request = builder
+                    .post(RequestBody.create(
+                            pcm16le, MediaType.get("application/octet-stream")))
+                    .build();
+            return executeAsync(httpClient, request, cancellationToken, response -> {
+                ResponseBody body = response.body();
+                String text = body == null ? "" : body.string().strip();
                 return new SpeechData(text, 0.9);
             });
         }
@@ -327,11 +471,11 @@ public final class CustomHttpAgentExample {
 
     /** Batch HTTP TTS: UTF-8 text request body in, raw PCM16LE mono audio out. */
     private static final class HttpBatchTts implements Tts.BatchTts {
-        private final HttpClient httpClient;
+        private final OkHttpClient httpClient;
         private final URI endpoint;
         private final String apiKey;
 
-        private HttpBatchTts(HttpClient httpClient, URI endpoint, String apiKey) {
+        private HttpBatchTts(OkHttpClient httpClient, URI endpoint, String apiKey) {
             this.httpClient = httpClient;
             this.endpoint = endpoint;
             this.apiKey = apiKey;
@@ -343,8 +487,8 @@ public final class CustomHttpAgentExample {
             cancellationToken.throwIfCancelled();
             Objects.requireNonNull(text, "text");
             Objects.requireNonNull(options, "options");
-            HttpRequest.Builder builder = HttpRequest.newBuilder(endpoint)
-                    .timeout(HTTP_TIMEOUT)
+            Request.Builder builder = new Request.Builder()
+                    .url(endpoint.toString())
                     .header("Content-Type", "text/plain; charset=utf-8")
                     .header("Accept", "application/octet-stream")
                     .header("X-Language", options.language())
@@ -352,29 +496,18 @@ public final class CustomHttpAgentExample {
             if (apiKey != null) {
                 builder.header("Authorization", "Bearer " + apiKey);
             }
-            CompletableFuture<HttpResponse<byte[]>> response =
-                    httpClient.sendAsync(
-                            builder.POST(HttpRequest.BodyPublishers.ofString(
-                                    text, StandardCharsets.UTF_8)).build(),
-                            HttpResponse.BodyHandlers.ofByteArray());
-            CancellationToken.Registration registration =
-                    cancellationToken.onCancel(() -> response.cancel(true));
-            return response.handle((httpResponse, failure) -> {
-                registration.close();
-                if (failure != null) {
-                    throw asCompletion(failure, cancellationToken);
-                }
-                if (httpResponse.statusCode() < 200 || httpResponse.statusCode() >= 300) {
-                    throw new CompletionException(new IllegalStateException(
-                            "TTS HTTP " + httpResponse.statusCode()));
-                }
-                byte[] body = httpResponse.body();
-                if (body == null || body.length == 0) {
-                    throw new CompletionException(new IllegalStateException(
-                            "TTS returned no audio"));
+            Request request = builder
+                    .post(RequestBody.create(
+                            text, MediaType.get("text/plain; charset=utf-8")))
+                    .build();
+            return executeAsync(httpClient, request, cancellationToken, response -> {
+                ResponseBody body = response.body();
+                byte[] bytes = body == null ? new byte[0] : body.bytes();
+                if (bytes.length == 0) {
+                    throw new IllegalStateException("TTS returned no audio");
                 }
                 return AudioFrame.fromPcm16(
-                        fromPcm16Le(body), sampleRate(), numChannels());
+                        fromPcm16Le(bytes), sampleRate(), numChannels());
             });
         }
 
@@ -392,13 +525,17 @@ public final class CustomHttpAgentExample {
     /**
      * Streaming HTTP LLM that reads Server-Sent Events where each {@code data:} payload is a text
      * delta (adapt JSON envelope decoding inside {@link #decodeDelta(String)} for your vendor).
+     *
+     * <p>The reader runs on a virtual thread and pushes into a bounded
+     * {@link AsyncStream.Channel}; the cancellation token cancels the OkHttp {@link Call} directly
+     * so barge-in unblocks an idle SSE read immediately.
      */
     private static final class StreamingHttpLlm implements Llm {
-        private final HttpClient httpClient;
+        private final OkHttpClient httpClient;
         private final URI endpoint;
         private final String apiKey;
 
-        private StreamingHttpLlm(HttpClient httpClient, URI endpoint, String apiKey) {
+        private StreamingHttpLlm(OkHttpClient httpClient, URI endpoint, String apiKey) {
             this.httpClient = httpClient;
             this.endpoint = endpoint;
             this.apiKey = apiKey;
@@ -409,47 +546,91 @@ public final class CustomHttpAgentExample {
                 LlmRequest request, CancellationToken cancellationToken) {
             cancellationToken.throwIfCancelled();
             Objects.requireNonNull(request, "request");
-            HttpRequest.Builder builder = HttpRequest.newBuilder(endpoint)
-                    .timeout(HTTP_TIMEOUT)
-                    .header("Content-Type", "application/json")
+            Request.Builder builder = new Request.Builder()
+                    .url(endpoint.toString())
+                    .header("Content-Type", "application/json; charset=utf-8")
                     .header("Accept", "text/event-stream")
-                    .POST(HttpRequest.BodyPublishers.ofString(
-                            requestJson(request), StandardCharsets.UTF_8));
+                    .post(RequestBody.create(
+                            requestJson(request),
+                            MediaType.get("application/json; charset=utf-8")));
             if (apiKey != null) {
                 builder.header("Authorization", "Bearer " + apiKey);
             }
-            BoundedChunkStream stream = new BoundedChunkStream(cancellationToken);
-            CompletableFuture<HttpResponse<Stream<String>>> responseFuture =
-                    httpClient.sendAsync(
-                            builder.build(), HttpResponse.BodyHandlers.ofLines());
-            stream.attach(responseFuture);
+            Request httpRequest = builder.build();
+            AsyncStream.Channel<LlmChunk> channel = AsyncStream.channel(64);
+            Call call = httpClient.newCall(httpRequest);
+            /*
+             * Cancelling the token cancels the socket call; the reader observes the IOException,
+             * closes the channel, and wakes the pipeline even while the server holds SSE open.
+             */
+            CancellationToken.Registration registration =
+                    cancellationToken.onCancel(call::cancel);
             Thread.ofVirtual().name("custom-http-llm").start(() -> {
                 try {
-                    HttpResponse<Stream<String>> response = responseFuture.get();
-                    if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                        stream.fail(new IllegalStateException(
-                                "LLM HTTP " + response.statusCode()));
+                    if (cancellationToken.isCancelled()) {
+                        channel.close();
                         return;
                     }
-                    try (Stream<String> lines = response.body()) {
-                        lines.forEach(line -> {
+                    try (Response response = call.execute()) {
+                        if (!response.isSuccessful()) {
+                            channel.fail(new IllegalStateException(
+                                    "LLM HTTP " + response.code()));
+                            return;
+                        }
+                        ResponseBody body = response.body();
+                        if (body == null) {
+                            channel.complete();
+                            return;
+                        }
+                        BufferedSource source = body.source();
+                        String line;
+                        while ((line = source.readUtf8Line()) != null) {
                             cancellationToken.throwIfCancelled();
                             String delta = decodeDelta(line);
                             if (!delta.isEmpty()) {
-                                stream.emit(LlmChunk.text(delta));
+                                channel.send(LlmChunk.text(delta), cancellationToken);
                             }
-                        });
+                        }
                     }
-                    stream.complete();
+                    channel.complete();
                 } catch (CancellationException cancelled) {
-                    stream.close();
+                    channel.close();
                 } catch (Throwable failure) {
-                    stream.fail(unwrap(failure));
+                    if (cancellationToken.isCancelled()) {
+                        channel.close();
+                    } else {
+                        channel.fail(unwrap(failure));
+                    }
+                } finally {
+                    registration.close();
                 }
             });
-            return stream;
+            return new AsyncStream<>() {
+                @Override
+                public Optional<LlmChunk> next() {
+                    return channel.next();
+                }
+
+                @Override
+                public Optional<LlmChunk> poll(Duration timeout) {
+                    return channel.poll(timeout);
+                }
+
+                @Override
+                public boolean isEnded() {
+                    return channel.isEnded();
+                }
+
+                @Override
+                public void close() {
+                    registration.close();
+                    call.cancel();
+                    channel.close();
+                }
+            };
         }
 
+        /** Decodes one SSE line; custom vendors can adapt this method to their JSON envelope. */
         private static String decodeDelta(String line) {
             String trimmed = line.strip();
             if (trimmed.isEmpty() || trimmed.startsWith(":")) {
@@ -461,214 +642,45 @@ public final class CustomHttpAgentExample {
             if (data.isEmpty() || "[DONE]".equals(data)) {
                 return "";
             }
-            if (data.startsWith("{")) {
-                String delta = extractJsonStringField(data, "delta");
-                if (delta == null) {
-                    delta = extractJsonStringField(data, "content");
-                }
-                if (delta == null) {
-                    delta = extractJsonStringField(data, "text");
-                }
-                return delta == null ? "" : delta;
+            if (!data.startsWith("{")) {
+                return data;
             }
-            return data;
+            try {
+                JsonNode node = JSON.readTree(data);
+                for (String field : List.of("delta", "content", "text")) {
+                    JsonNode value = node.get(field);
+                    if (value != null && value.isTextual()) {
+                        return value.textValue();
+                    }
+                }
+                return "";
+            } catch (JsonProcessingException failure) {
+                throw new IllegalStateException("Malformed SSE JSON payload: " + data, failure);
+            }
         }
     }
 
-    /** Bounded single-consumer stream fed by a virtual-thread SSE reader. */
-    private static final class BoundedChunkStream implements AsyncStream<LlmChunk> {
-        private static final int CAPACITY = 64;
-
-        private final CancellationToken cancellationToken;
-        private final ReentrantLock lock = new ReentrantLock();
-        private final Condition notEmpty = lock.newCondition();
-        private final Condition notFull = lock.newCondition();
-        private final Deque<LlmChunk> queue = new ArrayDeque<>(CAPACITY);
-        private volatile CancellationToken.Registration registration;
-        private volatile CompletableFuture<?> responseFuture;
-        private Throwable failure;
-        private boolean completed;
-        private boolean closed;
-
-        private BoundedChunkStream(CancellationToken cancellationToken) {
-            this.cancellationToken = cancellationToken;
-            this.registration = cancellationToken.onCancel(this::close);
-        }
-
-        private void attach(CompletableFuture<?> future) {
-            this.responseFuture = future;
-            if (closed) {
-                future.cancel(true);
-            }
-        }
-
-        private void emit(LlmChunk chunk) {
-            lock.lock();
-            try {
-                while (queue.size() >= CAPACITY && !completed && !closed) {
-                    try {
-                        notFull.await();
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    }
-                }
-                if (closed || completed) {
-                    return;
-                }
-                queue.addLast(chunk);
-                notEmpty.signal();
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private void complete() {
-            lock.lock();
-            try {
-                if (!closed) {
-                    completed = true;
-                    notEmpty.signalAll();
-                    notFull.signalAll();
-                }
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private void fail(Throwable cause) {
-            lock.lock();
-            try {
-                if (!closed && failure == null) {
-                    failure = cause;
-                    completed = true;
-                    notEmpty.signalAll();
-                    notFull.signalAll();
-                }
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        @Override
-        public Optional<LlmChunk> next() {
-            lock.lock();
-            try {
-                while (queue.isEmpty() && !completed && !closed) {
-                    try {
-                        notEmpty.await();
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        throw new CancellationException("Interrupted waiting for LLM chunk");
-                    }
-                }
-                return drainLocked();
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        @Override
-        public Optional<LlmChunk> poll(Duration timeout) {
-            Objects.requireNonNull(timeout, "timeout");
-            if (timeout.isNegative()) {
-                throw new IllegalArgumentException("timeout must not be negative");
-            }
-            long remaining = timeout.toNanos();
-            lock.lock();
-            try {
-                while (queue.isEmpty() && !completed && !closed) {
-                    if (remaining <= 0) {
-                        return Optional.empty();
-                    }
-                    try {
-                        remaining = notEmpty.awaitNanos(remaining);
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                        throw new CancellationException("Interrupted polling LLM chunk");
-                    }
-                }
-                return drainLocked();
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        @Override
-        public boolean isEnded() {
-            lock.lock();
-            try {
-                return queue.isEmpty() && (completed || closed);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        @Override
-        public void close() {
-            CompletableFuture<?> future;
-            lock.lock();
-            try {
-                if (closed) {
-                    return;
-                }
-                closed = true;
-                queue.clear();
-                notEmpty.signalAll();
-                notFull.signalAll();
-                future = responseFuture;
-            } finally {
-                lock.unlock();
-            }
-            CancellationToken.Registration current = registration;
-            if (current != null) {
-                current.close();
-            }
-            if (future != null) {
-                future.cancel(true);
-            }
-        }
-
-        private Optional<LlmChunk> drainLocked() {
-            if (!queue.isEmpty()) {
-                LlmChunk chunk = queue.removeFirst();
-                notFull.signal();
-                return Optional.of(chunk);
-            }
-            if (failure != null) {
-                Throwable cause = failure;
-                failure = null;
-                throw new CompletionException(cause);
-            }
-            if (closed) {
-                throw new CancellationException("LLM stream closed");
-            }
-            return Optional.empty();
-        }
-    }
-
+    /** Serializes the conversation with Jackson so control characters and quotes stay valid JSON. */
     private static String requestJson(LlmRequest request) {
-        StringBuilder json = new StringBuilder(512);
-        json.append("{\"messages\":[");
-        boolean first = true;
+        ObjectNode root = JSON.createObjectNode();
+        ArrayNode messages = root.putArray("messages");
         for (ChatItem item : request.chatContext().items()) {
-            if (!first) {
-                json.append(',');
-            }
-            first = false;
             if (item instanceof ChatMessage message) {
-                json.append("{\"role\":\"").append(roleName(message.role()))
-                        .append("\",\"content\":\"")
-                        .append(jsonEscape(message.content()))
-                        .append("\"}");
+                ObjectNode node = messages.addObject();
+                node.put("role", roleName(message.role()));
+                node.put("content", message.content());
             } else if (item instanceof AgentHandoffItem handoff) {
-                json.append("{\"role\":\"system\",\"content\":\"handoff ")
-                        .append(jsonEscape(handoff.fromAgentId())).append(" -> ")
-                        .append(jsonEscape(handoff.toAgentId())).append("\"}");
+                ObjectNode node = messages.addObject();
+                node.put("role", "system");
+                node.put("content", "handoff " + handoff.fromAgentId()
+                        + " -> " + handoff.toAgentId());
             }
         }
-        json.append("]}");
-        return json.toString();
+        try {
+            return JSON.writeValueAsString(root);
+        } catch (JsonProcessingException failure) {
+            throw new IllegalStateException("Failed to serialize LLM request", failure);
+        }
     }
 
     private static String roleName(ChatRole role) {
@@ -678,67 +690,6 @@ public final class CustomHttpAgentExample {
             case USER -> "user";
             case ASSISTANT -> "assistant";
         };
-    }
-
-    private static String jsonEscape(String value) {
-        StringBuilder escaped = new StringBuilder(value.length() + 8);
-        for (int index = 0; index < value.length(); index++) {
-            char c = value.charAt(index);
-            switch (c) {
-                case '"' -> escaped.append("\\\"");
-                case '\\' -> escaped.append("\\\\");
-                case '\n' -> escaped.append("\\n");
-                case '\r' -> escaped.append("\\r");
-                case '\t' -> escaped.append("\\t");
-                default -> escaped.append(c);
-            }
-        }
-        return escaped.toString();
-    }
-
-    private static String extractJsonStringField(String json, String field) {
-        String needle = "\"" + field + "\"";
-        int index = json.indexOf(needle);
-        if (index < 0) {
-            return null;
-        }
-        int cursor = index + needle.length();
-        while (cursor < json.length() && Character.isWhitespace(json.charAt(cursor))) {
-            cursor++;
-        }
-        if (cursor >= json.length() || json.charAt(cursor) != ':') {
-            return null;
-        }
-        cursor++;
-        while (cursor < json.length() && Character.isWhitespace(json.charAt(cursor))) {
-            cursor++;
-        }
-        if (cursor >= json.length() || json.charAt(cursor) != '"') {
-            return null;
-        }
-        cursor++;
-        StringBuilder value = new StringBuilder();
-        while (cursor < json.length()) {
-            char c = json.charAt(cursor++);
-            if (c == '"') {
-                return value.toString();
-            }
-            if (c == '\\' && cursor < json.length()) {
-                char escaped = json.charAt(cursor++);
-                switch (escaped) {
-                    case 'n' -> value.append('\n');
-                    case 'r' -> value.append('\r');
-                    case 't' -> value.append('\t');
-                    case '"' -> value.append('"');
-                    case '\\' -> value.append('\\');
-                    case '/' -> value.append('/');
-                    default -> value.append(escaped);
-                }
-            } else {
-                value.append(c);
-            }
-        }
-        return null;
     }
 
     private static byte[] toPcm16Le(short[] samples) {
@@ -785,15 +736,32 @@ public final class CustomHttpAgentExample {
     }
 
     private static String envOrDefault(String name, String fallback) {
-        String value = System.getenv(name);
-        return value == null || value.isBlank() ? fallback : value;
+        return envOrDefault(System.getenv(), name, fallback);
     }
 
-    private static String requireEnv(String name) {
-        String value = System.getenv(name);
-        if (value == null || value.isBlank()) {
+    private static String envOrDefault(
+            Map<String, String> environment, String name, String fallback) {
+        String value = env(environment, name);
+        return value == null ? fallback : value;
+    }
+
+    private static String requireEnv(Map<String, String> environment, String name) {
+        String value = env(environment, name);
+        if (value == null) {
             throw new IllegalArgumentException(name + " must be set");
         }
         return value;
+    }
+
+    private static String env(Map<String, String> environment, String name) {
+        String value = environment.get(name);
+        return value == null || value.isBlank() ? null : value;
+    }
+
+    /**
+     * Resolved connection settings; {@code room} is null when a caller-supplied token is used
+     * without an explicit {@code LIVEKIT_ROOM} label.
+     */
+    record Connection(String url, String token, String room, boolean devToken) {
     }
 }

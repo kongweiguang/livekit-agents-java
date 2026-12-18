@@ -7,22 +7,41 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpHandler;
+import com.sun.net.httpserver.HttpServer;
 import io.github.kongweiguang.livekit.agents.Agent;
 import io.github.kongweiguang.livekit.agents.AgentContext;
 import io.github.kongweiguang.livekit.agents.AgentSession;
 import io.github.kongweiguang.livekit.agents.AgentState;
 import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.SessionOptions;
+import io.github.kongweiguang.livekit.agents.SpeechHandle;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
+import io.github.kongweiguang.livekit.agents.chat.ChatRole;
+import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
+import io.github.kongweiguang.livekit.agents.model.Llm;
+import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
+import io.github.kongweiguang.livekit.agents.model.Llm.LlmRequest;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.model.Tts.SynthesizedAudio;
 import io.github.kongweiguang.livekit.agents.model.Tts.TimedText;
 import io.github.kongweiguang.livekit.agents.model.Tts.TtsEvent;
+import io.github.kongweiguang.livekit.agents.model.Vad;
+import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent;
+import io.github.kongweiguang.livekit.agents.model.Vad.VadStream;
+import io.github.kongweiguang.livekit.agents.vad.silero.SileroVad;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
+import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -33,11 +52,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -45,6 +70,35 @@ import org.junit.jupiter.api.Timeout;
 class ExamplesSmokeTest {
     private static final Pattern NBF = Pattern.compile("\"nbf\":(\\d+)");
     private static final Pattern EXP = Pattern.compile("\"exp\":(\\d+)");
+
+    private HttpServer server;
+    private ExecutorService serverExecutor;
+
+    @AfterEach
+    void stopServer() {
+        if (server != null) {
+            server.stop(0);
+            server = null;
+        }
+        if (serverExecutor != null) {
+            serverExecutor.shutdownNow();
+            serverExecutor = null;
+        }
+    }
+
+    /** Starts a loopback-only JDK server so example HTTP tests never touch external networks. */
+    private void startServer(HttpHandler handler) throws IOException {
+        server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
+        serverExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        server.setExecutor(serverExecutor);
+        server.createContext("/", handler);
+        server.start();
+    }
+
+    private String serverUrl() {
+        return "http://127.0.0.1:" + server.getAddress().getPort();
+    }
 
     @Test
     void devAccessTokenHasValidStructureSignatureAndClaims() throws Exception {
@@ -291,6 +345,210 @@ class ExamplesSmokeTest {
     }
 
     @Test
+    void customHttpExampleStreamsOkHttpSseAndUsesJacksonForRequestJson() throws Exception {
+        AtomicReference<String> requestBody = new AtomicReference<>();
+        startServer(exchange -> {
+            requestBody.set(new String(
+                    exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(("data: {\"delta\":\"Hel\"}\n\n"
+                        + ": keepalive\n"
+                        + "data: {\"content\":\"lo\"}\n\n"
+                        + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8));
+                output.flush();
+            }
+        });
+        CustomHttpAgentExample example = new CustomHttpAgentExample(
+                URI.create(serverUrl() + "/asr"),
+                URI.create(serverUrl() + "/chat"),
+                URI.create(serverUrl() + "/tts"),
+                null);
+        Llm llm = example.sessionOptions().llm().orElseThrow();
+        String textWithControlCharacters = "line1\nline2\u0001\"quoted\"";
+        ChatContext context = ChatContext.of(List.of(ChatMessage.user(textWithControlCharacters)));
+        List<String> deltas = new ArrayList<>();
+        try (AsyncStream<LlmChunk> stream = llm.chat(new LlmRequest(context))) {
+            Optional<LlmChunk> next;
+            while ((next = stream.next()).isPresent()) {
+                deltas.add(next.get().text());
+            }
+        }
+
+        assertThat(String.join("", deltas)).isEqualTo("Hello");
+        JsonNode requestJson = new ObjectMapper().readTree(requestBody.get());
+        assertThat(requestJson.get("messages").get(0).get("role").textValue())
+                .isEqualTo("user");
+        assertThat(requestJson.get("messages").get(0).get("content").textValue())
+                .isEqualTo(textWithControlCharacters);
+    }
+
+    @Test
+    void customHttpSseCancellationCancelsTheActiveOkHttpCallImmediately() throws Exception {
+        CountDownLatch releaseServer = new CountDownLatch(1);
+        startServer(exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write("data: {\"delta\":\"first\"}\n\n"
+                        .getBytes(StandardCharsets.UTF_8));
+                output.flush();
+                releaseServer.await(5, TimeUnit.SECONDS);
+                try {
+                    output.write("data: {\"delta\":\"second\"}\n\n"
+                            .getBytes(StandardCharsets.UTF_8));
+                    output.flush();
+                } catch (IOException ignored) {
+                    // Expected when Call.cancel() closes the client socket.
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        CustomHttpAgentExample example = new CustomHttpAgentExample(
+                URI.create(serverUrl() + "/asr"),
+                URI.create(serverUrl() + "/chat"),
+                URI.create(serverUrl() + "/tts"),
+                null);
+        Llm llm = example.sessionOptions().llm().orElseThrow();
+        CancellationToken.Source source = CancellationToken.source();
+        ChatContext context = ChatContext.of(List.of(ChatMessage.user("hi")));
+        AsyncStream<LlmChunk> stream = llm.chat(
+                new LlmRequest(context, source.token()), source.token());
+        try {
+            Optional<LlmChunk> first = stream.poll(Duration.ofSeconds(2));
+            assertThat(first).isPresent();
+            assertThat(first.orElseThrow().text()).isEqualTo("first");
+            long started = System.nanoTime();
+            source.cancel();
+            CompletableFuture<String> terminal = new CompletableFuture<>();
+            Thread.ofVirtual().name("sse-cancellation-observer").start(() -> {
+                try {
+                    Optional<LlmChunk> next = stream.next();
+                    terminal.complete(next.map(LlmChunk::text).orElse("<ended>"));
+                } catch (CancellationException cancelled) {
+                    terminal.complete("<cancelled>");
+                } catch (Throwable failure) {
+                    terminal.completeExceptionally(failure);
+                }
+            });
+
+            assertThat(terminal.get(2, TimeUnit.SECONDS)).isEqualTo("<cancelled>");
+            assertThat(Duration.ofNanos(System.nanoTime() - started))
+                    .isLessThan(Duration.ofSeconds(2));
+        } finally {
+            stream.close();
+            source.cancel();
+            releaseServer.countDown();
+        }
+    }
+
+    @Test
+    void customHttpConnectionUsesLiveKitRoomWhenMintingDevTokens() {
+        CustomHttpAgentExample.Connection dev = CustomHttpAgentExample.resolveConnection(Map.of(
+                "LIVEKIT_URL", "ws://localhost:7880",
+                "LIVEKIT_ROOM", "custom-http-room"));
+        assertThat(dev.devToken()).isTrue();
+        assertThat(dev.room()).isEqualTo("custom-http-room");
+        String devPayload = payload(dev.token().split("\\."));
+        assertThat(devPayload)
+                .contains("\"room\":\"custom-http-room\"")
+                .contains("\"sub\":\"java-agent\"");
+
+        CustomHttpAgentExample.Connection supplied = CustomHttpAgentExample.resolveConnection(
+                Map.of(
+                        "LIVEKIT_URL", "wss://example.livekit.cloud",
+                        "LIVEKIT_TOKEN", "token-from-env",
+                        "LIVEKIT_ROOM", "label-only"));
+        assertThat(supplied.devToken()).isFalse();
+        assertThat(supplied.token()).isEqualTo("token-from-env");
+        assertThat(supplied.room()).isEqualTo("label-only");
+        assertThat(CustomHttpAgentExample.resolveConnection(Map.of(
+                "LIVEKIT_URL", "ws://localhost:7880",
+                "LIVEKIT_TOKEN", "token-from-env")).room()).isNull();
+    }
+
+    @Test
+    void agentScopeBridgeStreamsExternalTokensAndVoiceControlsThroughSession() throws Exception {
+        AgentScopeBridgeExample.ExternalAgent externalAgent = (chatContext, token) -> {
+            AsyncStream.Channel<String> out = AsyncStream.channel(8);
+            Thread.ofVirtual().name("test-external-agent").start(() -> {
+                try {
+                    out.send("Hello ", token);
+                    out.send("from AgentScope.", token);
+                    out.complete();
+                } catch (Throwable failure) {
+                    if (token.isCancelled()) {
+                        out.close();
+                    } else {
+                        out.fail(failure);
+                    }
+                }
+            });
+            return out;
+        };
+        try (AgentScopeBridgeExample example = new AgentScopeBridgeExample(externalAgent)) {
+            SessionOptions options = example.sessionOptions();
+            assertThat(options.turnMode()).isEqualTo(TurnMode.EOU);
+            assertThat(options.vad().orElseThrow()).isInstanceOf(SileroVad.class);
+            assertThat(options.turnDetector().orElseThrow())
+                    .isInstanceOf(HeuristicTurnDetector.class);
+            AgentScopeBridgeExample.VoiceControls controls =
+                    new AgentScopeBridgeExample.VoiceControls();
+            AgentSession session = new AgentSession(options);
+            try {
+                session.start(Agent.builder().id("bridge-test").build(), null, null, null)
+                        .get(5, TimeUnit.SECONDS);
+                controls.attach(session);
+
+                SpeechHandle reply = session.generateReply("hi");
+                reply.awaitDone().get(5, TimeUnit.SECONDS);
+                reply.awaitPlayout().get(5, TimeUnit.SECONDS);
+                assertThat(assistantTexts(session.chatContext()))
+                        .contains("Hello from AgentScope.");
+
+                SpeechHandle announcement = controls.say(
+                        AgentScopeBridgeExample.streamTokens(List.of("progress ", "update")));
+                announcement.awaitDone().get(5, TimeUnit.SECONDS);
+                assertThat(assistantTexts(session.chatContext())).contains("progress update");
+
+                controls.interrupt().get(5, TimeUnit.SECONDS);
+                controls.close();
+                session.closed().get(5, TimeUnit.SECONDS);
+                assertThat(session.state()).isEqualTo(AgentState.CLOSED);
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    @Test
+    void agentScopeExampleWiresSileroVadAndHeuristicTurnDetector() throws Exception {
+        try (AgentScopeBridgeExample example = new AgentScopeBridgeExample(
+                (chatContext, token) -> AsyncStream.of(List.of("ok")))) {
+            SessionOptions options = example.sessionOptions();
+            Vad vad = options.vad().orElseThrow();
+            assertThat(vad).isInstanceOf(SileroVad.class);
+            assertThat(options.turnDetector().orElseThrow())
+                    .isInstanceOf(HeuristicTurnDetector.class);
+            try (VadStream stream = vad.openStream(CancellationToken.none())) {
+                stream.pushFrame(AudioFrame.create(16_000, 1, 1_024));
+                stream.endInput();
+                List<VadEvent> events = new ArrayList<>();
+                Optional<VadEvent> next;
+                while ((next = stream.events().next()).isPresent()) {
+                    events.add(next.get());
+                }
+                assertThat(stream.events().isEnded()).isTrue();
+                assertThat(events).noneMatch(event ->
+                        event.type() == VadEvent.Type.START_OF_SPEECH
+                                || event.type() == VadEvent.Type.END_OF_SPEECH);
+            }
+        }
+    }
+
+    @Test
     void heuristicTurnDetectorPrefersPunctuationAndHonorsCancellation() {
         HeuristicTurnDetector detector = new HeuristicTurnDetector();
         ChatContext incomplete = ChatContext.of(List.of(
@@ -311,6 +569,15 @@ class ExamplesSmokeTest {
         assertThatThrownBy(() -> detector.predictEndOfTurn(
                 complete, "en", source.token()))
                 .isInstanceOf(CancellationException.class);
+    }
+
+    private static List<String> assistantTexts(ChatContext context) {
+        return context.items().stream()
+                .filter(ChatMessage.class::isInstance)
+                .map(ChatMessage.class::cast)
+                .filter(message -> message.role() == ChatRole.ASSISTANT)
+                .map(ChatMessage::content)
+                .toList();
     }
 
     private static String header(String[] parts) {

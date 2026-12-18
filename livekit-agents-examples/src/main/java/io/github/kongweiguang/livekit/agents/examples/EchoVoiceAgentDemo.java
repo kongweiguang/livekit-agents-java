@@ -33,6 +33,8 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -258,41 +260,24 @@ public final class EchoVoiceAgentDemo {
         AgentSession session = null;
         Thread shutdownHook = null;
         boolean hookAdded = false;
-        try {
-            room.connect(options.url(), options.token()).get(15, TimeUnit.SECONDS);
-            session = new AgentSession(buildSessionOptions());
-            AgentSession activeSession = session;
-            session.onEvent(EchoVoiceAgentDemo::logEvent);
-            shutdownHook = new Thread(() -> {
+        AtomicReference<AgentSession> sessionRef = new AtomicReference<>();
+        AtomicBoolean teardownStarted = new AtomicBoolean();
+        /*
+         * One idempotent teardown path is shared by the Ctrl+C hook and main's finally block.
+         * The AtomicBoolean guard prevents concurrent session/room/native shutdown races when
+         * the JVM is terminating while the main thread unwinds.
+         */
+        Runnable teardown = () -> {
+            if (!teardownStarted.compareAndSet(false, true)) {
+                return;
+            }
+            AgentSession activeSession = sessionRef.get();
+            if (activeSession != null) {
                 try {
                     activeSession.close();
                     activeSession.closed().get(3, TimeUnit.SECONDS);
                 } catch (Throwable ignored) {
-                    // Best-effort shutdown during JVM termination.
-                }
-                try {
-                    if (room.isConnected()) {
-                        room.disconnect().get(3, TimeUnit.SECONDS);
-                    }
-                } catch (Throwable ignored) {
-                    // Best-effort disconnect during JVM termination.
-                }
-                closeRoom(room);
-                LiveKitRtc.shutdown();
-            }, "echo-agent-shutdown");
-            Runtime.getRuntime().addShutdownHook(shutdownHook);
-            hookAdded = true;
-            session.start(buildAgent(), room).get(15, TimeUnit.SECONDS);
-            System.out.println("Echo agent connected to " + options.room()
-                    + " as " + options.identity() + " — press Ctrl+C to stop.");
-            session.closed().join();
-        } finally {
-            if (session != null) {
-                try {
-                    session.close();
-                    session.closed().get(3, TimeUnit.SECONDS);
-                } catch (Throwable ignored) {
-                    // Best-effort cleanup after a failed run.
+                    // Best-effort cleanup after a failed run or during JVM termination.
                 }
             }
             try {
@@ -300,10 +285,25 @@ public final class EchoVoiceAgentDemo {
                     room.disconnect().get(3, TimeUnit.SECONDS);
                 }
             } catch (Throwable ignored) {
-                // The room may already be disconnected.
+                // The room may already be disconnected or this is JVM termination.
             }
             closeRoom(room);
             LiveKitRtc.shutdown();
+        };
+        try {
+            room.connect(options.url(), options.token()).get(15, TimeUnit.SECONDS);
+            session = new AgentSession(buildSessionOptions());
+            sessionRef.set(session);
+            session.onEvent(EchoVoiceAgentDemo::logEvent);
+            shutdownHook = new Thread(teardown, "echo-agent-shutdown");
+            Runtime.getRuntime().addShutdownHook(shutdownHook);
+            hookAdded = true;
+            session.start(buildAgent(), room).get(15, TimeUnit.SECONDS);
+            System.out.println("Echo agent connected to " + options.room()
+                    + " as " + options.identity() + " — press Ctrl+C to stop.");
+            session.closed().join();
+        } finally {
+            teardown.run();
             if (hookAdded) {
                 try {
                     Runtime.getRuntime().removeShutdownHook(shutdownHook);

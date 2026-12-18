@@ -19,6 +19,7 @@ import io.github.kongweiguang.livekit.agents.model.Llm.LlmRequest;
 import io.github.kongweiguang.livekit.agents.model.Llm.ToolCallDelta;
 import io.github.kongweiguang.livekit.agents.model.Llm.ToolChoice;
 import io.github.kongweiguang.livekit.agents.model.Llm.Usage;
+import io.github.kongweiguang.livekit.agents.model.SentenceTokenizer;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Stt.SpeechData;
 import io.github.kongweiguang.livekit.agents.model.Stt.SpeechEvent;
@@ -145,19 +146,35 @@ class ModelContractsTest {
     }
 
     @Test
-    void phaseThreeAdaptersHaveExplicitUnsupportedBoundary() {
+    void phaseThreeAdaptersExposeWorkingContracts() {
         FakeClock clock = new FakeClock();
         Stt.BatchStt batchStt = (audio, options, token) ->
                 CompletableFuture.completedFuture(new SpeechData("ok"));
         Tts.BatchTts batchTts = (text, options, token) ->
                 CompletableFuture.completedFuture(AudioFrame.create(24_000, 1, 240));
+        ScriptedVad vad = new ScriptedVad(clock);
 
-        assertThatThrownBy(() -> Stt.adaptWithVad(batchStt, new ScriptedVad(clock)))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessage("Implemented in Phase 3");
-        assertThatThrownBy(() -> Tts.adaptWithTokenizer(batchTts))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessage("Implemented in Phase 3");
+        Stt stt = Stt.adaptWithVad(batchStt, vad);
+        Tts tts = Tts.adaptWithTokenizer(batchTts);
+        assertThat(stt.capabilities()).isEqualTo(new Stt.Capabilities(true, false, true));
+        assertThat(tts.capabilities()).isEqualTo(new Tts.Capabilities(true, true));
+        assertThat(tts.sampleRate()).isEqualTo(24_000);
+        assertThat(tts.numChannels()).isEqualTo(1);
+        assertThat(SentenceTokenizer.defaultTokenizer(1)).isNotNull();
+
+        try (Stt.SttStream stream = stt.openStream(
+                Stt.SttOptions.defaults(), CancellationToken.none())) {
+            assertThat(stream.events()).isNotNull();
+        }
+        try (Tts.TtsStream stream = tts.openStream(
+                Tts.TtsOptions.defaults(), CancellationToken.none())) {
+            assertThat(stream.events()).isNotNull();
+        }
+        try (SentenceTokenizer.Stream stream =
+                SentenceTokenizer.defaultTokenizer().openStream()) {
+            stream.endInput();
+            assertThat(stream.sentences().next()).isEmpty();
+        }
     }
 
     @Test

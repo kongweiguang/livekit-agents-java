@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -73,7 +74,7 @@ public interface CancellationToken {
             }
         };
 
-        private final Object lock = new Object();
+        private final ReentrantLock lock = new ReentrantLock();
         private final List<ListenerRegistration> listeners = new ArrayList<>();
         private boolean cancelled;
 
@@ -88,7 +89,8 @@ public interface CancellationToken {
         /** Idempotently cancels the token and runs all claimed callbacks outside the state lock. */
         public void cancel() {
             List<Runnable> callbacks = new ArrayList<>();
-            synchronized (lock) {
+            lock.lock();
+            try {
                 if (cancelled) {
                     return;
                 }
@@ -98,6 +100,8 @@ public interface CancellationToken {
                     registration.listener = null;
                 }
                 listeners.clear();
+            } finally {
+                lock.unlock();
             }
             for (Runnable callback : callbacks) {
                 runIsolated(callback);
@@ -106,20 +110,26 @@ public interface CancellationToken {
 
         @Override
         public boolean isCancelled() {
-            synchronized (lock) {
+            lock.lock();
+            try {
                 return cancelled;
+            } finally {
+                lock.unlock();
             }
         }
 
         @Override
         public Registration onCancel(Runnable listener) {
             Objects.requireNonNull(listener, "listener");
-            synchronized (lock) {
+            lock.lock();
+            try {
                 if (!cancelled) {
                     ListenerRegistration registration = new ListenerRegistration(this, listener);
                     listeners.add(registration);
                     return registration;
                 }
+            } finally {
+                lock.unlock();
             }
             runIsolated(listener);
             return NO_OP_REGISTRATION;
@@ -147,11 +157,14 @@ public interface CancellationToken {
 
             @Override
             public void close() {
-                synchronized (owner.lock) {
+                owner.lock.lock();
+                try {
                     if (listener != null) {
                         owner.listeners.remove(this);
                         listener = null;
                     }
+                } finally {
+                    owner.lock.unlock();
                 }
             }
         }

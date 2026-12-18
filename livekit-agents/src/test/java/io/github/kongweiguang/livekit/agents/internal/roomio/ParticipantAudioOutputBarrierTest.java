@@ -75,9 +75,71 @@ class ParticipantAudioOutputBarrierTest {
         assertThatThrownBy(() -> barrier.get(2, TimeUnit.SECONDS))
                 .hasCauseInstanceOf(TimeoutException.class);
         assertThat(replacement).isCompletedExceptionally();
+        assertThatThrownBy(replacement::join)
+                .hasRootCauseInstanceOf(TimeoutException.class);
         assertThat(transport.source.frames).hasSize(1);
+        assertThat(transport.source.playoutWaitCalls).hasValue(0);
         output.close();
         assertThat(replacement).isCompletedExceptionally();
+        assertThat(transport.source.frames).hasSize(1);
+    }
+
+    /**
+     * Regression for the old two-command composition: a synchronously completed
+     * {@code source.waitForPlayout()} must never resolve the strong barrier before the in-flight
+     * native capture settles and the secondary clear runs.
+     */
+    @Test
+    void strongClearNeverCompletesEarlyOnImmediateNativePlayoutWhileCaptureInFlight()
+            throws Exception {
+        for (int iteration = 0; iteration < 20; iteration++) {
+            FakeTransport transport = new FakeTransport();
+            CompletableFuture<Void> oldNative = new CompletableFuture<>();
+            transport.source.captureResults.add(oldNative);
+            transport.source.captureResults.add(CompletableFuture.completedFuture(null));
+            CountDownLatch clearGate = new CountDownLatch(1);
+            transport.source.clearGate = clearGate;
+            ParticipantAudioOutput output = new ParticipantAudioOutput(
+                    transport, RoomOptions.defaults());
+            try {
+                output.start().get(1, TimeUnit.SECONDS);
+                transport.source.queuedDuration = 0.020;
+                output.captureFrame(frame(960));
+                assertThat(transport.source.firstCapture.await(1, TimeUnit.SECONDS)).isTrue();
+
+                CompletableFuture<PlaybackFinishedEvent> barrier = output.clearBufferAndWait();
+                CompletableFuture<Void> replacement = output.captureFrame(frame(960));
+                assertThat(transport.source.firstClearEntered.await(1, TimeUnit.SECONDS))
+                        .isTrue();
+
+                /* Queue a fence behind the owner's clear command before releasing its gate. */
+                CountDownLatch ownerFence = new CountDownLatch(1);
+                AutoCloseable registration = output.onPlayhead(
+                        duration -> ownerFence.countDown());
+                clearGate.countDown();
+                assertThat(ownerFence.await(1, TimeUnit.SECONDS)).isTrue();
+                registration.close();
+
+                assertThat(barrier).isNotDone();
+                assertThat(replacement).isNotDone();
+                assertThat(transport.source.frames).hasSize(1);
+                assertThat(transport.source.playoutWaitCalls).hasValue(0);
+                assertThat(transport.source.clearCount.get()).isEqualTo(1);
+
+                oldNative.complete(null);
+                PlaybackFinishedEvent event = barrier.get(1, TimeUnit.SECONDS);
+                replacement.get(1, TimeUnit.SECONDS);
+                assertThat(event.interrupted()).isTrue();
+                assertThat(event.playedSamples()).isZero();
+                assertThat(event.playedDuration()).isZero();
+                assertThat(transport.source.clearCount.get()).isGreaterThanOrEqualTo(2);
+                assertThat(transport.source.frames).hasSize(2);
+                assertThat(transport.source.playoutWaitCalls).hasValue(0);
+            } finally {
+                clearGate.countDown();
+                output.close();
+            }
+        }
     }
 
     private static AudioFrame frame(int samples) {
@@ -121,7 +183,10 @@ class ParticipantAudioOutputBarrierTest {
         private final Queue<CompletableFuture<Void>> captureResults =
                 new ConcurrentLinkedQueue<>();
         private final AtomicInteger clearCount = new AtomicInteger();
+        private final AtomicInteger playoutWaitCalls = new AtomicInteger();
         private final CountDownLatch firstCapture = new CountDownLatch(1);
+        private final CountDownLatch firstClearEntered = new CountDownLatch(1);
+        private volatile CountDownLatch clearGate;
         private volatile double queuedDuration;
 
         @Override
@@ -134,7 +199,18 @@ class ParticipantAudioOutputBarrierTest {
 
         @Override
         public void clearQueue() {
-            clearCount.incrementAndGet();
+            int count = clearCount.incrementAndGet();
+            if (count == 1) {
+                firstClearEntered.countDown();
+                CountDownLatch gate = clearGate;
+                if (gate != null) {
+                    try {
+                        gate.await(1, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
             queuedDuration = 0.0;
         }
 
@@ -145,6 +221,7 @@ class ParticipantAudioOutputBarrierTest {
 
         @Override
         public CompletableFuture<Void> waitForPlayout() {
+            playoutWaitCalls.incrementAndGet();
             return CompletableFuture.completedFuture(null);
         }
 

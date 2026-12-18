@@ -57,6 +57,12 @@
     <logback.version>1.5.12</logback.version>
     <junit.version>5.11.4</junit.version>
     <assertj.version>3.27.2</assertj.version>
+
+    <!-- Forwarded explicitly to forked failsafe IT JVMs; override with -D on the Maven CLI. -->
+    <livekit.ffi.path></livekit.ffi.path>
+    <livekit.url></livekit.url>
+    <livekit.apiKey>devkey</livekit.apiKey>
+    <livekit.apiSecret>secret</livekit.apiSecret>
   </properties>
 
   <dependencyManagement>
@@ -142,6 +148,12 @@
           <!-- Room integration tests own process-wide FFI state and require fresh JVMs. -->
           <forkCount>1</forkCount>
           <reuseForks>false</reuseForks>
+          <systemPropertyVariables>
+            <livekit.ffi.path>${livekit.ffi.path}</livekit.ffi.path>
+            <livekit.url>${livekit.url}</livekit.url>
+            <livekit.apiKey>${livekit.apiKey}</livekit.apiKey>
+            <livekit.apiSecret>${livekit.apiSecret}</livekit.apiSecret>
+          </systemPropertyVariables>
         </configuration>
         <executions>
           <execution>

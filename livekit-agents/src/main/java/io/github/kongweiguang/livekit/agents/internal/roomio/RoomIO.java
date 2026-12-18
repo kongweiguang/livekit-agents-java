@@ -44,6 +44,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
@@ -66,7 +67,7 @@ public final class RoomIO implements AutoCloseable {
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Set<TextReaderPort> pendingReaders = ConcurrentHashMap.newKeySet();
-    private final Object stateLock = new Object();
+    private final ReentrantLock stateLock = new ReentrantLock();
 
     private volatile AutoCloseable disconnectRegistration;
     private volatile CancellationToken.Registration eventRegistration;
@@ -257,7 +258,8 @@ public final class RoomIO implements AutoCloseable {
         if (wireState == null || closed.get()) {
             return;
         }
-        synchronized (stateLock) {
+        stateLock.lock();
+        try {
             long generation = ++stateGeneration;
             stateTail = stateTail.handle((ignored, previousFailure) -> null)
                     .thenRun(() -> {
@@ -280,6 +282,8 @@ public final class RoomIO implements AutoCloseable {
                             }
                         }
                     });
+        } finally {
+            stateLock.unlock();
         }
     }
 

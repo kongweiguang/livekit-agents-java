@@ -158,7 +158,21 @@ public final class TurnController implements AutoCloseable {
         currentLanguage = eventLanguage;
         switch (event.type()) {
             case START_OF_SPEECH -> {
-                bargeInTracker.start(Duration.ZERO);
+                /*
+                 * STT start marks a new utterance even when its event crosses the VAD start on
+                 * another worker. Releasing the late-final fence here prevents a provider race
+                 * from dropping the next turn's final transcript.
+                 */
+                releaseLateFinalFence();
+                /*
+                 * VAD/EOU own utterance boundaries through VAD events. A late STT start event
+                 * arriving after VAD END must not reopen the barge-in tracker and self-interrupt
+                 * the reply that the just-finished user turn scheduled.
+                 */
+                if (mode != TurnMode.VAD && mode != TurnMode.EOU
+                        || bargeInTracker.isActive()) {
+                    bargeInTracker.start(Duration.ZERO);
+                }
                 if (mode != TurnMode.VAD && mode != TurnMode.EOU) {
                     startSpeech();
                 }
@@ -590,6 +604,15 @@ public final class TurnController implements AutoCloseable {
     /** Rejects late-fenced text and VAD-mode STT fragments with no attributed user boundary. */
     private boolean shouldTrackBargeInTranscript() {
         if (ignoreTranscriptsUntilBoundary && mode != TurnMode.MANUAL) {
+            return false;
+        }
+        /*
+         * A late STT final can arrive after VAD already ended the utterance and closed the
+         * barge-in tracker. Recording it would restart the tracker and let its timer interrupt the
+         * upcoming assistant reply, so endpoint-pending transcripts only count while speech is
+         * still actively tracked.
+         */
+        if (endpointPending && !bargeInTracker.isActive()) {
             return false;
         }
         return mode != TurnMode.VAD && mode != TurnMode.EOU

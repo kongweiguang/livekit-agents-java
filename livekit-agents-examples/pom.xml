@@ -41,6 +41,17 @@
 
   <build>
     <plugins>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.5.0</version>
+        <configuration>
+          <mainClass>io.github.kongweiguang.livekit.agents.examples.EchoVoiceAgentDemo</mainClass>
+          <classpathScope>runtime</classpathScope>
+          <!-- The demo owns native Room/FFI shutdown in its hook and finally block. -->
+          <cleanupDaemonThreads>false</cleanupDaemonThreads>
+        </configuration>
+      </plugin>
       <!-- Examples are local samples only and must never be published to Maven Central. -->
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

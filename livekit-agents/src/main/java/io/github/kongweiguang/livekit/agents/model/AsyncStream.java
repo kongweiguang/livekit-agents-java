@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Single-consumer asynchronous stream with explicit end-of-stream and ownership.
@@ -82,6 +83,7 @@ public interface AsyncStream<T> extends AutoCloseable, Iterable<T> {
 /** Immediate in-memory implementation; blocking operations never wait because no producer exists. */
 final class ListAsyncStream<T> implements AsyncStream<T> {
     private final List<T> items;
+    private final ReentrantLock lock = new ReentrantLock();
     private int index;
     private boolean closed;
 
@@ -90,15 +92,20 @@ final class ListAsyncStream<T> implements AsyncStream<T> {
     }
 
     @Override
-    public synchronized Optional<T> next() {
-        if (closed || index >= items.size()) {
-            return Optional.empty();
+    public Optional<T> next() {
+        lock.lock();
+        try {
+            if (closed || index >= items.size()) {
+                return Optional.empty();
+            }
+            return Optional.of(items.get(index++));
+        } finally {
+            lock.unlock();
         }
-        return Optional.of(items.get(index++));
     }
 
     @Override
-    public synchronized Optional<T> poll(Duration timeout) {
+    public Optional<T> poll(Duration timeout) {
         Objects.requireNonNull(timeout, "timeout");
         if (timeout.isNegative()) {
             throw new IllegalArgumentException("timeout must not be negative");
@@ -107,12 +114,22 @@ final class ListAsyncStream<T> implements AsyncStream<T> {
     }
 
     @Override
-    public synchronized boolean isEnded() {
-        return closed || index >= items.size();
+    public boolean isEnded() {
+        lock.lock();
+        try {
+            return closed || index >= items.size();
+        } finally {
+            lock.unlock();
+        }
     }
 
     @Override
-    public synchronized void close() {
-        closed = true;
+    public void close() {
+        lock.lock();
+        try {
+            closed = true;
+        } finally {
+            lock.unlock();
+        }
     }
 }

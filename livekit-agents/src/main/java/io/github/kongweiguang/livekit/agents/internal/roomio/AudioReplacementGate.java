@@ -6,20 +6,22 @@ package io.github.kongweiguang.livekit.agents.internal.roomio;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 /** Serializes strong-clear installation and fences callers that arrive before owner execution. */
 final class AudioReplacementGate {
-    private final Object lock;
+    private final ReentrantLock lock;
     private CompletableFuture<Void> gate = CompletableFuture.completedFuture(null);
 
-    AudioReplacementGate(Object lock) {
+    AudioReplacementGate(ReentrantLock lock) {
         this.lock = Objects.requireNonNull(lock, "lock");
     }
 
     /** Runs one strong operation and gates later callers on its result, failing closed on error. */
     <T> CompletableFuture<T> strong(Supplier<CompletableFuture<T>> action) {
-        synchronized (lock) {
+        lock.lock();
+        try {
             if (isPending(gate)) {
                 return gate.thenCompose(ignored -> strong(action));
             }
@@ -31,12 +33,15 @@ final class AudioReplacementGate {
             }
             gate = result.thenApply(ignored -> null);
             return result;
+        } finally {
+            lock.unlock();
         }
     }
 
     /** Runs an operation immediately when no strong barrier is pending, otherwise chains it. */
     <T> CompletableFuture<T> await(Supplier<CompletableFuture<T>> action) {
-        synchronized (lock) {
+        lock.lock();
+        try {
             if (isPending(gate)) {
                 return gate.thenCompose(ignored -> await(action));
             }
@@ -45,14 +50,19 @@ final class AudioReplacementGate {
             } catch (Throwable failure) {
                 return CompletableFuture.failedFuture(failure);
             }
+        } finally {
+            lock.unlock();
         }
     }
 
     void close(CancellationException cause) {
         CompletableFuture<Void> previous;
-        synchronized (lock) {
+        lock.lock();
+        try {
             previous = gate;
             gate = CompletableFuture.failedFuture(cause);
+        } finally {
+            lock.unlock();
         }
         previous.completeExceptionally(cause);
     }

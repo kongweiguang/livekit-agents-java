@@ -16,12 +16,13 @@ import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 /** Serializes LiveKit transcription publication and fences late writes at segment boundaries. */
 public final class TranscriptPublisher implements TextOutput {
     private final RoomTransport transport;
     private final boolean deltaStreaming;
-    private final Object lock = new Object();
+    private final ReentrantLock lock = new ReentrantLock();
     private final Set<CompletableFuture<Void>> pending = ConcurrentHashMap.newKeySet();
     private final Map<TextWriterPort, Segment> openWriters = new ConcurrentHashMap<>();
 
@@ -55,7 +56,8 @@ public final class TranscriptPublisher implements TextOutput {
     @Override
     public CompletableFuture<Void> sendText(String text) {
         Objects.requireNonNull(text, "text");
-        synchronized (lock) {
+        lock.lock();
+        try {
             if (closed) {
                 return closedFuture();
             }
@@ -65,6 +67,8 @@ public final class TranscriptPublisher implements TextOutput {
             finalizeCurrentLocked();
             currentSegment = null;
             return acceptLocked(text, true);
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -75,7 +79,8 @@ public final class TranscriptPublisher implements TextOutput {
     @Override
     public CompletableFuture<Void> sendTranscription(String text, boolean finalTranscript) {
         Objects.requireNonNull(text, "text");
-        synchronized (lock) {
+        lock.lock();
+        try {
             if (closed) {
                 return closedFuture();
             }
@@ -90,6 +95,8 @@ public final class TranscriptPublisher implements TextOutput {
                 return CompletableFuture.completedFuture(null);
             }
             return acceptLocked(text, finalTranscript);
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -99,35 +106,47 @@ public final class TranscriptPublisher implements TextOutput {
      */
     @Override
     public CompletableFuture<Void> startSegment() {
-        synchronized (lock) {
+        lock.lock();
+        try {
             if (closed) {
                 return closedFuture();
             }
             CompletableFuture<Void> boundary = finalizeCurrentLocked();
             currentSegment = null;
             return boundary;
+        } finally {
+            lock.unlock();
         }
     }
 
     /** Changes attribution only for the next segment; an open segment keeps its original track. */
     public void setTrackId(String trackId) {
-        synchronized (lock) {
+        lock.lock();
+        try {
             nextTrackId = trackId;
+        } finally {
+            lock.unlock();
         }
     }
 
     /** Changes the attributed sender only for the next segment. */
     public void setSenderIdentity(String senderIdentity) {
-        synchronized (lock) {
+        lock.lock();
+        try {
             nextSenderIdentity = senderIdentity;
+        } finally {
+            lock.unlock();
         }
     }
 
     public Optional<String> currentSegmentId() {
-        synchronized (lock) {
+        lock.lock();
+        try {
             return currentSegment == null
                     ? Optional.empty()
                     : Optional.of(currentSegment.id);
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -138,7 +157,8 @@ public final class TranscriptPublisher implements TextOutput {
     @Override
     public void close() {
         Map<TextWriterPort, Segment> writers;
-        synchronized (lock) {
+        lock.lock();
+        try {
             if (closed) {
                 return;
             }
@@ -147,6 +167,8 @@ public final class TranscriptPublisher implements TextOutput {
                 currentSegment.finalized = true;
             }
             writers = Map.copyOf(openWriters);
+        } finally {
+            lock.unlock();
         }
         for (CompletableFuture<Void> future : pending) {
             future.completeExceptionally(new CancellationException("Transcript publisher closed"));

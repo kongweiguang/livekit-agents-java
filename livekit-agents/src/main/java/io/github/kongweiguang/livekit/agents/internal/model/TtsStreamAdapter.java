@@ -5,6 +5,7 @@ package io.github.kongweiguang.livekit.agents.internal.model;
 
 import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel;
+import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.SentenceTokenizer;
@@ -286,7 +287,7 @@ public final class TtsStreamAdapter implements Tts {
         }
 
         private void fail(Throwable thrown) {
-            Throwable cause = unwrap(thrown);
+            Throwable cause = Exceptions.unwrap(thrown);
             if (failure.compareAndSet(null, cause)) {
                 output.fail(cause);
                 cancellation.cancel();
@@ -312,12 +313,6 @@ public final class TtsStreamAdapter implements Tts {
             }
         }
 
-        private static Throwable unwrap(Throwable thrown) {
-            if (thrown instanceof CompletionException && thrown.getCause() != null) {
-                return thrown.getCause();
-            }
-            return thrown;
-        }
 
         /** Races provider completion against cancellation instead of blocking uninterruptibly. */
         private static <T> T await(
@@ -334,7 +329,7 @@ public final class TtsStreamAdapter implements Tts {
                     if (thrown == null) {
                         result.complete(value);
                     } else {
-                        result.completeExceptionally(unwrap(thrown));
+                        result.completeExceptionally(Exceptions.unwrap(thrown));
                     }
                 });
                 cancellationToken.throwIfCancelled();

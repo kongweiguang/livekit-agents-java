@@ -6,13 +6,11 @@ package io.github.kongweiguang.livekit.agents;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
-import io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallOutputItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatRole;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.Llm;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmRequest;
-import io.github.kongweiguang.livekit.agents.model.Llm.ToolCallDelta;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Stt.SpeechEvent;
 import io.github.kongweiguang.livekit.agents.model.Tts;
@@ -22,9 +20,6 @@ import io.github.kongweiguang.livekit.agents.model.Tts.TtsEvent;
 import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent;
-import io.github.kongweiguang.livekit.agents.tools.Tool;
-import io.github.kongweiguang.livekit.agents.tools.ToolResult;
-import io.github.kongweiguang.livekit.agents.tools.ToolSchema;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
@@ -42,13 +37,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -101,50 +94,14 @@ final class PipelineLoadHarness implements AutoCloseable {
         this.llm = new TestLlm(tag);
         this.tts = new TestTts();
         this.detector = new TestTurnDetector();
-        CyclicBarrier parallelBarrier = new CyclicBarrier(2);
-        Tool parallelA = Tool.of(
-                "parallelA",
-                "First parallel tool",
-                ToolSchema.builder()
-                        .requiredProperty("value", ToolSchema.string())
-                        .build(),
-                (arguments, context) -> {
-                    awaitBarrier(parallelBarrier);
-                    return ToolResult.text("A:" + arguments.getString("value"));
-                });
-        Tool parallelB = Tool.of(
-                "parallelB",
-                "Second parallel tool",
-                ToolSchema.builder()
-                        .requiredProperty("value", ToolSchema.string())
-                        .build(),
-                (arguments, context) -> {
-                    awaitBarrier(parallelBarrier);
-                    return ToolResult.text("B:" + arguments.getString("value"));
-                });
         this.specialistAgent = Agent.builder()
                 .id("specialist-" + tag)
                 .instructions("Specialist instructions for " + tag)
                 .onEnter(context -> specialistEntered.countDown())
                 .build();
-        Tool handoff = Tool.of(
-                "handoff",
-                "Handoff tool",
-                ToolSchema.builder()
-                        .requiredProperty("reason", ToolSchema.string())
-                        .build(),
-                (arguments, context) -> {
-                    String reason = arguments.getString("reason");
-                    context.userdata().put("handoffReason", reason);
-                    return ToolResult.handoff(
-                            specialistAgent, "handoff-msg reason-" + reason);
-                });
         this.mainAgent = Agent.builder()
                 .id("main-" + tag)
                 .instructions("Main instructions for " + tag)
-                .tool(parallelA)
-                .tool(parallelB)
-                .tool(handoff)
                 .build();
         SessionOptions options = SessionOptions.builder()
                 .turnMode(TurnMode.EOU)
@@ -162,7 +119,6 @@ final class PipelineLoadHarness implements AutoCloseable {
                         .minDuration(Duration.ZERO)
                         .minWords(0)
                         .build())
-                .maxToolSteps(4)
                 .userAwayTimeout(Duration.ofSeconds(60))
                 .sessionCloseTimeout(CLOSE_WAIT)
                 .build();
@@ -198,10 +154,10 @@ final class PipelineLoadHarness implements AutoCloseable {
         }
     }
 
-    /** Runs normal, parallel-tool, barge-in, handoff, and post-handoff turns in order. */
+    /** Runs normal, barge-in, handoff, and post-handoff turns in order. */
     void runFullCycle() {
         runNormalTurn("turn " + tag + " one");
-        runToolsTurn("TOOLS " + tag);
+        runNormalTurn("MIDDLE " + tag);
         runBargeInTurn("SLOW " + tag + " first", "AFTER " + tag + " second");
         runHandoffTurn("HANDOFF " + tag);
         runNormalTurn("turn " + tag + " two");
@@ -218,20 +174,6 @@ final class PipelineLoadHarness implements AutoCloseable {
         awaitDone(handle);
         if (handle.isInterrupted() || handle.error().isPresent()) {
             throw new AssertionError("Normal turn failed for " + text);
-        }
-    }
-
-    void runToolsTurn(String text) {
-        int handleIndex = handleCount();
-        long registrations = audioOutput.playoutRegistrationCount();
-        audioInput.sendUtterance(text);
-        awaitHandleCount(handleIndex + 1);
-        awaitPendingPlayout(registrations);
-        audioOutput.completePlayout();
-        SpeechHandle handle = handleAt(handleIndex);
-        awaitDone(handle);
-        if (handle.isInterrupted() || handle.error().isPresent()) {
-            throw new AssertionError("Tool turn failed for " + text);
         }
     }
 
@@ -260,10 +202,13 @@ final class PipelineLoadHarness implements AutoCloseable {
 
     void runHandoffTurn(String text) {
         int handleIndex = handleCount();
+        long registrations = audioOutput.playoutRegistrationCount();
         audioInput.sendUtterance(text);
         awaitHandleCount(handleIndex + 1);
-        awaitLatch(specialistEntered, "specialist onEnter for " + tag);
+        awaitPendingPlayout(registrations);
         SpeechHandle handle = handleAt(handleIndex);
+        session.updateAgent(specialistAgent).join();
+        awaitLatch(specialistEntered, "specialist onEnter for " + tag);
         awaitDone(handle);
         if (!handle.isInterrupted()) {
             throw new AssertionError("Handoff turn did not interrupt the old speech");
@@ -381,17 +326,6 @@ final class PipelineLoadHarness implements AutoCloseable {
             }
         } finally {
             eventLock.unlock();
-        }
-    }
-
-    private static void awaitBarrier(CyclicBarrier barrier) {
-        try {
-            barrier.await(5, TimeUnit.SECONDS);
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new CancellationException("Parallel tool interrupted");
-        } catch (BrokenBarrierException | TimeoutException failure) {
-            throw new IllegalStateException("Parallel tool barrier failed", failure);
         }
     }
 
@@ -777,51 +711,23 @@ final class PipelineLoadHarness implements AutoCloseable {
         }
     }
 
-    /** Deterministic scripted LLM: echo replies, parallel tool calls, and handoff calls. */
+    /** Deterministic scripted LLM that echoes the latest user turn in two deltas. */
     private static final class TestLlm implements Llm {
-        private final String tag;
-        private final AtomicInteger sequence = new AtomicInteger();
-
         private TestLlm(String tag) {
-            this.tag = tag;
         }
 
         @Override
         public AsyncStream<LlmChunk> chat(
                 LlmRequest request, CancellationToken cancellationToken) {
             cancellationToken.throwIfCancelled();
-            List<ChatItem> items = request.chatContext().items();
-            String userText = latestUserText(items);
-            boolean hasToolOutput = hasToolOutputSinceLastUser(items);
+            String userText = latestUserText(request.chatContext().items());
+            String reply = "echo: " + (userText == null ? "" : userText);
             List<LlmChunk> chunks = new ArrayList<>();
-            if (userText != null && userText.startsWith("TOOLS")) {
-                if (hasToolOutput) {
-                    chunks.add(LlmChunk.text("tools finished for " + userText));
-                } else {
-                    int serial = sequence.incrementAndGet();
-                    chunks.add(new LlmChunk("", List.of(
-                            new ToolCallDelta(0, "call-a-" + tag + "-" + serial,
-                                    "parallelA", "{\"value\":\"" + tag + "\"}"),
-                            new ToolCallDelta(1, "call-b-" + tag + "-" + serial,
-                                    "parallelB", "{\"value\":\"" + tag + "\"}"))));
-                }
-            } else if (userText != null && userText.startsWith("HANDOFF")) {
-                if (hasToolOutput) {
-                    chunks.add(LlmChunk.text("handoff complete for " + tag));
-                } else {
-                    int serial = sequence.incrementAndGet();
-                    chunks.add(new LlmChunk("", List.of(
-                            new ToolCallDelta(0, "call-h-" + tag + "-" + serial,
-                                    "handoff", "{\"reason\":\"" + tag + "\"}"))));
-                }
+            if (reply.length() <= 8) {
+                chunks.add(LlmChunk.text(reply));
             } else {
-                String reply = "echo: " + (userText == null ? "" : userText);
-                if (reply.length() <= 8) {
-                    chunks.add(LlmChunk.text(reply));
-                } else {
-                    chunks.add(LlmChunk.text("echo: "));
-                    chunks.add(LlmChunk.text(reply.substring("echo: ".length())));
-                }
+                chunks.add(LlmChunk.text("echo: "));
+                chunks.add(LlmChunk.text(reply.substring("echo: ".length())));
             }
             return AsyncStream.of(chunks);
         }
@@ -834,19 +740,6 @@ final class PipelineLoadHarness implements AutoCloseable {
                 }
             }
             return null;
-        }
-
-        private static boolean hasToolOutputSinceLastUser(List<ChatItem> items) {
-            for (int index = items.size() - 1; index >= 0; index--) {
-                ChatItem item = items.get(index);
-                if (item instanceof FunctionCallOutputItem) {
-                    return true;
-                }
-                if (item instanceof ChatMessage message && message.role() == ChatRole.USER) {
-                    return false;
-                }
-            }
-            return false;
         }
     }
 

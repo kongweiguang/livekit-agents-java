@@ -10,8 +10,8 @@ import io.github.kongweiguang.livekit.agents.SessionEvent;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.EventDispatcher;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
+import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
-import io.github.kongweiguang.livekit.agents.tools.Tool;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
 import java.util.Map;
 import java.util.Objects;
@@ -48,7 +48,7 @@ public final class UserTurnHooks {
         }
         CompletableFuture<HookOutcome> result = new CompletableFuture<>();
         AgentContext context = new DefaultAgentContext(
-                turn.agent(), session, turn.chatContext(), turn.agent().tools(), userdata);
+                turn.agent(), session, turn.chatContext(), userdata);
         try {
             tasks.spawn("agent-onUserTurnCompleted", token -> {
                 if (token.isCancelled() || closed.getAsBoolean()) {
@@ -62,7 +62,7 @@ public final class UserTurnHooks {
                 } catch (StopResponseException stopped) {
                     result.complete(HookOutcome.STOP);
                 } catch (Throwable failure) {
-                    events.emit(new SessionEvent.ErrorOccurred(unwrap(failure)));
+                    events.emit(new SessionEvent.ErrorOccurred(Exceptions.unwrap(failure)));
                     result.complete(HookOutcome.STOP);
                 }
             });
@@ -70,14 +70,6 @@ public final class UserTurnHooks {
             result.completeExceptionally(failure);
         }
         return result;
-    }
-
-    private static Throwable unwrap(Throwable failure) {
-        Throwable current = failure;
-        while (current instanceof CompletionException && current.getCause() != null) {
-            current = current.getCause();
-        }
-        return current;
     }
 
     public enum HookOutcome {
@@ -89,13 +81,11 @@ public final class UserTurnHooks {
             Agent agent,
             AgentSession session,
             ChatContext chatContext,
-            Map<String, Tool> tools,
             Map<String, Object> userdata) implements AgentContext {
         private DefaultAgentContext {
             Objects.requireNonNull(agent, "agent");
             Objects.requireNonNull(session, "session");
             Objects.requireNonNull(chatContext, "chatContext");
-            Objects.requireNonNull(tools, "tools");
             Objects.requireNonNull(userdata, "userdata");
         }
     }

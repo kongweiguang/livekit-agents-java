@@ -20,11 +20,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
 /**
- * Deterministic text-only Phase 1 engine.
+ * Deterministic text-only engine for provider-free and manual sessions.
  *
  * <p>Speech execution blocks only on owned virtual threads. State and immutable history mutations
  * return to the session loop and are accepted only for the original activity/speech generations.
- * Audio and provider streaming intentionally remain behind this seam for Phase 3.
+ * Audio and provider streaming remain behind the pipeline engine seam.
  */
 public final class BasicTurnEngine implements TurnEngine {
     private Context context;
@@ -83,7 +83,7 @@ public final class BasicTurnEngine implements TurnEngine {
         }
     }
 
-    /** Phase 1 cancellation is carried by the child token; output barriers arrive in Phase 4. */
+    /** Cancellation is carried by the child token; the scheduler owns output barriers. */
     @Override
     public void interruptActiveSpeech(
             DefaultSpeechHandle handle,
@@ -204,7 +204,7 @@ public final class BasicTurnEngine implements TurnEngine {
         }
     }
 
-    /** Commits a full Phase 1 message only after output succeeds and all fences still match. */
+    /** Commits a full assistant message only after output succeeds and all fences still match. */
     private void commitAssistant(
             DefaultSpeechHandle handle,
             SpeechRequest request,

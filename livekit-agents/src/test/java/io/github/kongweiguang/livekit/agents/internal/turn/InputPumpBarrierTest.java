@@ -74,7 +74,15 @@ class InputPumpBarrierTest {
                     return result;
                 });
         ProviderSet providers = new ProviderSet(
-                vad, stt, null, null, TurnMode.MANUAL, EndpointingOptions.defaults());
+                vad,
+                stt,
+                null,
+                null,
+                TurnMode.MANUAL,
+                EndpointingOptions.defaults(),
+                io.github.kongweiguang.livekit.agents.model.Stt.SttOptions.defaults(),
+                io.github.kongweiguang.livekit.agents.model.Tts.TtsOptions.defaults(),
+                null);
         loop.submit(() -> {
             pump.start(Agent.builder().build(), providers);
             return null;

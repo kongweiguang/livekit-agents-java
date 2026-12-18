@@ -15,6 +15,7 @@ import io.github.kongweiguang.livekit.agents.SpeechHandle;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
+import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Llm;
 import io.github.kongweiguang.livekit.agents.model.SentenceTokenizer;
 import io.github.kongweiguang.livekit.agents.model.Stt;
@@ -22,12 +23,6 @@ import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
-import io.github.kongweiguang.livekit.agents.tools.Tool;
-import io.github.kongweiguang.livekit.agents.tools.ToolArguments;
-import io.github.kongweiguang.livekit.agents.tools.ToolContext;
-import io.github.kongweiguang.livekit.agents.tools.ToolError;
-import io.github.kongweiguang.livekit.agents.tools.ToolResult;
-import io.github.kongweiguang.livekit.agents.tools.ToolSchema;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
@@ -57,15 +52,10 @@ class PublicApiContainmentTest {
                 Llm.class,
                 Tts.class,
                 TurnDetector.class,
+                HeuristicTurnDetector.class,
                 SentenceTokenizer.class,
                 ChatContext.class,
                 ChatItem.class,
-                Tool.class,
-                ToolSchema.class,
-                ToolArguments.class,
-                ToolContext.class,
-                ToolResult.class,
-                ToolError.class,
                 RoomOptions.class,
                 AudioInput.class,
                 AudioOutput.class,
@@ -101,6 +91,7 @@ class PublicApiContainmentTest {
                 Llm.class,
                 Tts.class,
                 TurnDetector.class,
+                HeuristicTurnDetector.class,
                 SentenceTokenizer.class));
 
         for (Class<?> type : types) {

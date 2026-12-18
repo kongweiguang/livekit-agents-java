@@ -13,23 +13,17 @@ import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.AgentHandoffItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
-import io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallItem;
-import io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallOutputItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatRole;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.Llm;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmRequest;
+import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Stt.SpeechData;
 import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Vad;
-import io.github.kongweiguang.livekit.agents.tools.Tool;
-import io.github.kongweiguang.livekit.agents.tools.ToolArguments;
-import io.github.kongweiguang.livekit.agents.tools.ToolContext;
-import io.github.kongweiguang.livekit.agents.tools.ToolResult;
-import io.github.kongweiguang.livekit.agents.tools.ToolSchema;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
@@ -48,7 +42,6 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
@@ -63,8 +56,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Enterprise reference example for wiring custom HTTP ASR, streaming LLM, EOU, TTS, tools,
- * lifecycle hooks, and Direct Room output around {@code livekit-agents}.
+ * Enterprise reference example for wiring custom HTTP ASR, streaming LLM, EOU, TTS, lifecycle
+ * hooks, and Direct Room output around {@code livekit-agents}.
  *
  * <p>The three HTTP providers use only {@link java.net.http.HttpClient}; adapt the endpoint
  * contracts to your vendor's JSON envelope without touching the session runtime. The example keeps
@@ -141,17 +134,16 @@ public final class CustomHttpAgentExample {
                         .minDuration(Duration.ofMillis(400))
                         .minWords(2)
                         .build())
-                .maxToolSteps(6)
                 .sessionCloseTimeout(Duration.ofSeconds(5))
                 .build();
     }
 
-    /** Builds the main triage agent with tools, hooks, and an LLM request decorator. */
+    /** Builds the main triage agent with lifecycle hooks and an LLM request decorator. */
     public Agent agent() {
         return buildTriageAgent(buildSpecialistAgent());
     }
 
-    /** Builds a specialist target agent used by the tool-driven handoff recipe. */
+    /** Builds a specialist target agent used by direct handoff recipes. */
     public static Agent buildSpecialistAgent() {
         return Agent.builder()
                 .id("billing-specialist")
@@ -161,43 +153,15 @@ public final class CustomHttpAgentExample {
                 .build();
     }
 
-    /** Builds the triage agent with Tool calling, lifecycle hooks, and an llmNode decorator. */
+    /** Builds the triage agent with lifecycle hooks and an llmNode decorator. */
     public static Agent buildTriageAgent(Agent specialist) {
         Objects.requireNonNull(specialist, "specialist");
-        Tool lookupOrder = Tool.of(
-                "lookupOrder",
-                "Look up the shipping status for an order id",
-                ToolSchema.builder()
-                        .description("Order status lookup")
-                        .requiredProperty("orderId", ToolSchema.string("Order identifier"))
-                        .build(),
-                (ToolArguments arguments, ToolContext context) -> {
-                    String orderId = arguments.getString("orderId");
-                    context.userdata().put("lastOrderId", orderId);
-                    return ToolResult.text("Order " + orderId + " shipped from the local hub.");
-                });
-        Tool escalate = Tool.of(
-                "escalateToSpecialist",
-                "Transfer the conversation to the billing specialist agent",
-                ToolSchema.builder()
-                        .description("Escalate to a specialist with a short reason")
-                        .requiredProperty("reason", ToolSchema.string("Escalation reason"))
-                        .build(),
-                (ToolArguments arguments, ToolContext context) -> {
-                    String reason = arguments.getString("reason");
-                    context.userdata().put("handoffReason", reason);
-                    return ToolResult.handoff(
-                            specialist, "Transferring to billing specialist: " + reason);
-                });
         return Agent.builder()
                 .id("http-triage-agent")
-                .instructions("You are a helpful voice assistant. Use tools when the user asks "
-                        + "about an order or requests a billing specialist.")
-                .tool(lookupOrder)
-                .tool(escalate)
+                .instructions("You are a helpful voice assistant. Answer questions about orders "
+                        + "and escalate billing topics through your host agent framework.")
                 .onEnter(context -> {
-                    LOGGER.info("Triage agent entered; tools={}",
-                            context.tools().keySet());
+                    LOGGER.info("Triage agent entered for session {}", context.session() != null);
                     context.session().say("Connected. How can I help with your order?");
                 })
                 .onUserTurnCompleted((AgentContext context, ChatContext chatContext,
@@ -213,8 +177,8 @@ public final class CustomHttpAgentExample {
                     context.userdata().put("lastUserText", text);
                 })
                 .llmNode((Llm delegate, LlmRequest request, CancellationToken cancellationToken) -> {
-                    LOGGER.debug("Decorating LLM request: {} context items, {} tools",
-                            request.chatContext().items().size(), request.tools().size());
+                    LOGGER.debug("Decorating LLM request: {} context items",
+                            request.chatContext().items().size());
                     return delegate.chat(request, cancellationToken);
                 })
                 .build();
@@ -303,8 +267,6 @@ public final class CustomHttpAgentExample {
                     LOGGER.debug("conversation item added: {}", added.item());
             case SessionEvent.SpeechCreated created ->
                     LOGGER.debug("speech created: {}", created.speech().id());
-            case SessionEvent.FunctionToolsExecuted executed ->
-                    LOGGER.info("tool executions: {}", executed.executions().size());
             case SessionEvent.ErrorOccurred error ->
                     LOGGER.warn("Session error", error.error());
             case SessionEvent.SessionClosed closed ->
@@ -513,33 +475,6 @@ public final class CustomHttpAgentExample {
         }
     }
 
-    /** Text-only heuristic EOU detector; replace with a trained model endpoint in production. */
-    public static final class HeuristicTurnDetector implements TurnDetector {
-        @Override
-        public double predictEndOfTurn(
-                ChatContext chatContext, String language, CancellationToken cancellationToken) {
-            cancellationToken.throwIfCancelled();
-            String text = latestText(chatContext);
-            cancellationToken.throwIfCancelled();
-            if (text == null || text.isBlank()) {
-                return 0.5;
-            }
-            String trimmed = text.strip().toLowerCase(Locale.ROOT);
-            if (endsWithAny(trimmed, ",", "，", "、", " and", " but", " or", "然后", "还有", "但是")) {
-                return 0.15;
-            }
-            if (endsWithAny(trimmed, ".", "。", "!", "！", "?", "？")) {
-                return 0.95;
-            }
-            return trimmed.length() >= 18 ? 0.8 : 0.55;
-        }
-
-        @Override
-        public boolean supportsLanguage(String language) {
-            return language != null && !language.isBlank();
-        }
-    }
-
     /** Bounded single-consumer stream fed by a virtual-thread SSE reader. */
     private static final class BoundedChunkStream implements AsyncStream<LlmChunk> {
         private static final int CAPACITY = 64;
@@ -726,35 +661,11 @@ public final class CustomHttpAgentExample {
                         .append("\",\"content\":\"")
                         .append(jsonEscape(message.content()))
                         .append("\"}");
-            } else if (item instanceof FunctionCallItem call) {
-                json.append("{\"role\":\"assistant\",\"toolCall\":{\"callId\":\"")
-                        .append(jsonEscape(call.callId()))
-                        .append("\",\"name\":\"").append(jsonEscape(call.name()))
-                        .append("\",\"arguments\":").append(call.argumentsJson())
-                        .append("}}");
-            } else if (item instanceof FunctionCallOutputItem output) {
-                json.append("{\"role\":\"tool\",\"callId\":\"")
-                        .append(jsonEscape(output.callId()))
-                        .append("\",\"isError\":").append(output.isError())
-                        .append(",\"output\":\"").append(jsonEscape(output.output()))
-                        .append("\"}");
             } else if (item instanceof AgentHandoffItem handoff) {
                 json.append("{\"role\":\"system\",\"content\":\"handoff ")
                         .append(jsonEscape(handoff.fromAgentId())).append(" -> ")
                         .append(jsonEscape(handoff.toAgentId())).append("\"}");
             }
-        }
-        json.append("],\"tools\":[");
-        first = true;
-        for (Tool tool : request.tools()) {
-            if (!first) {
-                json.append(',');
-            }
-            first = false;
-            json.append("{\"name\":\"").append(jsonEscape(tool.name()))
-                    .append("\",\"description\":\"").append(jsonEscape(tool.description()))
-                    .append("\",\"parameters\":").append(tool.schema().toJsonSchema())
-                    .append('}');
         }
         json.append("]}");
         return json.toString();
@@ -828,31 +739,6 @@ public final class CustomHttpAgentExample {
             }
         }
         return null;
-    }
-
-    private static String latestText(ChatContext chatContext) {
-        ChatMessage fallback = null;
-        List<ChatItem> items = chatContext.items();
-        for (int index = items.size() - 1; index >= 0; index--) {
-            if (items.get(index) instanceof ChatMessage message) {
-                if (fallback == null) {
-                    fallback = message;
-                }
-                if (message.role() == ChatRole.USER) {
-                    return message.content();
-                }
-            }
-        }
-        return fallback == null ? null : fallback.content();
-    }
-
-    private static boolean endsWithAny(String text, String... suffixes) {
-        for (String suffix : suffixes) {
-            if (text.endsWith(suffix)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static byte[] toPcm16Le(short[] samples) {

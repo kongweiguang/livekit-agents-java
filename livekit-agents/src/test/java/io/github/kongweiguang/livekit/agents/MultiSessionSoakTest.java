@@ -9,8 +9,6 @@ import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.AgentHandoffItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
-import io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallItem;
-import io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallOutputItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatRole;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -24,7 +22,7 @@ class MultiSessionSoakTest {
     private static final int SESSION_COUNT = 16;
 
     @Test
-    void sixteenConcurrentSessionsIsolateTurnsToolsBargeInHandoffAndCloseCleanly()
+    void sixteenConcurrentSessionsIsolateTurnsBargeInHandoffAndCloseCleanly()
             throws Exception {
         List<PipelineLoadHarness> harnesses = new ArrayList<>();
         for (int index = 0; index < SESSION_COUNT; index++) {
@@ -113,7 +111,7 @@ class MultiSessionSoakTest {
         ChatContextSnapshot history = ChatContextSnapshot.of(session.chatContext());
         assertThat(history.userContents()).as("user turns for %s", tag).containsExactly(
                 "turn " + tag + " one",
-                "TOOLS " + tag,
+                "MIDDLE " + tag,
                 "SLOW " + tag + " first",
                 "AFTER " + tag + " second",
                 "HANDOFF " + tag,
@@ -121,28 +119,12 @@ class MultiSessionSoakTest {
         assertThat(history.assistantContents()).as("assistant replies for %s", tag)
                 .containsExactly(
                         "echo: turn " + tag + " one",
-                        "tools finished for TOOLS " + tag,
+                        "echo: MIDDLE " + tag,
                         "echo: AFTER " + tag + " second",
                         "echo: turn " + tag + " two");
-        assertThat(history.functionCallNames()).as("tool calls for %s", tag)
-                .containsExactly("parallelA", "parallelB", "handoff");
-        assertThat(history.functionCallOutputs()).as("tool outputs for %s", tag)
-                .containsExactly(
-                        "A:" + tag,
-                        "B:" + tag,
-                        "handoff-msg reason-" + tag);
         assertThat(history.handoffs()).as("handoff marker for %s", tag)
                 .containsExactly(new AgentHandoffItem(
                         "main-" + tag, "specialist-" + tag));
-
-        List<SessionEvent.FunctionToolsExecuted> toolEvents = events.stream()
-                .filter(SessionEvent.FunctionToolsExecuted.class::isInstance)
-                .map(SessionEvent.FunctionToolsExecuted.class::cast)
-                .toList();
-        assertThat(toolEvents)
-                .extracting(event -> event.executions().size())
-                .as("tool execution batches for %s", tag)
-                .containsExactly(2, 1);
 
         List<SessionEvent.UserInputTranscribed> transcripts = events.stream()
                 .filter(SessionEvent.UserInputTranscribed.class::isInstance)
@@ -178,27 +160,19 @@ class MultiSessionSoakTest {
 
     private record ChatContextSnapshot(
             List<ChatMessage> messages,
-            List<FunctionCallItem> calls,
-            List<FunctionCallOutputItem> outputs,
             List<AgentHandoffItem> handoffItems) {
 
         private static ChatContextSnapshot of(ChatContext context) {
             List<ChatMessage> messages = new ArrayList<>();
-            List<FunctionCallItem> calls = new ArrayList<>();
-            List<FunctionCallOutputItem> outputs = new ArrayList<>();
             List<AgentHandoffItem> handoffItems = new ArrayList<>();
             for (ChatItem item : context.items()) {
                 if (item instanceof ChatMessage message) {
                     messages.add(message);
-                } else if (item instanceof FunctionCallItem call) {
-                    calls.add(call);
-                } else if (item instanceof FunctionCallOutputItem output) {
-                    outputs.add(output);
                 } else if (item instanceof AgentHandoffItem handoff) {
                     handoffItems.add(handoff);
                 }
             }
-            return new ChatContextSnapshot(messages, calls, outputs, handoffItems);
+            return new ChatContextSnapshot(messages, handoffItems);
         }
 
         private List<String> userContents() {
@@ -215,14 +189,6 @@ class MultiSessionSoakTest {
                     .toList();
         }
 
-        private List<String> functionCallNames() {
-            return calls.stream().map(FunctionCallItem::name).toList();
-        }
-
-        private List<String> functionCallOutputs() {
-            return outputs.stream().map(FunctionCallOutputItem::output).toList();
-        }
-
         private List<AgentHandoffItem> handoffs() {
             return List.copyOf(handoffItems);
         }
@@ -231,15 +197,6 @@ class MultiSessionSoakTest {
             List<String> values = new ArrayList<>();
             for (ChatMessage message : messages) {
                 values.add(message.content());
-            }
-            for (FunctionCallItem call : calls) {
-                values.add(call.callId());
-                values.add(call.name());
-                values.add(call.argumentsJson());
-            }
-            for (FunctionCallOutputItem output : outputs) {
-                values.add(output.callId());
-                values.add(output.output());
             }
             for (AgentHandoffItem handoff : handoffItems) {
                 values.add(handoff.fromAgentId());

@@ -102,7 +102,7 @@ public final class TurnController implements AutoCloseable {
         this.eouEvaluator = Objects.requireNonNull(eouEvaluator, "eouEvaluator");
     }
 
-    /** Installs the Phase 5 semantic hook; the supplied fallback retains fixed endpointing. */
+    /** Installs the semantic hook; the supplied fallback retains fixed endpointing. */
     public void setEouHook(EouHook eouHook) {
         ensureLoopAndOpen();
         this.eouHook = Objects.requireNonNull(eouHook, "eouHook");
@@ -453,7 +453,7 @@ public final class TurnController implements AutoCloseable {
         }
     }
 
-    /** Starts the fixed fallback shared by VAD, STT, and the Phase 5 EOU hook. */
+    /** Starts the fixed fallback shared by VAD, STT, and the semantic EOU hook. */
     private void startFixedEndpointing() {
         ensureLoopAndOpen();
         if (!endpointPending || !turnOpen) {
@@ -658,7 +658,7 @@ public final class TurnController implements AutoCloseable {
 
         /** Requests interruption of the supplied active speech generation. */
         default void onBargeIn(long speechGeneration) {
-            // Optional for Phase 3 controllers and isolated turn-state tests.
+            // Optional for isolated turn-state tests.
         }
 
         /** Returns the interruption barrier before an automatic user-turn commit is released. */
@@ -684,7 +684,7 @@ public final class TurnController implements AutoCloseable {
         ActiveInterruption active();
     }
 
-    /** Phase 5 hook; implementations must return quickly and use the fallback or commit explicitly. */
+    /** Semantic hook; implementations must return quickly and use the fallback or commit explicitly. */
     @FunctionalInterface
     public interface EouHook {
         void onEndOfSpeech(Runnable fixedEndpointingFallback);

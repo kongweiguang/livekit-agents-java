@@ -5,6 +5,7 @@ package io.github.kongweiguang.livekit.agents.internal.turn;
 
 import io.github.kongweiguang.livekit.agents.Agent;
 import io.github.kongweiguang.livekit.agents.CancellationToken;
+import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
@@ -276,7 +277,7 @@ public final class InputPump implements AutoCloseable {
         } catch (Throwable failure) {
             currentAttempt = null;
             attempt.closeOwnedSlots();
-            errorReporter.accept(unwrap(failure));
+            errorReporter.accept(Exceptions.unwrap(failure));
         }
     }
 
@@ -287,7 +288,7 @@ public final class InputPump implements AutoCloseable {
             return;
         }
         generation.incrementAndGet();
-        errorReporter.accept(unwrap(failure));
+        errorReporter.accept(Exceptions.unwrap(failure));
         attempt.source.cancel();
         attempt.closeOwnedSlots();
         try {
@@ -355,12 +356,12 @@ public final class InputPump implements AutoCloseable {
                         "vad.openStream() returned null");
             } catch (Throwable failure) {
                 streamToken.cancel();
-                throw propagate(failure);
+                throw Exceptions.propagate(failure);
             }
             attempt.vad = new VadSlot(stream, streamToken);
         }
         if (attempt.providers.stt() != null && attempt.stt == null) {
-            SttOptions options = SttOptions.defaults();
+            SttOptions options = attempt.providers.sttOptions();
             CancellationToken.Source streamToken = CancellationToken.source();
             SttStream stream;
             try {
@@ -373,7 +374,7 @@ public final class InputPump implements AutoCloseable {
                 stream = Objects.requireNonNull(stream, "stt.openStream() returned null");
             } catch (Throwable failure) {
                 streamToken.cancel();
-                throw propagate(failure);
+                throw Exceptions.propagate(failure);
             }
             attempt.stt = new SttSlot(stream, streamToken, options.language());
         }
@@ -440,7 +441,10 @@ public final class InputPump implements AutoCloseable {
             try {
                 loop.execute(() -> {
                     if (isCurrent(attempt.generationKey) && eventEpoch.get() == epoch) {
-                        sttListener.accept(event, slot.language);
+                        String language = event.data().language() == null
+                                ? slot.language
+                                : event.data().language();
+                        sttListener.accept(event, language);
                     }
                 });
             } catch (IllegalStateException closedLoop) {
@@ -485,24 +489,6 @@ public final class InputPump implements AutoCloseable {
         }
     }
 
-    private static Throwable unwrap(Throwable failure) {
-        Throwable current = failure;
-        while (current instanceof CompletionException && current.getCause() != null) {
-            current = current.getCause();
-        }
-        return current;
-    }
-
-    private static RuntimeException propagate(Throwable failure) {
-        Throwable cause = unwrap(failure);
-        if (cause instanceof RuntimeException runtime) {
-            return runtime;
-        }
-        if (cause instanceof Error error) {
-            throw error;
-        }
-        return new IllegalStateException(cause);
-    }
 
     /** One provider generation with independently owned, handoff-transferable stream slots. */
     private static final class Attempt {

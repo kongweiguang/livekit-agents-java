@@ -12,6 +12,7 @@ import io.github.kongweiguang.livekit.agents.SessionOptions;
 import io.github.kongweiguang.livekit.agents.UserState;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
+import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TimerScheduler;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
@@ -37,7 +38,6 @@ import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -119,31 +119,7 @@ public final class PipelineEngine implements TurnEngine {
                 audioOutput,
                 textOutput,
                 speechResults::transition,
-                this::reportProviderFailure,
-                new SpeechRun.History() {
-                    @Override
-                    public ChatContext commitToolRequest(
-                            DefaultSpeechHandle handle,
-                            SpeechRequest request,
-                            String assistantPreamble,
-                            java.util.List<io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallItem> calls) {
-                        return speechResults.commitToolRequest(
-                                handle, request, assistantPreamble, calls);
-                    }
-
-                    @Override
-                    public ChatContext commitToolOutputs(
-                            DefaultSpeechHandle handle,
-                            SpeechRequest request,
-                            java.util.List<io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallOutputItem> outputs,
-                            java.util.List<SessionEvent.FunctionToolExecution> executions) {
-                        return speechResults.commitToolOutputs(
-                                handle, request, outputs, executions);
-                    }
-                },
-                this::requestHandoff,
-                session,
-                userdata);
+                this::reportProviderFailure);
         this.userTurnHooks = new UserTurnHooks(
                 tasks, session, userdata, context.events(), closed::get);
         if (audioInput != null && (providers.vad() != null || providers.stt() != null)) {
@@ -207,8 +183,9 @@ public final class PipelineEngine implements TurnEngine {
             handle.interrupt();
         } catch (Throwable failure) {
             if (!cancellationToken.isCancelled() && !handle.isInterrupted()) {
-                context.events().emit(new SessionEvent.ErrorOccurred(unwrap(failure)));
-                handle.fail(unwrap(failure));
+                Throwable cause = Exceptions.unwrap(failure);
+                context.events().emit(new SessionEvent.ErrorOccurred(cause));
+                handle.fail(cause);
             }
         } finally {
             try {
@@ -248,9 +225,9 @@ public final class PipelineEngine implements TurnEngine {
                     : output.clearBufferAndWait().join();
             SynchronizationResult result = run == null ? null : run.finishInterrupted(playout);
             if (result != null && result.interrupted()) {
-                String uncommitted = run.uncommittedAssistantText(result.committedText());
-                if (!uncommitted.isEmpty()) {
-                    speechResults.commitInterruptedAssistant(handle, request, uncommitted);
+                String committed = result.committedText();
+                if (!committed.isEmpty()) {
+                    speechResults.commitInterruptedAssistant(handle, request, committed);
                 }
             }
         } catch (CancellationException cancelled) {
@@ -259,7 +236,7 @@ public final class PipelineEngine implements TurnEngine {
             }
         } catch (Throwable failure) {
             reportProviderFailure(failure);
-            throw propagate(failure);
+            throw Exceptions.propagate(failure);
         } finally {
             if (run != null) {
                 speechRuns.remove(handle.generation(), run);
@@ -514,23 +491,7 @@ public final class PipelineEngine implements TurnEngine {
 
     private void reportProviderFailure(Throwable failure) {
         if (!closed.get() && context != null) {
-            context.events().emit(new SessionEvent.ErrorOccurred(unwrap(failure)));
-        }
-    }
-
-    /** Schedules an off-loop, generation-fenced handoff requested by a tool result. */
-    private void requestHandoff(Agent nextAgent) {
-        Objects.requireNonNull(nextAgent, "nextAgent");
-        try {
-            tasks.spawn("agent-handoff", ignored -> {
-                try {
-                    session.updateAgent(nextAgent).join();
-                } catch (Throwable failure) {
-                    reportProviderFailure(unwrap(failure));
-                }
-            });
-        } catch (Throwable failure) {
-            reportProviderFailure(failure);
+            context.events().emit(new SessionEvent.ErrorOccurred(Exceptions.unwrap(failure)));
         }
     }
 
@@ -538,7 +499,7 @@ public final class PipelineEngine implements TurnEngine {
     private AutoCloseable startEouEvaluation(
             TurnController.EouRequest request,
             BiConsumer<Long, TurnController.EouAction> decision) {
-        TurnDetector detector = options.turnDetector().orElse(null);
+        TurnDetector detector = agent.turnDetector().or(options::turnDetector).orElse(null);
         if (detector == null) {
             decision.accept(request.generation(), TurnController.EouAction.COMMIT_AT_MIN_DELAY);
             return () -> { };
@@ -625,7 +586,7 @@ public final class PipelineEngine implements TurnEngine {
             attempt.cancel();
             if (activityGeneration == activity && !closed.get()) {
                 LOGGER.warn("Unable to schedule semantic endpointing; using fixed delays", failure);
-                context.events().emit(new SessionEvent.ErrorOccurred(unwrap(failure)));
+                context.events().emit(new SessionEvent.ErrorOccurred(Exceptions.unwrap(failure)));
                 decision.accept(
                         request.generation(), TurnController.EouAction.COMMIT_AT_MIN_DELAY);
             }
@@ -649,7 +610,7 @@ public final class PipelineEngine implements TurnEngine {
                 }
                 if (failure != null) {
                     LOGGER.warn("Semantic endpointing failed; falling back to fixed delays", failure);
-                    context.events().emit(new SessionEvent.ErrorOccurred(unwrap(failure)));
+                    context.events().emit(new SessionEvent.ErrorOccurred(Exceptions.unwrap(failure)));
                     attempt.decision.accept(
                             attempt.turnGeneration,
                             TurnController.EouAction.COMMIT_AT_MIN_DELAY);
@@ -735,17 +696,6 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
-    private static RuntimeException propagate(Throwable failure) {
-        Throwable cause = unwrap(failure);
-        if (cause instanceof RuntimeException runtime) {
-            return runtime;
-        }
-        if (cause instanceof Error error) {
-            throw error;
-        }
-        return new IllegalStateException(cause);
-    }
-
     private void closeController() {
         TurnController current = controller;
         controller = null;
@@ -765,16 +715,6 @@ public final class PipelineEngine implements TurnEngine {
             throw new IllegalStateException("Turn engine is closed");
         }
         ensureLoop();
-    }
-
-    private static Throwable unwrap(Throwable failure) {
-        Throwable current = failure;
-        while ((current instanceof CompletionException
-                || current instanceof java.util.concurrent.ExecutionException)
-                && current.getCause() != null) {
-            current = current.getCause();
-        }
-        return current;
     }
 
     /** Immutable policy snapshot used by loop-side barge-in evaluation and off-loop input filtering. */

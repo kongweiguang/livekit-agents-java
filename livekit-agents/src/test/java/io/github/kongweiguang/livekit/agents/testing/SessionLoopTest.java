@@ -80,6 +80,28 @@ class SessionLoopTest {
     }
 
     @Test
+    void scheduleAfterCloseOrTimerRejectionBecomesIllegalState() {
+        SessionLoop loop = new SessionLoop("reject-loop", new TimerScheduler() {
+            @Override
+            public Cancellable schedule(Duration delay, Runnable action) {
+                throw new java.util.concurrent.RejectedExecutionException("timer closed");
+            }
+
+            @Override
+            public void close() {
+            }
+        });
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> loop.schedule(Duration.ofMillis(1), () -> { }))
+                .isInstanceOf(IllegalStateException.class)
+                .hasCauseInstanceOf(java.util.concurrent.RejectedExecutionException.class);
+        loop.close();
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> loop.schedule(Duration.ofMillis(1), () -> { }))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void submittedFailureIsCapturedWithoutKillingTheLoop() {
         SessionLoop loop = new SessionLoop("failure-loop", unusedTimers());
         AtomicReference<Throwable> failure = new AtomicReference<>();

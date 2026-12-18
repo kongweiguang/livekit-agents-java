@@ -63,8 +63,8 @@ public final class ChatContext {
      * Replaces the final assistant message with one of its prefixes.
      *
      * <p>The final history item must be an assistant message. Keeping an empty prefix as an empty
-     * message makes a zero-sample interruption explicit; the Phase 1 runtime may prune it when
-     * committing history.
+     * message makes a zero-sample interruption explicit; the runtime may prune it when committing
+     * history.
      */
     public ChatContext withTruncatedLastAssistant(String contentPrefix) {
         Objects.requireNonNull(contentPrefix, "contentPrefix");

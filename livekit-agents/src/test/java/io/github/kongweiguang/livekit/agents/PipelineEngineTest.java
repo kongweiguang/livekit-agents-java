@@ -22,8 +22,6 @@ import io.github.kongweiguang.livekit.agents.testing.ScriptedLlm;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedStt;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedTts;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedVad;
-import io.github.kongweiguang.livekit.agents.tools.Tool;
-import io.github.kongweiguang.livekit.agents.tools.ToolResult;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
@@ -87,19 +85,18 @@ class PipelineEngineTest {
     }
 
     @Test
-    void llmDeltasReachTtsBeforeLlmEosAndRequestContainsInstructionsAndTools() throws Exception {
+    void llmDeltasReachTtsBeforeLlmEosAndRequestContainsInstructions() throws Exception {
         ScriptedLlm llm = new ScriptedLlm(clock);
         ScriptedTts tts = new ScriptedTts(clock, 24_000, 1, 16);
         CountDownLatch llmOpened = new CountDownLatch(1);
         CountDownLatch ttsOpened = new CountDownLatch(1);
         CountDownLatch pushed = new CountDownLatch(2);
         AtomicReference<LlmRequest> request = new AtomicReference<>();
-        Tool tool = Tool.of("lookup", "Lookup", (args, context) -> ToolResult.text("ok"));
         AgentSession session = session(SessionOptions.builder()
                 .turnMode(TurnMode.MANUAL).llm(llm).tts(tts).clock(clock).build());
         ImmediateAudioOutput audio = new ImmediateAudioOutput();
         ImmediateTextOutput text = new ImmediateTextOutput();
-        Agent agent = Agent.builder().instructions("system-rule").tool(tool)
+        Agent agent = Agent.builder().instructions("system-rule")
                 .llmNode((delegate, llmRequest, token) -> {
                     request.set(llmRequest);
                     AsyncStream<LlmChunk> stream = delegate.chat(llmRequest, token);
@@ -113,7 +110,7 @@ class PipelineEngineTest {
         await(ttsOpened);
         assertThat(request.get().chatContext().items()).containsExactly(
                 ChatMessage.system("system-rule"), ChatMessage.user("question"));
-        assertThat(request.get().tools()).containsExactly(tool);
+        assertThat(request.get().cancellationToken()).isNotNull();
         ScriptedLlm.Call call = llm.latestCall();
         call.emit(LlmChunk.text("Hello"));
         await(() -> pushed.getCount() == 1);

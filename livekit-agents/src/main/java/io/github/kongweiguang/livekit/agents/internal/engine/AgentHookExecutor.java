@@ -12,7 +12,6 @@ import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.EventDispatcher;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
-import io.github.kongweiguang.livekit.agents.tools.Tool;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -49,8 +48,7 @@ public final class AgentHookExecutor {
         if (hook == null) {
             return CompletableFuture.completedFuture(null);
         }
-        AgentContext context = new DefaultAgentContext(
-                agent, session, chatContext, agent.tools(), userdata);
+        AgentContext context = new DefaultAgentContext(agent, session, chatContext, userdata);
         return spawn("agent-" + name, token -> hook.accept(context));
     }
 
@@ -61,7 +59,7 @@ public final class AgentHookExecutor {
             return CompletableFuture.completedFuture(null);
         }
         AgentContext context = new DefaultAgentContext(
-                turn.agent(), session, turn.chatContext(), turn.agent().tools(), userdata);
+                turn.agent(), session, turn.chatContext(), userdata);
         return spawn("agent-onUserTurnCompleted", token -> turn.agent()
                 .onUserTurnCompleted()
                 .orElseThrow()
@@ -87,19 +85,17 @@ public final class AgentHookExecutor {
         }
     }
 
-    /** Hook view retaining live userdata while keeping agent tools and history immutable. */
+    /** Hook view retaining live userdata while keeping history and agent snapshots immutable. */
     private record DefaultAgentContext(
             Agent agent,
             AgentSession session,
             ChatContext chatContext,
-            Map<String, Tool> tools,
             Map<String, Object> userdata) implements AgentContext {
         /** Validates the snapshot without copying the intentionally mutable userdata map. */
         public DefaultAgentContext {
             Objects.requireNonNull(agent, "agent");
             Objects.requireNonNull(session, "session");
             Objects.requireNonNull(chatContext, "chatContext");
-            Objects.requireNonNull(tools, "tools");
             Objects.requireNonNull(userdata, "userdata");
         }
     }

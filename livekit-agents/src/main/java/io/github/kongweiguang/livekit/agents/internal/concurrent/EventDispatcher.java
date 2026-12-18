@@ -5,12 +5,14 @@ package io.github.kongweiguang.livekit.agents.internal.concurrent;
 
 import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.SessionEvent;
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
@@ -76,6 +78,26 @@ public final class EventDispatcher implements AutoCloseable {
         if (closed.compareAndSet(false, true)) {
             listeners.clear();
             executor.shutdown();
+        }
+    }
+
+    /**
+     * Waits for already accepted events to finish delivery.
+     *
+     * <p>Close coordination uses this barrier so a terminal event reaches listeners before the
+     * session's public {@code closed()} future completes. The timeout bounds a slow or blocked
+     * listener without delaying shutdown indefinitely.
+     */
+    public boolean awaitTermination(Duration timeout) {
+        Objects.requireNonNull(timeout, "timeout");
+        if (timeout.isNegative()) {
+            throw new IllegalArgumentException("timeout must not be negative");
+        }
+        try {
+            return executor.awaitTermination(timeout.toNanos(), TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 

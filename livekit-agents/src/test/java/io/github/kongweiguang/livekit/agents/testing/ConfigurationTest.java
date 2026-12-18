@@ -3,6 +3,7 @@
  */
 package io.github.kongweiguang.livekit.agents.testing;
 
+import static io.github.kongweiguang.livekit.agents.SessionOptionsTestSupport.withClock;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -15,9 +16,9 @@ import io.github.kongweiguang.livekit.agents.SessionOptions;
 import io.github.kongweiguang.livekit.agents.UserState;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
+import io.github.kongweiguang.livekit.agents.model.Stt.SttOptions;
+import io.github.kongweiguang.livekit.agents.model.Tts.TtsOptions;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
-import io.github.kongweiguang.livekit.agents.tools.Tool;
-import io.github.kongweiguang.livekit.agents.tools.ToolResult;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
@@ -37,12 +38,15 @@ class ConfigurationTest {
         ScriptedStt stt = new ScriptedStt(clock);
         ScriptedLlm llm = new ScriptedLlm(clock);
         ScriptedTts tts = new ScriptedTts(clock);
-        SessionOptions options = SessionOptions.builder()
+        SttOptions sttOptions = new SttOptions("zh", false);
+        TtsOptions ttsOptions = new TtsOptions("zh", "voice-a");
+        SessionOptions options = withClock(SessionOptions.builder()
                 .vad(vad)
                 .stt(stt)
                 .llm(llm)
                 .tts(tts)
-                .clock(clock)
+                .sttOptions(sttOptions)
+                .ttsOptions(ttsOptions), clock)
                 .build();
 
         assertThat(options.vad()).contains(vad);
@@ -51,7 +55,8 @@ class ConfigurationTest {
         assertThat(options.tts()).contains(tts);
         assertThat(options.turnMode()).isEqualTo(TurnMode.VAD);
         assertThat(options.turnDetector()).isEmpty();
-        assertThat(options.maxToolSteps()).isEqualTo(8);
+        assertThat(options.sttOptions()).isEqualTo(sttOptions);
+        assertThat(options.ttsOptions()).isEqualTo(ttsOptions);
         assertThat(options.userAwayTimeout()).isEqualTo(Duration.ofSeconds(15));
         assertThat(options.sessionCloseTimeout()).isEqualTo(Duration.ofSeconds(5));
         assertThat(options.clock()).isSameAs(clock);
@@ -62,14 +67,15 @@ class ConfigurationTest {
         assertThat(copy.vad()).contains(vad);
         assertThat(copy.clock()).isSameAs(clock);
         assertThat(copy.turnDetector()).isEmpty();
+        assertThat(copy.sttOptions()).isEqualTo(sttOptions);
+        assertThat(copy.ttsOptions()).isEqualTo(ttsOptions);
     }
 
     @Test
     void sessionOptionsAllowOptionalProvidersButValidateEouDetector() {
         FakeClock clock = new FakeClock();
-        SessionOptions manual = SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL)
-                .clock(clock)
+        SessionOptions manual = withClock(SessionOptions.builder()
+                .turnMode(TurnMode.MANUAL), clock)
                 .build();
         assertThat(manual.vad()).isEmpty();
         assertThat(manual.stt()).isEmpty();
@@ -78,11 +84,11 @@ class ConfigurationTest {
         assertThat(manual.toBuilder().vad(null).stt(null).llm(null).tts(null).build().vad())
                 .isEmpty();
 
-        SessionOptions sttWithoutVad = SessionOptions.builder()
+        SessionOptions sttWithoutVad = withClock(SessionOptions.builder()
                 .stt(new ScriptedStt(clock))
                 .llm(new ScriptedLlm(clock))
                 .tts(new ScriptedTts(clock))
-                .turnMode(TurnMode.STT)
+                .turnMode(TurnMode.STT), clock)
                 .build();
         assertThat(sttWithoutVad.vad()).isEmpty();
         assertThat(sttWithoutVad.stt()).isPresent();
@@ -99,8 +105,6 @@ class ConfigurationTest {
     void sessionOptionsValidateNumericAndDurationBoundaries() {
         FakeClock clock = new FakeClock();
 
-        assertThatThrownBy(() -> validOptionsBuilder(clock).maxToolSteps(0).build())
-                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> validOptionsBuilder(clock)
                 .userAwayTimeout(Duration.ZERO)
                 .build())
@@ -109,6 +113,10 @@ class ConfigurationTest {
                 .sessionCloseTimeout(Duration.ofNanos(-1))
                 .build())
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SessionOptions.builder().sttOptions(null))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> SessionOptions.builder().ttsOptions(null))
+                .isInstanceOf(NullPointerException.class);
     }
 
     @Test
@@ -216,14 +224,18 @@ class ConfigurationTest {
     }
 
     @Test
-    void agentBuilderComposesToolsHooksContextAndNodes() {
+    void agentBuilderComposesOptionsHooksAndNodes() {
         AtomicInteger enters = new AtomicInteger();
-        Tool tool = Tool.of("lookup", "Lookup", (args, context) -> ToolResult.text("ok"));
         ChatContext initial = new ChatContext(List.of(ChatMessage.system("system")));
+        ScriptedTurnDetector detector = new ScriptedTurnDetector(new FakeClock());
+        SttOptions sttOptions = new SttOptions("en", false);
+        TtsOptions ttsOptions = new TtsOptions("en", "warm");
         Agent agent = Agent.builder()
                 .id("agent-1")
                 .instructions("Be concise")
-                .tool(tool)
+                .turnDetector(detector)
+                .sttOptions(sttOptions)
+                .ttsOptions(ttsOptions)
                 .chatContext(initial)
                 .onEnter(context -> enters.incrementAndGet())
                 .onUserTurnCompleted((context, chat, message) -> { })
@@ -234,7 +246,9 @@ class ConfigurationTest {
 
         assertThat(agent.id()).isEqualTo("agent-1");
         assertThat(agent.instructions()).isEqualTo("Be concise");
-        assertThat(agent.tools()).containsEntry("lookup", tool);
+        assertThat(agent.turnDetector()).contains(detector);
+        assertThat(agent.sttOptions()).contains(sttOptions);
+        assertThat(agent.ttsOptions()).contains(ttsOptions);
         assertThat(agent.chatContext()).isSameAs(initial);
         assertThat(agent.onEnter()).isPresent();
         assertThat(agent.onUserTurnCompleted()).isPresent();
@@ -243,11 +257,12 @@ class ConfigurationTest {
         assertThat(agent.ttsNode()).isPresent();
         agent.onEnter().orElseThrow().accept(null);
         assertThat(enters).hasValue(1);
-        assertThatThrownBy(() -> agent.tools().put("other", tool))
-                .isInstanceOf(UnsupportedOperationException.class);
-        assertThat(agent.toBuilder().build().tools()).isEqualTo(agent.tools());
-        assertThatThrownBy(() -> Agent.builder().tool(tool).tool(tool))
-                .isInstanceOf(AgentConfigurationException.class);
+        Agent copy = agent.toBuilder().build();
+        assertThat(copy.turnDetector()).contains(detector);
+        assertThat(copy.sttOptions()).contains(sttOptions);
+        assertThat(copy.ttsOptions()).contains(ttsOptions);
+        assertThat(agent.toBuilder().turnDetector(null).sttOptions(null).ttsOptions(null)
+                .build().turnDetector()).isEmpty();
     }
 
     @Test
@@ -283,7 +298,7 @@ class ConfigurationTest {
     }
 
     @Test
-    void agentEouOverrideStillRequiresDetector() {
+    void agentEouOverrideRequiresEffectiveDetector() {
         FakeClock clock = new FakeClock();
         AgentSession session = new AgentSession(validOptionsBuilder(clock).build());
         session.start(Agent.builder().build(), null, null, null).join();
@@ -292,6 +307,12 @@ class ConfigurationTest {
         assertThatThrownBy(() -> session.updateAgent(eouAgent))
                 .isInstanceOf(AgentConfigurationException.class)
                 .hasMessageContaining("turnDetector");
+
+        Agent withDetector = Agent.builder()
+                .turnMode(TurnMode.EOU)
+                .turnDetector(new ScriptedTurnDetector(clock))
+                .build();
+        session.updateAgent(withDetector).join();
         session.close();
     }
 
@@ -328,11 +349,10 @@ class ConfigurationTest {
     }
 
     private static SessionOptions.Builder validOptionsBuilder(FakeClock clock) {
-        return SessionOptions.builder()
+        return withClock(SessionOptions.builder()
                 .vad(new ScriptedVad(clock))
                 .stt(new ScriptedStt(clock))
                 .llm(new ScriptedLlm(clock))
-                .tts(new ScriptedTts(clock))
-                .clock(clock);
+                .tts(new ScriptedTts(clock)), clock);
     }
 }

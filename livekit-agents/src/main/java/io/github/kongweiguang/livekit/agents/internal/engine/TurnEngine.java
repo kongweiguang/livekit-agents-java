@@ -6,12 +6,9 @@ package io.github.kongweiguang.livekit.agents.internal.engine;
 import io.github.kongweiguang.livekit.agents.Agent;
 import io.github.kongweiguang.livekit.agents.AgentState;
 import io.github.kongweiguang.livekit.agents.CancellationToken;
-import io.github.kongweiguang.livekit.agents.SessionEvent;
 import io.github.kongweiguang.livekit.agents.UserState;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
-import io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallItem;
-import io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallOutputItem;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.EventDispatcher;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
@@ -19,12 +16,11 @@ import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
-import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Internal seam between session control and deterministic Phase 1 or streaming Phase 3 engines.
+ * Internal seam between session control and deterministic text-only or streaming engines.
  *
  * <p>All callbacks except {@link #executeSpeech} and {@link #interruptActiveSpeech} run on the
  * session loop. Those two execution callbacks run on owned virtual threads and must fence every
@@ -108,24 +104,6 @@ public interface TurnEngine extends AutoCloseable {
         default boolean commitInterruptedAssistantMessage(
                 DefaultSpeechHandle handle, SpeechRequest request, ChatMessage message) {
             return false;
-        }
-
-        /** Appends a tool-step preamble and function calls atomically, returning the new snapshot. */
-        default ChatContext commitToolRequest(
-                DefaultSpeechHandle handle,
-                SpeechRequest request,
-                String assistantPreamble,
-                List<FunctionCallItem> calls) {
-            return null;
-        }
-
-        /** Appends ordered tool outputs and emits their execution event, returning the new snapshot. */
-        default ChatContext commitToolOutputs(
-                DefaultSpeechHandle handle,
-                SpeechRequest request,
-                List<FunctionCallOutputItem> outputs,
-                List<SessionEvent.FunctionToolExecution> executions) {
-            return null;
         }
 
         /** Interrupts active speech and returns its barrier/prefix-commit completion. */

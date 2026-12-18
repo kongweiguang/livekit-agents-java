@@ -3,6 +3,8 @@
  */
 package io.github.kongweiguang.livekit.agents.model;
 
+import io.github.kongweiguang.livekit.agents.CancellationToken;
+import io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel;
 import java.time.Duration;
 import java.util.Iterator;
 import java.util.List;
@@ -30,6 +32,32 @@ public interface AsyncStream<T> extends AutoCloseable, Iterable<T> {
     @Override
     void close();
 
+    /**
+     * Push-based bounded channel that implements this stream contract.
+     *
+     * <p>This is the primary bridge for external agent frameworks: producers push tokens or
+     * events from any thread while the runtime consumes the same object as an {@link AsyncStream}.
+     * Bounded capacity preserves backpressure and lets {@link #send(Object, CancellationToken)}
+     * wake promptly on cancellation without polling.
+     */
+    interface Channel<T> extends AsyncStream<T> {
+        /** Appends an item, waiting while full and honoring the supplied cancellation token. */
+        void send(T item, CancellationToken token);
+
+        /** Appends an item only when capacity remains and the channel has not terminated. */
+        boolean trySend(T item);
+
+        /** Signals clean end-of-stream after all previously accepted items are drained. */
+        void complete();
+
+        /** Signals terminal failure after all previously accepted items are drained. */
+        void fail(Throwable error);
+
+        /** Immediately aborts the channel, dropping buffered items and waking all waiters. */
+        @Override
+        void close();
+    }
+
     /** Returns an in-memory stream over an immutable copy of {@code items}. */
     static <T> AsyncStream<T> of(List<? extends T> items) {
         Objects.requireNonNull(items, "items");
@@ -38,6 +66,17 @@ public interface AsyncStream<T> extends AutoCloseable, Iterable<T> {
 
     static <T> AsyncStream<T> empty() {
         return new ListAsyncStream<>(List.of());
+    }
+
+    /**
+     * Creates a bounded multi-producer, single-consumer channel backed by lock/condition waits.
+     *
+     * <p>Capacity is validated eagerly so misconfiguration fails at construction rather than on a
+     * producer thread. The channel uses {@link java.util.concurrent.locks.ReentrantLock} rather
+     * than monitors so blocking waits on virtual threads do not pin carrier threads.
+     */
+    static <T> Channel<T> channel(int capacity) {
+        return new AsyncChannel<>(capacity);
     }
 
     /** Consumes this single-consumer stream; calling iterator more than once is not supported. */

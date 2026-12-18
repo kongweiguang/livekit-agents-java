@@ -156,7 +156,7 @@ public final class DefaultSpeechHandle implements SpeechHandle {
     }
 
     /**
-     * Completes with the same terminal outcome as {@link #awaitDone()}; Phase 1 has no separate
+     * Completes with the same terminal outcome as {@link #awaitDone()}; there is no separate
      * native audio playout barrier.
      */
     @Override

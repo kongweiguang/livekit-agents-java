@@ -94,15 +94,19 @@ public final class SessionLoop implements AutoCloseable {
         Objects.requireNonNull(delay, "delay");
         Objects.requireNonNull(action, "action");
         ensureOpen();
-        return timers.schedule(delay, () -> {
-            if (!closed.get()) {
-                try {
-                    execute(action);
-                } catch (IllegalStateException ignored) {
-                    // Close won the race; cancellation of the timer is best-effort at this point.
+        try {
+            return timers.schedule(delay, () -> {
+                if (!closed.get()) {
+                    try {
+                        execute(action);
+                    } catch (IllegalStateException ignored) {
+                        // Close won the race; cancellation of the timer is best-effort at this point.
+                    }
                 }
-            }
-        });
+            });
+        } catch (RejectedExecutionException rejected) {
+            throw new IllegalStateException("Session loop is closed", rejected);
+        }
     }
 
     /** Stops timer production and gracefully drains work accepted before closure. */

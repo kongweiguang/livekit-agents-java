@@ -13,6 +13,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -34,7 +36,7 @@ public final class TaskGroup implements AutoCloseable {
     private final Condition terminated = lock.newCondition();
     private final Map<Task, Boolean> tasks = new LinkedHashMap<>();
     private final Set<Thread> cancellationWorkers = new HashSet<>();
-    private final CancellationToken.Registration parentRegistration;
+    private volatile CancellationToken.Registration parentRegistration;
 
     private long nextTaskId;
     private boolean closed;
@@ -44,11 +46,21 @@ public final class TaskGroup implements AutoCloseable {
         this(name, CancellationToken.none());
     }
 
-    /** Creates a scope whose current and future tasks are cancelled when the parent is cancelled. */
+    /**
+     * Creates a scope whose current and future tasks are cancelled when the parent is cancelled.
+     *
+     * <p>The parent callback may run synchronously during registration or concurrently on the
+     * cancelling thread, so registration assignment is null-safe and idempotent rather than
+     * assuming the field is already populated.
+     */
     public TaskGroup(String name, CancellationToken parent) {
         this.name = Objects.requireNonNull(name, "name");
         Objects.requireNonNull(parent, "parent");
-        this.parentRegistration = parent.onCancel(this::close);
+        CancellationToken.Registration registration = parent.onCancel(this::close);
+        this.parentRegistration = registration;
+        if (parent.isCancelled()) {
+            close();
+        }
     }
 
     /**
@@ -95,34 +107,48 @@ public final class TaskGroup implements AutoCloseable {
     /**
      * Closes the scope and waits for cooperative tasks until the deadline.
 
-     * <p>This method must be called outside the group's own tasks; otherwise a task would wait for
-     * itself. A false result means one or more external or uncooperative tasks outlived the bound.
+     * <p>Cancellation tokens are marked before threads are interrupted so cooperative shutdown
+     * code observes {@code token.isCancelled() == true} and never reports an interrupt as an
+     * unexpected failure. Cancellation hooks still run on tracked workers so a blocking hook
+     * cannot consume the caller's close budget.
      */
     public boolean closeAndAwait(Duration timeout) {
         Objects.requireNonNull(timeout, "timeout");
         if (timeout.isNegative()) {
             throw new IllegalArgumentException("timeout must not be negative");
         }
-        long deadline = saturatingAdd(System.nanoTime(), toNanosSaturated(timeout));
+        long startNanos = System.nanoTime();
+        long budgetNanos = toNanosSaturated(timeout);
         List<Task> current = markClosed();
-        parentRegistration.close();
+        closeParentRegistration();
+        for (Task task : current) {
+            startCancellationWorker(task);
+        }
+        /*
+         * Source.cancel marks the token cancelled before invoking the task's hooks; waiting for
+         * that marker guarantees interrupts never race ahead of token cancellation while still
+         * letting blocking user hooks run off the close caller's thread.
+         */
+        for (Task task : current) {
+            if (!awaitCancellationStarted(task, startNanos, budgetNanos)) {
+                break;
+            }
+        }
         for (Task task : current) {
             Thread thread = task.thread;
             if (thread != null) {
                 thread.interrupt();
             }
         }
-        for (Task task : current) {
-            startCancellationWorker(task);
-        }
 
         lock.lock();
         try {
             while (!tasks.isEmpty() || !cancellationWorkers.isEmpty()) {
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) {
+                long elapsed = System.nanoTime() - startNanos;
+                if (elapsed >= budgetNanos) {
                     break;
                 }
+                long remaining = budgetNanos - elapsed;
                 try {
                     terminated.awaitNanos(remaining);
                 } catch (InterruptedException interrupted) {
@@ -149,7 +175,7 @@ public final class TaskGroup implements AutoCloseable {
     @Override
     public void close() {
         markClosed();
-        parentRegistration.close();
+        closeParentRegistration();
         cancelAll();
     }
 
@@ -224,6 +250,14 @@ public final class TaskGroup implements AutoCloseable {
         }
     }
 
+    /** Closes the parent registration only after it has been assigned. */
+    private void closeParentRegistration() {
+        CancellationToken.Registration registration = parentRegistration;
+        if (registration != null) {
+            registration.close();
+        }
+    }
+
     /** Starts a tracked worker so a blocking hook cannot consume the caller's close deadline. */
     private void startCancellationWorker(Task task) {
         lock.lock();
@@ -241,6 +275,21 @@ public final class TaskGroup implements AutoCloseable {
             }
         } finally {
             lock.unlock();
+        }
+    }
+
+    /** Waits for the token's cancelled marker without waiting for potentially blocking hooks. */
+    private static boolean awaitCancellationStarted(
+            Task task, long startNanos, long budgetNanos) {
+        long elapsed = System.nanoTime() - startNanos;
+        if (elapsed >= budgetNanos) {
+            return false;
+        }
+        try {
+            return task.cancellationStarted.await(budgetNanos - elapsed, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
@@ -293,23 +342,17 @@ public final class TaskGroup implements AutoCloseable {
         }
     }
 
-    /** Avoids deadline wraparound for very large caller-supplied durations. */
-    private static long saturatingAdd(long left, long right) {
-        long result = left + right;
-        if (((left ^ result) & (right ^ result)) < 0) {
-            return Long.MAX_VALUE;
-        }
-        return result;
-    }
-
     /** One owned virtual thread and its child cancellation/completion state. */
     public static final class Task {
         private final CancellationToken.Source source;
         private final CompletableFuture<Void> completion = new CompletableFuture<>();
+        private final CountDownLatch cancellationStarted = new CountDownLatch(1);
         private volatile Thread thread;
 
         private Task(CancellationToken.Source source) {
             this.source = source;
+            /* Registered before the task starts so it runs before any user cancellation hook. */
+            source.onCancel(cancellationStarted::countDown);
         }
 
         /** Returns the child token passed to this task. */

@@ -5,6 +5,7 @@ package io.github.kongweiguang.livekit.agents.internal.model;
 
 import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel;
+import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.Stt;
@@ -293,7 +294,7 @@ public final class SttStreamAdapter implements Stt {
 
         /** First failure wins; accepted output remains drainable before the terminal cause. */
         private void fail(Throwable thrown) {
-            Throwable cause = unwrap(thrown);
+            Throwable cause = Exceptions.unwrap(thrown);
             if (failure.compareAndSet(null, cause)) {
                 output.fail(cause);
                 cancellation.cancel();
@@ -320,12 +321,6 @@ public final class SttStreamAdapter implements Stt {
             }
         }
 
-        private static Throwable unwrap(Throwable thrown) {
-            if (thrown instanceof CompletionException && thrown.getCause() != null) {
-                return thrown.getCause();
-            }
-            return thrown;
-        }
 
         /**
          * Waits without uninterruptible Future.join() semantics and cancels the provider future.
@@ -345,7 +340,7 @@ public final class SttStreamAdapter implements Stt {
                     if (thrown == null) {
                         result.complete(value);
                     } else {
-                        result.completeExceptionally(unwrap(thrown));
+                        result.completeExceptionally(Exceptions.unwrap(thrown));
                     }
                 });
                 cancellationToken.throwIfCancelled();

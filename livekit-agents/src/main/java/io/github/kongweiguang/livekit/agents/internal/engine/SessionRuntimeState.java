@@ -10,14 +10,11 @@ import io.github.kongweiguang.livekit.agents.UserState;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
-import io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallItem;
-import io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallOutputItem;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.EventDispatcher;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechScheduler;
-import java.util.List;
 import java.util.Objects;
 
 /**
@@ -99,7 +96,7 @@ public final class SessionRuntimeState implements TurnEngine.Context {
      * Bumps the activity generation, publishes the new agent, and appends one handoff marker.
      *
      * <p>A non-empty agent-supplied chat context replaces history; otherwise the session history is
-     * carried forward so committed tool outputs immediately before a tool handoff are preserved.
+     * carried forward so the conversation remains continuous across the handoff.
      */
     public long completeHandoff(
             Agent nextAgent, String fromAgentId, String handoffMessage) {
@@ -234,46 +231,6 @@ public final class SessionRuntimeState implements TurnEngine.Context {
         }
         appendChatItem(message);
         return true;
-    }
-
-    @Override
-    public ChatContext commitToolRequest(
-            DefaultSpeechHandle handle,
-            SpeechRequest request,
-            String assistantPreamble,
-            List<FunctionCallItem> calls) {
-        if (!loop.isOnLoop()
-                || handle.isDone()
-                || !isCurrent(request.activityGeneration(), handle.generation())) {
-            return null;
-        }
-        if (assistantPreamble != null && !assistantPreamble.isBlank()) {
-            appendChatItem(ChatMessage.assistant(assistantPreamble));
-        }
-        for (FunctionCallItem call : calls) {
-            appendChatItem(call);
-        }
-        return chatContext;
-    }
-
-    @Override
-    public ChatContext commitToolOutputs(
-            DefaultSpeechHandle handle,
-            SpeechRequest request,
-            List<FunctionCallOutputItem> outputs,
-            List<SessionEvent.FunctionToolExecution> executions) {
-        if (!loop.isOnLoop()
-                || handle.isDone()
-                || !isCurrent(request.activityGeneration(), handle.generation())) {
-            return null;
-        }
-        for (FunctionCallOutputItem output : outputs) {
-            appendChatItem(output);
-        }
-        if (!executions.isEmpty()) {
-            events.emit(new SessionEvent.FunctionToolsExecuted(executions));
-        }
-        return chatContext;
     }
 
     @Override

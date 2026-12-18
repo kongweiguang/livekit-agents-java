@@ -17,11 +17,11 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * Bounded multi-producer, single-consumer FIFO channel with explicit terminal semantics.
  *
- * <p>{@link #complete()} and {@link #fail(Throwable)} preserve buffered items; {@link #abort()}
+ * <p>{@link #complete()} and {@link #fail(Throwable)} preserve buffered items; {@link #close()}
  * drops them. All waits use {@link ReentrantLock} conditions so cancellation and closure wake
  * blocked virtual threads without monitor pinning.
  */
-public final class AsyncChannel<T> implements AsyncStream<T> {
+public final class AsyncChannel<T> implements AsyncStream.Channel<T> {
     private enum Terminal {
         COMPLETED,
         FAILED,
@@ -52,13 +52,19 @@ public final class AsyncChannel<T> implements AsyncStream<T> {
     }
 
     /**
-     * Adds an item and returns true, waiting while full and abandoning the wait immediately on
-     * cancellation or any terminal transition.
+     * Adds an item, waiting while full and abandoning the wait immediately on cancellation or any
+     * terminal transition.
+     *
+     * <p>The fast path stays completely lock-local and avoids allocating a cancellation
+     * registration for every accepted token, which matters on per-frame audio/token hot paths.
+     * A registration is created only when the producer must actually block; if a woken producer
+     * exits without filling available space it wakes peers so multi-producer waiters cannot be
+     * stranded by cancellation or interruption.
      */
-    public boolean send(T item, CancellationToken token) {
+    @Override
+    public void send(T item, CancellationToken token) {
         Objects.requireNonNull(item, "item");
         Objects.requireNonNull(token, "token");
-        CancellationToken.Registration registration = token.onCancel(this::signalAll);
         lock.lock();
         try {
             while (true) {
@@ -67,20 +73,39 @@ public final class AsyncChannel<T> implements AsyncStream<T> {
                 if (queue.size() < capacity) {
                     queue.addLast(item);
                     notEmpty.signal();
-                    return true;
+                    return;
                 }
-                notFull.await();
+                CancellationToken.Registration registration = token.onCancel(this::signalAll);
+                try {
+                    while (true) {
+                        token.throwIfCancelled();
+                        throwIfProducerEnded();
+                        if (queue.size() < capacity) {
+                            queue.addLast(item);
+                            notEmpty.signal();
+                            return;
+                        }
+                        try {
+                            notFull.await();
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new CancellationException("Interrupted while sending to channel");
+                        }
+                    }
+                } finally {
+                    registration.close();
+                    if (queue.size() < capacity) {
+                        notFull.signalAll();
+                    }
+                }
             }
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new CancellationException("Interrupted while sending to channel");
         } finally {
-            registration.close();
             lock.unlock();
         }
     }
 
     /** Adds an item only when space remains and the channel is still open. */
+    @Override
     public boolean trySend(T item) {
         Objects.requireNonNull(item, "item");
         lock.lock();
@@ -97,6 +122,7 @@ public final class AsyncChannel<T> implements AsyncStream<T> {
     }
 
     /** Marks clean EOS without discarding accepted items or requiring buffer space. */
+    @Override
     public void complete() {
         lock.lock();
         try {
@@ -110,6 +136,7 @@ public final class AsyncChannel<T> implements AsyncStream<T> {
     }
 
     /** Marks terminal failure without discarding items accepted before the failure. */
+    @Override
     public void fail(Throwable cause) {
         Objects.requireNonNull(cause, "cause");
         lock.lock();
@@ -161,7 +188,7 @@ public final class AsyncChannel<T> implements AsyncStream<T> {
         if (timeout.isNegative()) {
             throw new IllegalArgumentException("timeout must not be negative");
         }
-        long remaining = timeout.toNanos();
+        long remaining = toNanosSaturated(timeout);
         lock.lock();
         try {
             while (queue.isEmpty() && terminal == null) {
@@ -200,7 +227,10 @@ public final class AsyncChannel<T> implements AsyncStream<T> {
     private Optional<T> drainOrTerminal() {
         if (!queue.isEmpty()) {
             T item = queue.removeFirst();
-            notFull.signal();
+            if (queue.size() < capacity) {
+                /* Wake every producer so a cancelled winner cannot strand the next waiter. */
+                notFull.signalAll();
+            }
             return Optional.of(item);
         }
         if (terminal == Terminal.FAILED) {
@@ -239,5 +269,14 @@ public final class AsyncChannel<T> implements AsyncStream<T> {
     private void signalAllLocked() {
         notEmpty.signalAll();
         notFull.signalAll();
+    }
+
+    /** Converts arbitrarily large durations to a safe nanosecond wait bound. */
+    private static long toNanosSaturated(Duration timeout) {
+        try {
+            return timeout.toNanos();
+        } catch (ArithmeticException tooLarge) {
+            return Long.MAX_VALUE;
+        }
     }
 }

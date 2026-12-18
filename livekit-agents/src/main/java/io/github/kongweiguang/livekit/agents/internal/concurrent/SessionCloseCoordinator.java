@@ -8,7 +8,6 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -55,7 +54,7 @@ public final class SessionCloseCoordinator {
         return closeStarted.get();
     }
 
-    /** Returns the single future completed after cleanup; the terminal event follows during finalization. */
+    /** Returns the single future completed after cleanup and terminal-event delivery. */
     public CompletableFuture<Void> closed() {
         return closedFuture;
     }
@@ -79,7 +78,7 @@ public final class SessionCloseCoordinator {
             return;
         }
         try {
-            join(loop.submit(() -> {
+            Exceptions.join(loop.submit(() -> {
                 owner.closeOnLoop();
                 return null;
             }));
@@ -97,7 +96,7 @@ public final class SessionCloseCoordinator {
     private void finishClose() {
         try {
             try {
-                join(loop.submit(() -> null));
+                Exceptions.join(loop.submit(() -> null));
             } catch (IllegalStateException closedLoop) {
                 // The loop is already closed; remaining resource cleanup still proceeds.
             }
@@ -120,9 +119,21 @@ public final class SessionCloseCoordinator {
             } catch (Throwable failure) {
                 owner.reportError(failure);
             } finally {
-                closedFuture.complete(null);
-                events.emit(new SessionEvent.SessionClosed());
-                events.close();
+                /*
+                 * Deliver SessionClosed and drain the dispatcher before publishing closedFuture:
+                 * callers that tear down listener-owned resources after awaiting closed() must not
+                 * race the final event delivery.
+                 */
+                try {
+                    events.emit(new SessionEvent.SessionClosed());
+                } finally {
+                    events.close();
+                    if (!events.awaitTermination(closeTimeout)) {
+                        LOGGER.warn("{} event dispatcher outlived close timeout {}",
+                                sessionName, closeTimeout);
+                    }
+                    closedFuture.complete(null);
+                }
             }
         }
     }
@@ -142,22 +153,6 @@ public final class SessionCloseCoordinator {
         } catch (Throwable failure) {
             LOGGER.warn("Failed to close {} for {}", resource.name(), sessionName, failure);
             owner.reportError(failure);
-        }
-    }
-
-    /** Waits for loop work while preserving the original failure type. */
-    private static <T> T join(CompletableFuture<T> future) {
-        try {
-            return future.join();
-        } catch (CompletionException failure) {
-            Throwable cause = failure.getCause();
-            if (cause instanceof RuntimeException runtime) {
-                throw runtime;
-            }
-            if (cause instanceof Error error) {
-                throw error;
-            }
-            throw new IllegalStateException(cause);
         }
     }
 

@@ -51,7 +51,7 @@ public final class TranscriptPublisher implements TextOutput {
 
     /**
      * Publishes one complete assistant message. Each call is a new segment, which also makes the
-     * Phase 1 TextOutput bridge emit a final lk.transcription rather than an unrelated chat packet.
+     * TextOutput bridge emit a final lk.transcription rather than an unrelated chat packet.
      */
     @Override
     public CompletableFuture<Void> sendText(String text) {

@@ -15,16 +15,12 @@ import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.SessionOptions;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
+import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.model.Tts.SynthesizedAudio;
 import io.github.kongweiguang.livekit.agents.model.Tts.TimedText;
 import io.github.kongweiguang.livekit.agents.model.Tts.TtsEvent;
-import io.github.kongweiguang.livekit.agents.tools.Tool;
-import io.github.kongweiguang.livekit.agents.tools.ToolArguments;
-import io.github.kongweiguang.livekit.agents.tools.ToolContext;
-import io.github.kongweiguang.livekit.agents.tools.ToolResult;
-import io.github.kongweiguang.livekit.agents.tools.ToolSchema;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import java.net.URI;
@@ -235,7 +231,7 @@ class ExamplesSmokeTest {
     }
 
     @Test
-    void customHttpExampleCompilesWiringAndExposesToolHandoff() throws Exception {
+    void customHttpExampleCompilesWiringAndHooks() throws Exception {
         CustomHttpAgentExample example = new CustomHttpAgentExample(
                 URI.create("http://127.0.0.1:9/asr"),
                 URI.create("http://127.0.0.1:9/llm"),
@@ -252,55 +248,13 @@ class ExamplesSmokeTest {
 
         Agent agent = example.agent();
         assertThat(agent.id()).isEqualTo("http-triage-agent");
-        assertThat(agent.tools()).containsKeys("lookupOrder", "escalateToSpecialist");
         assertThat(agent.onEnter()).isPresent();
         assertThat(agent.onUserTurnCompleted()).isPresent();
         assertThat(agent.llmNode()).isPresent();
-
-        Tool escalate = agent.tools().get("escalateToSpecialist");
-        ToolSchema schema = escalate.schema();
-        assertThat(schema.toJsonSchema())
-                .contains("\"required\":[\"reason\"]")
-                .contains("\"additionalProperties\":false");
+        assertThat(agent.llm()).isEmpty();
 
         try (AgentSession session = new AgentSession(options)) {
             session.start(agent, null, null, null).get(5, TimeUnit.SECONDS);
-            ToolContext context = new ToolContext() {
-                @Override
-                public String callId() {
-                    return "call-1";
-                }
-
-                @Override
-                public String toolName() {
-                    return escalate.name();
-                }
-
-                @Override
-                public AgentSession session() {
-                    return session;
-                }
-
-                @Override
-                public CancellationToken cancellationToken() {
-                    return CancellationToken.none();
-                }
-
-                @Override
-                public Map<String, Object> userdata() {
-                    return session.userdata();
-                }
-            };
-            ToolResult result = escalate.execute(
-                    ToolArguments.of("{\"reason\":\"billing question\"}"), context);
-            assertThat(result).isInstanceOf(ToolResult.Handoff.class);
-            ToolResult.Handoff handoff = (ToolResult.Handoff) result;
-            assertThat(handoff.nextAgent().id()).isEqualTo("billing-specialist");
-            assertThat(handoff.message()).contains("billing question");
-            assertThat(session.userdata()).containsEntry("handoffReason", "billing question");
-            assertThatThrownBy(() -> escalate.execute(ToolArguments.empty(), context))
-                    .isInstanceOf(java.util.NoSuchElementException.class);
-
             AgentContext hookContext = new AgentContext() {
                 @Override
                 public Agent agent() {
@@ -315,11 +269,6 @@ class ExamplesSmokeTest {
                 @Override
                 public ChatContext chatContext() {
                     return ChatContext.empty();
-                }
-
-                @Override
-                public Map<String, Tool> tools() {
-                    return agent.tools();
                 }
 
                 @Override
@@ -343,8 +292,7 @@ class ExamplesSmokeTest {
 
     @Test
     void heuristicTurnDetectorPrefersPunctuationAndHonorsCancellation() {
-        CustomHttpAgentExample.HeuristicTurnDetector detector =
-                new CustomHttpAgentExample.HeuristicTurnDetector();
+        HeuristicTurnDetector detector = new HeuristicTurnDetector();
         ChatContext incomplete = ChatContext.of(List.of(
                 ChatMessage.system("sys"), ChatMessage.user("I need to check and")));
         ChatContext complete = ChatContext.of(List.of(
@@ -356,7 +304,7 @@ class ExamplesSmokeTest {
         assertThat(detector.predictEndOfTurn(
                 ChatContext.empty(), "en", CancellationToken.none())).isEqualTo(0.5);
         assertThat(detector.supportsLanguage("zh")).isTrue();
-        assertThat(detector.supportsLanguage(" ")).isFalse();
+        assertThat(detector.supportsLanguage(" ")).isTrue();
 
         CancellationToken.Source source = CancellationToken.source();
         source.cancel();

@@ -135,6 +135,48 @@ class TaskGroupTest {
     }
 
     @Test
+    void closeAndAwaitCancelsTokenBeforeInterruptingTask() throws Exception {
+        TaskGroup group = new TaskGroup("ordered-cancel");
+        CountDownLatch entered = new CountDownLatch(1);
+        AtomicBoolean cancelledBeforeInterrupt = new AtomicBoolean();
+        group.spawn("waiter", token -> {
+            entered.countDown();
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException interrupted) {
+                cancelledBeforeInterrupt.set(token.isCancelled());
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertThat(entered.await(1, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(group.closeAndAwait(Duration.ofSeconds(1))).isTrue();
+
+        assertThat(cancelledBeforeInterrupt).isTrue();
+    }
+
+    @Test
+    void alreadyCancelledParentConstructsClosedGroupWithoutNullCallback() {
+        CancellationToken.Source parent = CancellationToken.source();
+        parent.cancel();
+
+        TaskGroup group = new TaskGroup("already-cancelled", parent);
+
+        assertThat(group.isClosed()).isTrue();
+        assertThat(group.liveTaskCount()).isZero();
+        assertThat(group.closeAndAwait(Duration.ofSeconds(1))).isTrue();
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> group.spawn("late", token -> { }))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void hugeCloseTimeoutSaturatesWithoutOverflow() {
+        TaskGroup group = new TaskGroup("huge-timeout");
+        assertThat(group.closeAndAwait(Duration.ofDays(1_000_000))).isTrue();
+    }
+
+    @Test
     void parentCancellationClosesGroupAndPropagatesToChildren() throws Exception {
         CancellationToken.Source parent = CancellationToken.source();
         TaskGroup group = new TaskGroup("child-group", parent);

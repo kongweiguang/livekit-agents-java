@@ -49,17 +49,27 @@ public interface Stt {
         void close();
     }
 
-    /** Text and confidence attached to a transcription event. */
-    record SpeechData(String text, double confidence) {
+    /**
+     * Text, confidence, and optional detected language attached to a transcription event.
+     *
+     * <p>{@code language} is {@code null} when the provider did not report one; the runtime then
+     * falls back to the configured STT language so older batch adapters remain compatible.
+     */
+    record SpeechData(String text, double confidence, String language) {
         public SpeechData {
             Objects.requireNonNull(text, "text");
             if (!Double.isFinite(confidence) || confidence < 0.0 || confidence > 1.0) {
                 throw new IllegalArgumentException("confidence must be between 0.0 and 1.0");
             }
+            language = language == null || language.isBlank() ? null : language;
+        }
+
+        public SpeechData(String text, double confidence) {
+            this(text, confidence, null);
         }
 
         public SpeechData(String text) {
-            this(text, 1.0);
+            this(text, 1.0, null);
         }
     }
 
@@ -99,7 +109,7 @@ public interface Stt {
     }
 
     /**
-     * Batch recognition contract for the Phase 3 VAD adapter.
+     * Batch recognition contract for the VAD adapter.
      *
      * <p>The adapter combines all frames in one detected utterance into a single frame. The
      * returned future may complete late; cancellation must abort the underlying request.

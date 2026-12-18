@@ -5,7 +5,9 @@ package io.github.kongweiguang.livekit.agents;
 
 import io.github.kongweiguang.livekit.agents.model.Llm;
 import io.github.kongweiguang.livekit.agents.model.Stt;
+import io.github.kongweiguang.livekit.agents.model.Stt.SttOptions;
 import io.github.kongweiguang.livekit.agents.model.Tts;
+import io.github.kongweiguang.livekit.agents.model.Tts.TtsOptions;
 import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
@@ -29,9 +31,10 @@ public final class SessionOptions {
     private final Tts tts;
     private final TurnMode turnMode;
     private final TurnDetector turnDetector;
+    private final SttOptions sttOptions;
+    private final TtsOptions ttsOptions;
     private final EndpointingOptions endpointing;
     private final InterruptionOptions interruption;
-    private final int maxToolSteps;
     private final Duration userAwayTimeout;
     private final Duration sessionCloseTimeout;
     private final Clock clock;
@@ -43,9 +46,10 @@ public final class SessionOptions {
         this.tts = builder.tts;
         this.turnMode = builder.turnMode;
         this.turnDetector = builder.turnDetector;
+        this.sttOptions = builder.sttOptions;
+        this.ttsOptions = builder.ttsOptions;
         this.endpointing = builder.endpointing;
         this.interruption = builder.interruption;
-        this.maxToolSteps = builder.maxToolSteps;
         this.userAwayTimeout = builder.userAwayTimeout;
         this.sessionCloseTimeout = builder.sessionCloseTimeout;
         this.clock = builder.clock;
@@ -86,6 +90,16 @@ public final class SessionOptions {
         return Optional.ofNullable(turnDetector);
     }
 
+    /** Returns the default STT options; an agent may override them per activity. */
+    public SttOptions sttOptions() {
+        return sttOptions;
+    }
+
+    /** Returns the default TTS options; an agent may override them per activity. */
+    public TtsOptions ttsOptions() {
+        return ttsOptions;
+    }
+
     /** Returns fixed endpointing limits. */
     public EndpointingOptions endpointing() {
         return endpointing;
@@ -94,11 +108,6 @@ public final class SessionOptions {
     /** Returns interruption policy. */
     public InterruptionOptions interruption() {
         return interruption;
-    }
-
-    /** Returns the maximum number of tool iterations per reply. */
-    public int maxToolSteps() {
-        return maxToolSteps;
     }
 
     /** Returns the remote-user away timeout. */
@@ -125,9 +134,10 @@ public final class SessionOptions {
                 .tts(tts)
                 .turnMode(turnMode)
                 .turnDetector(turnDetector)
+                .sttOptions(sttOptions)
+                .ttsOptions(ttsOptions)
                 .endpointing(endpointing)
                 .interruption(interruption)
-                .maxToolSteps(maxToolSteps)
                 .userAwayTimeout(userAwayTimeout)
                 .sessionCloseTimeout(sessionCloseTimeout)
                 .clock(clock);
@@ -140,9 +150,10 @@ public final class SessionOptions {
         private Tts tts;
         private TurnMode turnMode = TurnMode.VAD;
         private TurnDetector turnDetector;
+        private SttOptions sttOptions = SttOptions.defaults();
+        private TtsOptions ttsOptions = TtsOptions.defaults();
         private EndpointingOptions endpointing = EndpointingOptions.defaults();
         private InterruptionOptions interruption = InterruptionOptions.defaults();
-        private int maxToolSteps = 8;
         private Duration userAwayTimeout = Duration.ofSeconds(15);
         private Duration sessionCloseTimeout = Duration.ofSeconds(5);
         private Clock clock = Clock.systemUTC();
@@ -186,6 +197,18 @@ public final class SessionOptions {
             return this;
         }
 
+        /** Sets default STT recognition options; an agent may override them per activity. */
+        public Builder sttOptions(SttOptions sttOptions) {
+            this.sttOptions = Objects.requireNonNull(sttOptions, "sttOptions");
+            return this;
+        }
+
+        /** Sets default TTS synthesis options; an agent may override them per activity. */
+        public Builder ttsOptions(TtsOptions ttsOptions) {
+            this.ttsOptions = Objects.requireNonNull(ttsOptions, "ttsOptions");
+            return this;
+        }
+
         /** Sets fixed endpointing limits. */
         public Builder endpointing(EndpointingOptions endpointing) {
             this.endpointing = Objects.requireNonNull(endpointing, "endpointing");
@@ -195,12 +218,6 @@ public final class SessionOptions {
         /** Sets interruption policy. */
         public Builder interruption(InterruptionOptions interruption) {
             this.interruption = Objects.requireNonNull(interruption, "interruption");
-            return this;
-        }
-
-        /** Sets the positive tool iteration limit. */
-        public Builder maxToolSteps(int maxToolSteps) {
-            this.maxToolSteps = maxToolSteps;
             return this;
         }
 
@@ -217,8 +234,13 @@ public final class SessionOptions {
             return this;
         }
 
-        /** Supplies a test clock; production code should normally retain the system default. */
-        public Builder clock(Clock clock) {
+        /**
+         * Supplies a deterministic clock for in-package tests.
+         *
+         * <p>Package-private on purpose: production callers should not depend on injectable wall
+         * time, and keeping it out of the public surface avoids accidental clock coupling.
+         */
+        Builder clock(Clock clock) {
             this.clock = Objects.requireNonNull(clock, "clock");
             return this;
         }
@@ -230,9 +252,6 @@ public final class SessionOptions {
         public SessionOptions build() {
             if (turnMode == TurnMode.EOU && turnDetector == null) {
                 throw new AgentConfigurationException("turnDetector is required for TurnMode.EOU");
-            }
-            if (maxToolSteps <= 0) {
-                throw new IllegalArgumentException("maxToolSteps must be positive");
             }
             requirePositive(userAwayTimeout, "userAwayTimeout");
             requirePositive(sessionCloseTimeout, "sessionCloseTimeout");

@@ -13,8 +13,6 @@ import java.util.Objects;
  */
 public sealed interface ChatItem permits
         ChatItem.ChatMessage,
-        ChatItem.FunctionCallItem,
-        ChatItem.FunctionCallOutputItem,
         ChatItem.AgentHandoffItem {
 
     /** A system, developer, user, or assistant text message. */
@@ -38,24 +36,6 @@ public sealed interface ChatItem permits
 
         public static ChatMessage assistant(String content) {
             return new ChatMessage(ChatRole.ASSISTANT, content);
-        }
-    }
-
-    /** A model-requested function call; arguments remain raw JSON for lossless streaming assembly. */
-    record FunctionCallItem(String callId, String name, String argumentsJson) implements ChatItem {
-        public FunctionCallItem {
-            requireText(callId, "callId");
-            requireText(name, "name");
-            Objects.requireNonNull(argumentsJson, "argumentsJson");
-        }
-    }
-
-    /** The result returned to the model for a previous function call. */
-    record FunctionCallOutputItem(String callId, String output, boolean isError)
-            implements ChatItem {
-        public FunctionCallOutputItem {
-            requireText(callId, "callId");
-            Objects.requireNonNull(output, "output");
         }
     }
 

@@ -8,6 +8,7 @@ import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
 import io.github.kongweiguang.livekit.agents.chat.ChatRole;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.EventDispatcher;
+import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionCloseCoordinator;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionCloseCoordinator.Resource;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
@@ -21,6 +22,8 @@ import io.github.kongweiguang.livekit.agents.internal.speech.SpeechScheduler;
 import io.github.kongweiguang.livekit.agents.internal.turn.SessionReplyScheduler;
 import io.github.kongweiguang.livekit.agents.internal.turn.TurnEngineSwitch;
 import io.github.kongweiguang.livekit.agents.internal.turn.UserTurnHooks.HookOutcome;
+import io.github.kongweiguang.livekit.agents.model.AsyncStream;
+import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
@@ -33,7 +36,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -152,7 +154,7 @@ public final class AgentSession implements AutoCloseable {
         Objects.requireNonNull(agent, "agent");
         ensureOpen();
         ensureStartedByConfiguration(agent);
-        ChatContext startContext = join(loop.submit(() -> {
+        ChatContext startContext = Exceptions.join(loop.submit(() -> {
             ensureOpen();
             if (runtimeState.started()) {
                 throw new IllegalStateException("Session is already started");
@@ -179,7 +181,7 @@ public final class AgentSession implements AutoCloseable {
         }));
         if (directRoomIO != null) {
             try {
-                join(directRoomIO.start());
+                Exceptions.join(directRoomIO.start());
             } catch (RuntimeException | Error failure) {
                 close();
                 throw failure;
@@ -194,11 +196,39 @@ public final class AgentSession implements AutoCloseable {
         return say(text, 0, true);
     }
 
+    /** Schedules text speech with the requested interruptibility at normal priority. */
+    public SpeechHandle say(String text, boolean allowInterruptions) {
+        return say(text, 0, allowInterruptions);
+    }
+
     /** Schedules text speech and returns its unified handle after loop-side acceptance. */
     public SpeechHandle say(String text, int priority, boolean allowInterruptions) {
         Objects.requireNonNull(text, "text");
         ensureOpen();
         return replies.schedule(text, priority, allowInterruptions, null, false);
+    }
+
+    /** Schedules normal-priority interruptible speech from an external text-token stream. */
+    public SpeechHandle say(AsyncStream<String> textStream) {
+        return say(textStream, true);
+    }
+
+    /** Schedules streamed external text with the requested interruptibility. */
+    public SpeechHandle say(AsyncStream<String> textStream, boolean allowInterruptions) {
+        return say(textStream, 0, allowInterruptions);
+    }
+
+    /**
+     * Schedules speech whose text arrives incrementally from an external framework stream.
+     *
+     * <p>Each token is forwarded directly to TTS and transcript synchronization, avoiding a
+     * full-response buffer before audio production starts.
+     */
+    public SpeechHandle say(
+            AsyncStream<String> textStream, int priority, boolean allowInterruptions) {
+        Objects.requireNonNull(textStream, "textStream");
+        ensureOpen();
+        return replies.schedule(textStream, priority, allowInterruptions, null);
     }
 
     /** Replays the latest committed or pending user text through the configured reply engine. */
@@ -208,8 +238,8 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /**
-     * Commits supplied user text and schedules a reply. Provider-free manual sessions retain the
-     * Phase 1 echo behavior; provider-backed sessions invoke the configured streaming LLM.
+     * Commits supplied user text and schedules a reply. Provider-free manual sessions echo the
+     * committed text; provider-backed sessions invoke the configured streaming LLM.
      */
     public SpeechHandle generateReply(String userInput) {
         Objects.requireNonNull(userInput, "userInput");
@@ -223,7 +253,7 @@ public final class AgentSession implements AutoCloseable {
      */
     public CompletableFuture<Void> interrupt() {
         ensureOpen();
-        return join(loop.submit(() -> {
+        return Exceptions.join(loop.submit(() -> {
             ensureOpen();
             ensureStarted();
             CompletableFuture<Void> interruption = speechScheduler.interruptCurrentAsync();
@@ -238,7 +268,7 @@ public final class AgentSession implements AutoCloseable {
     /** Commits pending user input and returns the off-loop user-turn hook completion. */
     public CompletableFuture<Void> commitUserTurn() {
         ensureOpen();
-        CommittedTurn turn = join(loop.submit(() -> {
+        CommittedTurn turn = Exceptions.join(loop.submit(() -> {
             ensureOpen();
             ensureStarted();
             if (runtimeState.handoffInProgress()) {
@@ -254,7 +284,7 @@ public final class AgentSession implements AutoCloseable {
     /** Drops pending user input without changing already committed immutable history. */
     public void clearUserTurn() {
         ensureOpen();
-        join(loop.submit(() -> {
+        Exceptions.join(loop.submit(() -> {
             ensureOpen();
             ensureStarted();
             engine.clearUserTurn();
@@ -267,7 +297,7 @@ public final class AgentSession implements AutoCloseable {
      * generation. Concurrent handoffs serialize; new-agent onEnter may immediately schedule speech.
      *
      * <p>Effective provider/TurnMode validation runs before any live state mutation. Active speech
-     * is interrupted and drained through the Phase 4B output barrier before onExit, then the new
+     * is interrupted and drained through the output barrier before onExit, then the new
      * generation atomically replaces the agent and history marker before onEnter runs.
      */
     public CompletableFuture<Void> updateAgent(Agent nextAgent) {
@@ -278,7 +308,7 @@ public final class AgentSession implements AutoCloseable {
             ensureOpen();
             ensureStarted();
             ensureStartedByConfiguration(nextAgent);
-            HandoffStart handoff = join(loop.submit(() -> {
+            HandoffStart handoff = Exceptions.join(loop.submit(() -> {
                 ensureOpen();
                 ensureStarted();
                 if (runtimeState.handoffInProgress()) {
@@ -291,14 +321,14 @@ public final class AgentSession implements AutoCloseable {
                 CompletableFuture<Void> interruption = speechScheduler.interruptAllAsync();
                 return new HandoffStart(previous, previousChat, interruption);
             }));
-            join(handoff.interruption());
-            join(hookExecutor.invoke(
+            Exceptions.join(handoff.interruption());
+            Exceptions.join(hookExecutor.invoke(
                     handoff.previous(),
                     handoff.chatContext(),
                     handoff.previous().onExit().orElse(null),
                     "onExit"));
 
-            HandoffCompletion completion = join(loop.submit(() -> {
+            HandoffCompletion completion = Exceptions.join(loop.submit(() -> {
                 ensureOpen();
                 long generation = runtimeState.completeHandoff(
                         nextAgent, handoff.previous().id(), "");
@@ -306,7 +336,7 @@ public final class AgentSession implements AutoCloseable {
                 runtimeState.setAgentState(AgentState.LISTENING);
                 return new HandoffCompletion(runtimeState.chatContext(), generation);
             }));
-            join(hookExecutor.invoke(
+            Exceptions.join(hookExecutor.invoke(
                     nextAgent, completion.chatContext(), nextAgent.onEnter().orElse(null), "onEnter"));
             return CompletableFuture.completedFuture(null);
         } finally {
@@ -359,7 +389,7 @@ public final class AgentSession implements AutoCloseable {
 
     /** Captures user text and hook data on the loop before any off-loop hook or reply work. */
     private ReplyPreparation prepareReply(String userInput) {
-        return join(loop.submit(() -> {
+        return Exceptions.join(loop.submit(() -> {
             ensureOpen();
             ensureStarted();
             if (runtimeState.handoffInProgress()) {
@@ -374,18 +404,21 @@ public final class AgentSession implements AutoCloseable {
                         turn.message().content(), turn.activityGeneration(), turn);
             }
             String latestUserText = latestUserText();
-            if (latestUserText == null) {
-                throw new IllegalStateException("No user input is available for reply generation");
-            }
+            /*
+             * Greetings and proactive replies in onEnter have no prior user turn; generate against
+             * the current chat context (instructions/system messages) with an empty replay text.
+             */
             return new ReplyPreparation(
-                    latestUserText, runtimeState.activityGeneration(), null);
+                    latestUserText == null ? "" : latestUserText,
+                    runtimeState.activityGeneration(),
+                    null);
         }));
     }
 
     /** Waits for the user-turn hook, then schedules only if the originating agent is still current. */
     private SpeechHandle completeReply(ReplyPreparation preparation) {
         if (preparation.turn() != null
-                && join(engine.invokeUserTurn(preparation.turn())) == HookOutcome.STOP) {
+                && Exceptions.join(engine.invokeUserTurn(preparation.turn())) == HookOutcome.STOP) {
             return TurnEngineSwitch.stoppedSpeech();
         }
         return replies.schedule(
@@ -421,7 +454,8 @@ public final class AgentSession implements AutoCloseable {
     /** Validates effective provider overrides and EOU requirements for the selected turn mode. */
     private void ensureStartedByConfiguration(Agent candidate) {
         TurnMode mode = candidate.turnMode().orElse(options.turnMode());
-        if (mode == TurnMode.EOU && options.turnDetector().isEmpty()) {
+        TurnDetector detector = candidate.turnDetector().orElse(options.turnDetector().orElse(null));
+        if (mode == TurnMode.EOU && detector == null) {
             throw new AgentConfigurationException(
                     "turnDetector is required when an agent selects TurnMode.EOU");
         }
@@ -429,7 +463,14 @@ public final class AgentSession implements AutoCloseable {
             return;
         }
         requireProvider(candidate.stt(), options.stt(), "stt", mode);
-        requireProvider(candidate.llm(), options.llm(), "llm", mode);
+        /*
+         * An agent that owns the model call through llmNode, or intercepts turns through the
+         * user-turn hook, must not be forced to register a dummy Llm provider just to start.
+         * The eventual reply path still fails cleanly if neither a provider nor node exists.
+         */
+        if (candidate.llmNode().isEmpty() && candidate.onUserTurnCompleted().isEmpty()) {
+            requireProvider(candidate.llm(), options.llm(), "llm", mode);
+        }
         requireProvider(candidate.tts(), options.tts(), "tts", mode);
         if (mode == TurnMode.VAD || mode == TurnMode.EOU) {
             requireProvider(candidate.vad(), options.vad(), "vad", mode);
@@ -461,26 +502,6 @@ public final class AgentSession implements AutoCloseable {
     /** Emits hook and resource failures without allowing them to corrupt control flow. */
     private void reportError(Throwable failure) {
         events.emit(new SessionEvent.ErrorOccurred(failure));
-    }
-
-    /** Waits for loop/hook results while preserving the original runtime failure type. */
-    private static <T> T join(CompletableFuture<T> future) {
-        try {
-            return future.join();
-        } catch (CompletionException failure) {
-            throw propagate(failure.getCause());
-        }
-    }
-
-    /** Unwraps completion wrappers without hiding Errors or checked provider causes. */
-    private static RuntimeException propagate(Throwable failure) {
-        if (failure instanceof RuntimeException runtime) {
-            return runtime;
-        }
-        if (failure instanceof Error error) {
-            throw error;
-        }
-        return new IllegalStateException(failure);
     }
 
     /** Supplies loop callbacks and a fresh nullable-I/O snapshot to the close coordinator. */

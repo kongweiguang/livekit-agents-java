@@ -6,18 +6,14 @@ package io.github.kongweiguang.livekit.agents.testing;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.github.kongweiguang.livekit.agents.Agent;
-import io.github.kongweiguang.livekit.agents.AgentException;
-import io.github.kongweiguang.livekit.agents.AgentSession;
 import io.github.kongweiguang.livekit.agents.AgentState;
 import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.SessionEvent;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
+import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmRequest;
-import io.github.kongweiguang.livekit.agents.model.Llm.ToolCallDelta;
-import io.github.kongweiguang.livekit.agents.model.Llm.ToolChoice;
 import io.github.kongweiguang.livekit.agents.model.Llm.Usage;
 import io.github.kongweiguang.livekit.agents.model.SentenceTokenizer;
 import io.github.kongweiguang.livekit.agents.model.Stt;
@@ -27,12 +23,6 @@ import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.model.Tts.SynthesizedAudio;
 import io.github.kongweiguang.livekit.agents.model.Tts.TimedText;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent;
-import io.github.kongweiguang.livekit.agents.tools.Tool;
-import io.github.kongweiguang.livekit.agents.tools.ToolArguments;
-import io.github.kongweiguang.livekit.agents.tools.ToolContext;
-import io.github.kongweiguang.livekit.agents.tools.ToolError;
-import io.github.kongweiguang.livekit.agents.tools.ToolResult;
-import io.github.kongweiguang.livekit.agents.tools.ToolSchema;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
@@ -40,8 +30,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
 
@@ -81,6 +71,26 @@ class ModelContractsTest {
     }
 
     @Test
+    void channelFactoryValidatesCapacityAndSupportsPushBasedEndOfStream() {
+        assertThatThrownBy(() -> AsyncStream.channel(0))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AsyncStream.channel(-1))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        AsyncStream.Channel<String> channel = AsyncStream.channel(2);
+        assertThat(channel.trySend("a")).isTrue();
+        assertThat(channel.trySend("b")).isTrue();
+        assertThat(channel.trySend("c")).isFalse();
+        channel.complete();
+        assertThat(channel.next()).contains("a");
+        assertThat(channel.next()).contains("b");
+        assertThat(channel.next()).isEmpty();
+        assertThat(channel.isEnded()).isTrue();
+        assertThatThrownBy(() -> channel.send("late", CancellationToken.none()))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void vadAndSttEventsCarryValidatedData() {
         VadEvent vadEvent = new VadEvent(
                 VadEvent.Type.INFERENCE_DONE, Duration.ofMillis(5), 0.75);
@@ -94,6 +104,9 @@ class ModelContractsTest {
         SpeechEvent finalEvent = SpeechEvent.finalTranscript("hello");
         assertThat(finalEvent.type()).isEqualTo(SpeechEvent.Type.FINAL_TRANSCRIPT);
         assertThat(finalEvent.data()).isEqualTo(new SpeechData("hello", 1.0));
+        assertThat(finalEvent.data().language()).isNull();
+        assertThat(new SpeechData("hello", 0.8, "zh").language()).isEqualTo("zh");
+        assertThat(new SpeechData("hello", 0.8, "  ").language()).isNull();
         assertThat(Stt.SttOptions.defaults().language()).isEqualTo("auto");
         assertThat(Stt.SttOptions.defaults().interimResults()).isTrue();
         assertThatThrownBy(() -> new SpeechData("bad", Double.NaN))
@@ -101,31 +114,30 @@ class ModelContractsTest {
     }
 
     @Test
-    void llmChunksAndRequestsDefensivelyCopyToolData() {
-        ToolCallDelta delta = new ToolCallDelta(0, "call-1", "lookup", "{");
-        List<ToolCallDelta> deltas = new ArrayList<>();
-        deltas.add(delta);
-        Usage usage = new Usage(3, 5, 8);
-        LlmChunk chunk = new LlmChunk("", deltas, usage);
-        deltas.add(new ToolCallDelta(1, "{}"));
+    void llmChunksAndRequestsCarryCleanTextAndCancellation() {
+        CancellationToken.Source source = CancellationToken.source();
+        ChatContext context = ChatContext.empty().withItem(ChatMessage.user("hi"));
+        LlmRequest request = new LlmRequest(context, source.token());
 
-        assertThat(chunk.toolCallDeltas()).containsExactly(delta);
-        assertThat(chunk.usage()).contains(usage);
-        assertThatThrownBy(() -> chunk.toolCallDeltas().add(delta))
-                .isInstanceOf(UnsupportedOperationException.class);
-        assertThat(new LlmChunk("text").usage()).isEmpty();
-        assertThat(new ToolCallDelta(0, "{}").callId()).isEmpty();
-        assertThatThrownBy(() -> new ToolChoice.Named(" "))
+        assertThat(request.chatContext()).isSameAs(context);
+        assertThat(request.cancellationToken()).isSameAs(source.token());
+        assertThat(LlmRequest.of(ChatContext.empty(), CancellationToken.none())
+                .cancellationToken().isCancelled()).isFalse();
+        assertThatThrownBy(() -> new LlmRequest(null, CancellationToken.none()))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> new LlmRequest(context, null))
+                .isInstanceOf(NullPointerException.class);
+
+        LlmChunk chunk = LlmChunk.text("hello");
+        assertThat(chunk).isEqualTo(new io.github.kongweiguang.livekit.agents.model.Llm.TextDelta("hello"));
+        assertThat(chunk.text()).isEqualTo("hello");
+        assertThat(chunk.deltaText()).isEqualTo("hello");
+        assertThat(chunk.usage()).isEmpty();
+        assertThatThrownBy(() -> LlmChunk.text(null)).isInstanceOf(NullPointerException.class);
+        assertThat(Usage.EMPTY.totalTokens()).isZero();
+        assertThat(new Usage(3, 5, 8).totalTokens()).isEqualTo(8);
+        assertThatThrownBy(() -> new Usage(-1, 0, 0))
                 .isInstanceOf(IllegalArgumentException.class);
-
-        Tool tool = Tool.of("lookup", "Lookup", (args, context) -> ToolResult.silent());
-        List<Tool> tools = new ArrayList<>();
-        tools.add(tool);
-        LlmRequest request = new LlmRequest(
-                ChatContext.empty(), tools, new ToolChoice.Required());
-        tools.clear();
-        assertThat(request.tools()).containsExactly(tool);
-        assertThat(request.toolChoice()).isEqualTo(new ToolChoice.Required());
     }
 
     @Test
@@ -146,7 +158,7 @@ class ModelContractsTest {
     }
 
     @Test
-    void phaseThreeAdaptersExposeWorkingContracts() {
+    void batchAdaptersExposeWorkingContracts() {
         FakeClock clock = new FakeClock();
         Stt.BatchStt batchStt = (audio, options, token) ->
                 CompletableFuture.completedFuture(new SpeechData("ok"));
@@ -179,18 +191,6 @@ class ModelContractsTest {
 
     @Test
     void sessionEventsAreImmutableAndSealedSwitchIsExhaustive() {
-        List<SessionEvent.FunctionToolExecution> executions = new ArrayList<>();
-        executions.add(new SessionEvent.FunctionToolExecution(
-                "call-1", "lookup", ToolResult.text("ok")));
-        SessionEvent.FunctionToolsExecuted toolsEvent =
-                new SessionEvent.FunctionToolsExecuted(executions);
-        executions.clear();
-
-        assertThat(toolsEvent.executions()).hasSize(1);
-        assertThatThrownBy(() -> toolsEvent.executions().add(
-                new SessionEvent.FunctionToolExecution("call-2", "lookup", ToolResult.silent())))
-                .isInstanceOf(UnsupportedOperationException.class);
-
         SessionEvent event = new SessionEvent.AgentStateChanged(AgentState.IDLE);
         String description = switch (event) {
             case SessionEvent.AgentStateChanged changed -> changed.state().name();
@@ -198,59 +198,11 @@ class ModelContractsTest {
             case SessionEvent.UserInputTranscribed transcribed -> transcribed.text();
             case SessionEvent.ConversationItemAdded added -> "item";
             case SessionEvent.SpeechCreated created -> "speech";
-            case SessionEvent.FunctionToolsExecuted executed -> "tools";
             case SessionEvent.ErrorOccurred error -> "error";
             case SessionEvent.SessionClosed closed -> "closed";
         };
         assertThat(description).isEqualTo("IDLE");
-    }
-
-    @Test
-    void toolFactoryExecutionResultsAndErrorsStayProviderNeutral() {
-        ToolContext context = new ToolContext() {
-            @Override
-            public String callId() {
-                return "call-1";
-            }
-
-            @Override
-            public String toolName() {
-                return "double";
-            }
-
-            @Override
-            public AgentSession session() {
-                return null;
-            }
-
-            @Override
-            public CancellationToken cancellationToken() {
-                return CancellationToken.none();
-            }
-
-            @Override
-            public Map<String, Object> userdata() {
-                return Map.of();
-            }
-        };
-        Tool tool = Tool.of(
-                "double",
-                "Double an integer",
-                ToolSchema.builder().integerProperty("value", true).build(),
-                (args, ctx) -> ToolResult.text(Integer.toString(args.getInt("value") * 2)));
-
-        ToolResult result = tool.execute(new ToolArguments("{\"value\":2}"), context);
-
-        assertThat(result).isEqualTo(ToolResult.text("4"));
-        assertThat(ToolResult.silent().replyRequired()).isFalse();
-        assertThat(ToolResult.silent("done").content()).isEqualTo("done");
-        assertThat(ToolResult.error("bad", true).retryable()).isTrue();
-        Agent next = Agent.builder().id("next").build();
-        assertThat(ToolResult.handoff(next, "switch").nextAgent()).isSameAs(next);
-        ToolError error = new ToolError("bad", true);
-        assertThat(error.toResult()).isEqualTo(ToolResult.error("bad", true));
-        assertThat(error).isInstanceOf(AgentException.class);
-        assertThat(new StopResponseException()).isInstanceOf(AgentException.class);
+        assertThat(new StopResponseException()).isInstanceOf(RuntimeException.class);
     }
 
     @Test

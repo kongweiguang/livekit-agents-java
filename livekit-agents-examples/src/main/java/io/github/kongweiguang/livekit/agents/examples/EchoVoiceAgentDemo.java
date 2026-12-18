@@ -335,8 +335,6 @@ public final class EchoVoiceAgentDemo {
                     LOGGER.debug("conversation item: {}", added.item());
             case SessionEvent.SpeechCreated created ->
                     LOGGER.debug("speech created: {}", created.speech().id());
-            case SessionEvent.FunctionToolsExecuted executed ->
-                    LOGGER.debug("tools executed: {}", executed.executions().size());
             case SessionEvent.ErrorOccurred error ->
                     LOGGER.warn("Session error", error.error());
             case SessionEvent.SessionClosed closed ->

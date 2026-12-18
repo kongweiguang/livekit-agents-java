@@ -10,16 +10,14 @@ import io.github.kongweiguang.livekit.agents.model.Llm;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmRequest;
 import io.github.kongweiguang.livekit.agents.model.Stt;
+import io.github.kongweiguang.livekit.agents.model.Stt.SttOptions;
 import io.github.kongweiguang.livekit.agents.model.Tts;
+import io.github.kongweiguang.livekit.agents.model.Tts.TtsOptions;
+import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Vad;
-import io.github.kongweiguang.livekit.agents.tools.Tool;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
-import java.util.Collection;
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -37,9 +35,11 @@ public final class Agent {
     private final Llm llm;
     private final Tts tts;
     private final TurnMode turnMode;
+    private final TurnDetector turnDetector;
+    private final SttOptions sttOptions;
+    private final TtsOptions ttsOptions;
     private final EndpointingOptions endpointing;
     private final InterruptionOptions interruption;
-    private final Map<String, Tool> tools;
     private final ChatContext chatContext;
     private final Consumer<AgentContext> onEnter;
     private final Consumer<AgentContext> onExit;
@@ -56,9 +56,11 @@ public final class Agent {
         this.llm = builder.llm;
         this.tts = builder.tts;
         this.turnMode = builder.turnMode;
+        this.turnDetector = builder.turnDetector;
+        this.sttOptions = builder.sttOptions;
+        this.ttsOptions = builder.ttsOptions;
         this.endpointing = builder.endpointing;
         this.interruption = builder.interruption;
-        this.tools = Collections.unmodifiableMap(new LinkedHashMap<>(builder.tools));
         this.chatContext = builder.chatContext;
         this.onEnter = builder.onEnter;
         this.onExit = builder.onExit;
@@ -100,16 +102,27 @@ public final class Agent {
         return Optional.ofNullable(turnMode);
     }
 
+    /** Returns this agent's semantic EOU override, falling back to session options when empty. */
+    public Optional<TurnDetector> turnDetector() {
+        return Optional.ofNullable(turnDetector);
+    }
+
+    /** Returns this agent's STT option override, falling back to session options when empty. */
+    public Optional<SttOptions> sttOptions() {
+        return Optional.ofNullable(sttOptions);
+    }
+
+    /** Returns this agent's TTS option override, falling back to session options when empty. */
+    public Optional<TtsOptions> ttsOptions() {
+        return Optional.ofNullable(ttsOptions);
+    }
+
     public Optional<EndpointingOptions> endpointing() {
         return Optional.ofNullable(endpointing);
     }
 
     public Optional<InterruptionOptions> interruption() {
         return Optional.ofNullable(interruption);
-    }
-
-    public Map<String, Tool> tools() {
-        return tools;
     }
 
     public ChatContext chatContext() {
@@ -149,9 +162,11 @@ public final class Agent {
                 .llm(llm)
                 .tts(tts)
                 .turnMode(turnMode)
+                .turnDetector(turnDetector)
+                .sttOptions(sttOptions)
+                .ttsOptions(ttsOptions)
                 .endpointing(endpointing)
                 .interruption(interruption)
-                .tools(tools.values())
                 .chatContext(chatContext)
                 .onEnter(onEnter)
                 .onExit(onExit)
@@ -161,21 +176,26 @@ public final class Agent {
                 .ttsNode(ttsNode);
     }
 
-    /** Decorates STT stream creation for this agent in Phase 3. */
+    /** Decorates STT stream creation for this agent. */
     @FunctionalInterface
     public interface SttNode {
         Stt.SttStream openStream(
                 Stt delegate, Stt.SttOptions options, CancellationToken cancellationToken);
     }
 
-    /** Decorates one LLM request without exposing runtime engine types. */
+    /**
+     * Decorates one LLM request without exposing runtime engine types.
+     *
+     * <p>The delegate may be {@code null} when the agent provides an LLM through this node and no
+     * session-level provider exists, which lets external agent frameworks own the model call.
+     */
     @FunctionalInterface
     public interface LlmNode {
         AsyncStream<LlmChunk> chat(
                 Llm delegate, LlmRequest request, CancellationToken cancellationToken);
     }
 
-    /** Decorates TTS stream creation for this agent in Phase 3. */
+    /** Decorates TTS stream creation for this agent. */
     @FunctionalInterface
     public interface TtsNode {
         Tts.TtsStream openStream(
@@ -197,9 +217,11 @@ public final class Agent {
         private Llm llm;
         private Tts tts;
         private TurnMode turnMode;
+        private TurnDetector turnDetector;
+        private SttOptions sttOptions;
+        private TtsOptions ttsOptions;
         private EndpointingOptions endpointing;
         private InterruptionOptions interruption;
-        private final Map<String, Tool> tools = new LinkedHashMap<>();
         private ChatContext chatContext = ChatContext.empty();
         private Consumer<AgentContext> onEnter;
         private Consumer<AgentContext> onExit;
@@ -251,6 +273,24 @@ public final class Agent {
             return this;
         }
 
+        /** Sets a semantic EOU override; {@code null} clears it for {@link #toBuilder()}. */
+        public Builder turnDetector(TurnDetector turnDetector) {
+            this.turnDetector = turnDetector;
+            return this;
+        }
+
+        /** Sets STT options for this agent; {@code null} clears the override. */
+        public Builder sttOptions(SttOptions sttOptions) {
+            this.sttOptions = sttOptions;
+            return this;
+        }
+
+        /** Sets TTS options for this agent; {@code null} clears the override. */
+        public Builder ttsOptions(TtsOptions ttsOptions) {
+            this.ttsOptions = ttsOptions;
+            return this;
+        }
+
         public Builder endpointing(EndpointingOptions endpointing) {
             this.endpointing = endpointing;
             return this;
@@ -258,20 +298,6 @@ public final class Agent {
 
         public Builder interruption(InterruptionOptions interruption) {
             this.interruption = interruption;
-            return this;
-        }
-
-        public Builder tool(Tool tool) {
-            Objects.requireNonNull(tool, "tool");
-            if (tools.putIfAbsent(tool.name(), tool) != null) {
-                throw new AgentConfigurationException("Duplicate tool name: " + tool.name());
-            }
-            return this;
-        }
-
-        public Builder tools(Collection<? extends Tool> newTools) {
-            Objects.requireNonNull(newTools, "tools");
-            newTools.forEach(this::tool);
             return this;
         }
 

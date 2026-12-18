@@ -4,6 +4,7 @@
 package io.github.kongweiguang.livekit.agents.model;
 
 import io.github.kongweiguang.livekit.agents.CancellationToken;
+import io.github.kongweiguang.livekit.agents.internal.model.TtsStreamAdapter;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
 import java.util.Objects;
@@ -90,23 +91,31 @@ public interface Tts {
         }
     }
 
-    /** Batch synthesis contract for the Phase 3 sentence-tokenizer adapter. */
+    /** Batch synthesis contract for the sentence-tokenizer adapter. */
     @FunctionalInterface
     interface BatchTts {
         CompletableFuture<AudioFrame> synthesize(
                 String text, TtsOptions options, CancellationToken cancellationToken);
+
+        /** Returns the PCM sample rate; providers with another geometry should override this. */
+        default int sampleRate() {
+            return 24_000;
+        }
+
+        /** Returns the PCM channel count; providers with another geometry should override this. */
+        default int numChannels() {
+            return 1;
+        }
     }
 
-    /** Reserved for Phase 3; the built-in tokenizer is intentionally not faked in Phase 0. */
+    /** Adapts batch synthesis with the built-in low-latency CJK/English tokenizer. */
     static Tts adaptWithTokenizer(BatchTts batchTts) {
         Objects.requireNonNull(batchTts, "batchTts");
-        throw new UnsupportedOperationException("Implemented in Phase 3");
+        return adaptWithTokenizer(batchTts, SentenceTokenizer.defaultTokenizer());
     }
 
-    /** Reserved for Phase 3 custom tokenizers. */
+    /** Adapts batch synthesis with a caller-supplied sentence tokenizer. */
     static Tts adaptWithTokenizer(BatchTts batchTts, SentenceTokenizer tokenizer) {
-        Objects.requireNonNull(batchTts, "batchTts");
-        Objects.requireNonNull(tokenizer, "tokenizer");
-        throw new UnsupportedOperationException("Implemented in Phase 3");
+        return new TtsStreamAdapter(batchTts, tokenizer);
     }
 }

@@ -4,6 +4,7 @@
 package io.github.kongweiguang.livekit.agents.model;
 
 import io.github.kongweiguang.livekit.agents.CancellationToken;
+import io.github.kongweiguang.livekit.agents.internal.model.SttStreamAdapter;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -109,10 +110,8 @@ public interface Stt {
                 AudioFrame audio, SttOptions options, CancellationToken cancellationToken);
     }
 
-    /** Reserved for Phase 3; no partial adapter is exposed as a working implementation. */
+    /** Adapts one batch recognizer and a VAD into a streaming, speech-aware STT provider. */
     static Stt adaptWithVad(BatchStt batchStt, Vad vad) {
-        Objects.requireNonNull(batchStt, "batchStt");
-        Objects.requireNonNull(vad, "vad");
-        throw new UnsupportedOperationException("Implemented in Phase 3");
+        return new SttStreamAdapter(batchStt, vad);
     }
 }

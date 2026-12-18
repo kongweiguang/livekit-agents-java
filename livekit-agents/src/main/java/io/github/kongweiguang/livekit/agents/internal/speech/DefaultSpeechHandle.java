@@ -260,6 +260,43 @@ public final class DefaultSpeechHandle implements SpeechHandle {
         }
     }
 
+    /**
+     * Rejects an unpublished normal completion whose history/caption commit was fenced.
+     *
+     * <p>The handle becomes INTERRUPTED without publishing completion and without completing the
+     * playout future until its owner explicitly resolves it.
+     */
+    public boolean rejectUnpublishedCompletion() {
+        lock.lock();
+        try {
+            if (state != State.COMPLETED || terminalPublished) {
+                return false;
+            }
+            state = State.INTERRUPTED;
+        } finally {
+            lock.unlock();
+        }
+        /* Provider work has finished; avoid self-interrupting the owning engine task. */
+        finishTerminal(null, null, false);
+        completePlayout();
+        return true;
+    }
+
+    /**
+     * Completes the playout future after an interruption barrier has fully drained output.
+     *
+     * <p>{@link #interrupt()} intentionally leaves this future open; the scheduler calls this only
+     * after the engine's strong output barrier and prefix commit finish.
+     */
+    public void completePlayout() {
+        playout.complete(null);
+    }
+
+    /** Completes the playout future exceptionally when the interruption barrier itself fails. */
+    public void failPlayout(Throwable cause) {
+        playout.completeExceptionally(Objects.requireNonNull(cause, "cause"));
+    }
+
     /** Completes a running speech; stale or interrupted completions return false. */
     public boolean complete() {
         lock.lock();
@@ -308,6 +345,7 @@ public final class DefaultSpeechHandle implements SpeechHandle {
      * speech, so early future completion cannot create concurrent engine execution.
      */
     private void finishTerminal(CancellationToken.Source source, Throwable cause, boolean failed) {
+        boolean interrupted;
         lock.lock();
         try {
             /* A failure that wins the state race must also win publication. */
@@ -317,6 +355,7 @@ public final class DefaultSpeechHandle implements SpeechHandle {
                 return;
             }
             terminalPublished = true;
+            interrupted = state == State.INTERRUPTED;
         } finally {
             lock.unlock();
         }
@@ -330,7 +369,9 @@ public final class DefaultSpeechHandle implements SpeechHandle {
             playout.completeExceptionally(cause);
         } else {
             done.complete(null);
-            playout.complete(null);
+            if (!interrupted) {
+                playout.complete(null);
+            }
         }
         if (source != null) {
             try {

@@ -42,11 +42,14 @@ public final class SpeechResults {
         }
     }
 
-    /** Commits one assistant message or interrupts the handle when its generation is stale. */
-    public void commitAssistant(
+    /**
+     * Commits one assistant message and returns whether the generation-fenced commit succeeded.
+     * A fenced or failed commit leaves the caller responsible for rejecting the unpublished handle.
+     */
+    public boolean commitAssistant(
             DefaultSpeechHandle handle, SpeechRequest request, String assistantText) {
         try {
-            boolean committed = context.loop().submit(() -> {
+            return context.loop().submit(() -> {
                 DefaultSpeechHandle.State state = handle.state();
                 if (state != DefaultSpeechHandle.State.RUNNING
                         && state != DefaultSpeechHandle.State.COMPLETED) {
@@ -55,11 +58,8 @@ public final class SpeechResults {
                 return context.commitAssistantMessage(
                         handle, request, ChatMessage.assistant(assistantText));
             }).join();
-            if (!committed) {
-                handle.interrupt();
-            }
         } catch (IllegalStateException closedLoop) {
-            handle.interrupt();
+            return false;
         }
     }
 

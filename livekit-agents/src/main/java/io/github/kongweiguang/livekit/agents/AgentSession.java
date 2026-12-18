@@ -15,13 +15,14 @@ import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TimerScheduler;
 import io.github.kongweiguang.livekit.agents.internal.engine.AgentHookExecutor;
+import io.github.kongweiguang.livekit.agents.internal.engine.PipelineEngine;
 import io.github.kongweiguang.livekit.agents.internal.engine.SessionRuntimeState;
+import io.github.kongweiguang.livekit.agents.internal.engine.SessionRuntimeState.HandoffSnapshot;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO;
+import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechScheduler;
 import io.github.kongweiguang.livekit.agents.internal.turn.SessionReplyScheduler;
-import io.github.kongweiguang.livekit.agents.internal.turn.TurnEngineSwitch;
-import io.github.kongweiguang.livekit.agents.internal.turn.UserTurnHooks.HookOutcome;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
@@ -52,14 +53,15 @@ public final class AgentSession implements AutoCloseable {
     private final SessionLoop loop;
     private final EventDispatcher events;
     private final TaskGroup tasks;
-    private final TurnEngineSwitch engine;
+    private final PipelineEngine engine;
     private final SpeechScheduler speechScheduler;
     private final SessionRuntimeState runtimeState;
     private final AgentHookExecutor hookExecutor;
     private final SessionCloseCoordinator closeCoordinator;
     private final SessionReplyScheduler replies;
     private final ConcurrentHashMap<String, Object> userdata = new ConcurrentHashMap<>();
-    private final ReentrantLock handoffLock = new ReentrantLock();
+    private final ReentrantLock handoffQueueLock = new ReentrantLock();
+    private CompletableFuture<Void> handoffQueue = CompletableFuture.completedFuture(null);
 
     private volatile AudioInput audioInput;
     private volatile AudioOutput audioOutput;
@@ -85,7 +87,7 @@ public final class AgentSession implements AutoCloseable {
         this.events = new EventDispatcher(sessionName + "-events");
         this.tasks = new TaskGroup(sessionName + "-tasks");
         this.hookExecutor = new AgentHookExecutor(this, tasks, events, userdata);
-        this.engine = new TurnEngineSwitch(
+        this.engine = new PipelineEngine(
                 options, tasks, this, userdata, hookExecutor, this::scheduleAutomaticReply);
         this.speechScheduler = new SpeechScheduler(loop, tasks, engine);
         this.runtimeState = new SessionRuntimeState(loop, events, speechScheduler);
@@ -165,7 +167,6 @@ public final class AgentSession implements AutoCloseable {
             this.textOutput = textOutput;
             this.roomIO = directRoomIO;
             try {
-                engine.select(agent);
                 engine.start(runtimeState, agent, audioInput, audioOutput, textOutput);
             } catch (RuntimeException | Error failure) {
                 engine.close();
@@ -265,7 +266,10 @@ public final class AgentSession implements AutoCloseable {
         }));
     }
 
-    /** Commits pending user input and returns the off-loop user-turn hook completion. */
+    /**
+     * Commits pending user input into immutable history and returns the off-loop user-turn hook
+     * completion. Unlike {@link #generateReply(String)}, this does not implicitly schedule a reply.
+     */
     public CompletableFuture<Void> commitUserTurn() {
         ensureOpen();
         CommittedTurn turn = Exceptions.join(loop.submit(() -> {
@@ -276,9 +280,10 @@ public final class AgentSession implements AutoCloseable {
             }
             return engine.commitUserTurn();
         }));
-        return turn == null
-                ? CompletableFuture.completedFuture(null)
-                : engine.commitManualTurn(turn);
+        if (turn == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return engine.invokeUserTurn(turn).thenApply(ignored -> null);
     }
 
     /** Drops pending user input without changing already committed immutable history. */
@@ -294,54 +299,68 @@ public final class AgentSession implements AutoCloseable {
 
     /**
      * Performs ordered off-loop onExit, agent swap, and onEnter handoff under a new activity
-     * generation. Concurrent handoffs serialize; new-agent onEnter may immediately schedule speech.
+     * generation. State transitions serialize through an async queue without holding a lock across
+     * blocking hooks, so onEnter may immediately request a nested handoff without deadlocking.
      *
      * <p>Effective provider/TurnMode validation runs before any live state mutation. Active speech
-     * is interrupted and drained through the output barrier before onExit, then the new
-     * generation atomically replaces the agent and history marker before onEnter runs.
+     * is interrupted and drained through the output barrier before onExit, then the new generation
+     * atomically replaces the agent and history marker before onEnter runs. Any failing stage
+     * resets the handoff fence so a failed transition can never permanently brick the session.
      */
     public CompletableFuture<Void> updateAgent(Agent nextAgent) {
         Objects.requireNonNull(nextAgent, "nextAgent");
         ensureOpen();
-        handoffLock.lock();
-        try {
-            ensureOpen();
-            ensureStarted();
-            ensureStartedByConfiguration(nextAgent);
-            HandoffStart handoff = Exceptions.join(loop.submit(() -> {
-                ensureOpen();
-                ensureStarted();
-                if (runtimeState.handoffInProgress()) {
-                    throw new IllegalStateException("Agent handoff is already in progress");
-                }
-                Agent previous = runtimeState.agent();
-                ChatContext previousChat = runtimeState.chatContext();
-                runtimeState.beginHandoff();
-                engine.onHandoffStarted();
-                CompletableFuture<Void> interruption = speechScheduler.interruptAllAsync();
-                return new HandoffStart(previous, previousChat, interruption);
-            }));
-            Exceptions.join(handoff.interruption());
-            Exceptions.join(hookExecutor.invoke(
-                    handoff.previous(),
-                    handoff.chatContext(),
-                    handoff.previous().onExit().orElse(null),
-                    "onExit"));
-
-            HandoffCompletion completion = Exceptions.join(loop.submit(() -> {
-                ensureOpen();
-                long generation = runtimeState.completeHandoff(
-                        nextAgent, handoff.previous().id(), "");
-                engine.onAgentChanged(nextAgent, generation);
-                runtimeState.setAgentState(AgentState.LISTENING);
-                return new HandoffCompletion(runtimeState.chatContext(), generation);
-            }));
-            Exceptions.join(hookExecutor.invoke(
-                    nextAgent, completion.chatContext(), nextAgent.onEnter().orElse(null), "onEnter"));
-            return CompletableFuture.completedFuture(null);
-        } finally {
-            handoffLock.unlock();
+        ensureStarted();
+        ensureStartedByConfiguration(nextAgent);
+        if (hookExecutor.isRunningExitHook()) {
+            throw new IllegalStateException("Agent handoff is already in progress");
         }
+        CompletableFuture<HandoffResult> committed = enqueueHandoffCommit(nextAgent);
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        committed.whenComplete((handoff, commitFailure) -> {
+            if (commitFailure != null) {
+                completeHandoffFailure(result, Exceptions.unwrap(commitFailure));
+                return;
+            }
+            CompletableFuture<Void> enter;
+            try {
+                enter = hookExecutor.invokeOrFail(
+                        nextAgent,
+                        handoff.chatContext(),
+                        nextAgent.onEnter().orElse(null),
+                        "onEnter");
+            } catch (Throwable failure) {
+                enter = CompletableFuture.failedFuture(failure);
+            }
+            enter.whenComplete((ignored, enterFailure) -> {
+                if (enterFailure == null) {
+                    result.complete(null);
+                    return;
+                }
+                Throwable cause = Exceptions.unwrap(enterFailure);
+                try {
+                    rollbackAfterEnterFailure(handoff, nextAgent);
+                } catch (Throwable rollbackFailure) {
+                    cause.addSuppressed(Exceptions.unwrap(rollbackFailure));
+                }
+                completeHandoffFailure(result, cause);
+            });
+        });
+        return result;
+    }
+
+    /**
+     * Maps failures caused by concurrent close to cancellation so callers racing close observe a
+     * cancellation instead of a wrapped internal closed-state exception; real hook/provider
+     * failures keep their original cause for diagnosis.
+     */
+    private void completeHandoffFailure(CompletableFuture<Void> result, Throwable cause) {
+        if (closeCoordinator.isClosing()) {
+            result.completeExceptionally(new java.util.concurrent.CancellationException(
+                    "Agent handoff cancelled because session is closing"));
+            return;
+        }
+        result.completeExceptionally(cause);
     }
 
     /** Registers an off-loop event consumer; the registration removes only that consumer. */
@@ -418,8 +437,9 @@ public final class AgentSession implements AutoCloseable {
     /** Waits for the user-turn hook, then schedules only if the originating agent is still current. */
     private SpeechHandle completeReply(ReplyPreparation preparation) {
         if (preparation.turn() != null
-                && Exceptions.join(engine.invokeUserTurn(preparation.turn())) == HookOutcome.STOP) {
-            return TurnEngineSwitch.stoppedSpeech();
+                && Exceptions.join(engine.invokeUserTurn(preparation.turn()))
+                        == AgentHookExecutor.HookOutcome.STOP) {
+            return stoppedSpeech();
         }
         return replies.schedule(
                 preparation.text(), 0, true, preparation.activityGeneration(), true);
@@ -504,6 +524,188 @@ public final class AgentSession implements AutoCloseable {
         events.emit(new SessionEvent.ErrorOccurred(failure));
     }
 
+    /** Enqueues one commit-phase handoff behind the previous commit without blocking a lock. */
+    private CompletableFuture<HandoffResult> enqueueHandoffCommit(Agent nextAgent) {
+        CompletableFuture<HandoffResult> result = new CompletableFuture<>();
+        CompletableFuture<Void> previous;
+        handoffQueueLock.lock();
+        try {
+            previous = handoffQueue;
+            handoffQueue = result.handle((ignored, failure) -> null);
+        } finally {
+            handoffQueueLock.unlock();
+        }
+        previous.whenComplete((ignored, failure) -> {
+            if (closeCoordinator.isClosing()) {
+                result.completeExceptionally(new IllegalStateException("Session is closed"));
+                return;
+            }
+            Thread.ofVirtual().name("agent-handoff").start(() -> {
+                try {
+                    result.complete(runHandoffCommit(nextAgent));
+                } catch (Throwable commitFailure) {
+                    result.completeExceptionally(Exceptions.unwrap(commitFailure));
+                }
+            });
+        });
+        return result;
+    }
+
+    /** Runs the serialized commit phase: fence, barrier drain, onExit, engine/state swap. */
+    private HandoffResult runHandoffCommit(Agent nextAgent) {
+        HandoffStart start = Exceptions.join(loop.submit(() -> beginHandoff(nextAgent)));
+        try {
+            Exceptions.join(start.interruption());
+        } catch (Throwable failure) {
+            rollbackBeforeSwap(start);
+            throw Exceptions.propagate(failure);
+        }
+        try {
+            Agent previous = start.snapshot().agent();
+            Exceptions.join(hookExecutor.invokeOrFail(
+                    previous,
+                    start.snapshot().chatContext(),
+                    previous.onExit().orElse(null),
+                    "onExit"));
+        } catch (Throwable failure) {
+            rollbackBeforeSwap(start);
+            throw Exceptions.propagate(failure);
+        }
+        try {
+            HandoffCommit committed = Exceptions.join(
+                    loop.submit(() -> commitHandoffSwap(nextAgent, start)));
+            return new HandoffResult(
+                    start.snapshot(),
+                    committed.chatContext(),
+                    committed.activityGeneration());
+        } catch (Throwable failure) {
+            rollbackFailedSwap(start, nextAgent);
+            throw Exceptions.propagate(failure);
+        }
+    }
+
+    /** Starts the handoff fence and captures the snapshot needed for any later rollback. */
+    private HandoffStart beginHandoff(Agent nextAgent) {
+        ensureOpen();
+        ensureStarted();
+        if (runtimeState.handoffInProgress()) {
+            throw new IllegalStateException("Agent handoff is already in progress");
+        }
+        HandoffSnapshot snapshot = runtimeState.snapshotForHandoff();
+        runtimeState.beginHandoff();
+        try {
+            engine.onHandoffStarted();
+            CompletableFuture<Void> interruption = speechScheduler.interruptAllAsync();
+            return new HandoffStart(snapshot, interruption);
+        } catch (Throwable failure) {
+            runtimeState.abortHandoff();
+            engine.onHandoffAborted();
+            throw failure;
+        }
+    }
+
+    /** Rebinds the engine under the precomputed generation before publishing new history state. */
+    private HandoffCommit commitHandoffSwap(Agent nextAgent, HandoffStart start) {
+        ensureOpen();
+        ensureStarted();
+        long nextGeneration = runtimeState.nextActivityGeneration();
+        engine.onAgentChanged(nextAgent, nextGeneration);
+        long committed = runtimeState.completeHandoff(
+                nextAgent, start.snapshot().agent().id(), "", nextGeneration);
+        runtimeState.setAgentState(AgentState.LISTENING);
+        return new HandoffCommit(runtimeState.chatContext(), committed);
+    }
+
+    /** Clears the fence when failure happened before the swap became authoritative. */
+    private void rollbackBeforeSwap(HandoffStart start) {
+        try {
+            Exceptions.join(loop.submit(() -> {
+                runtimeState.abortHandoff();
+                engine.onHandoffAborted();
+                return null;
+            }));
+        } catch (Throwable failure) {
+            runtimeState.abortHandoff();
+            engine.onHandoffAborted();
+        }
+    }
+
+    /** Restores the pre-swap snapshot and engine binding when the swap itself fails. */
+    private void rollbackFailedSwap(HandoffStart start, Agent nextAgent) {
+        try {
+            Exceptions.join(loop.submit(() -> {
+                HandoffSnapshot snapshot = start.snapshot();
+                if (runtimeState.matchesHandoff(nextAgent, snapshot.activityGeneration() + 1)) {
+                    runtimeState.restoreHandoffSnapshot(snapshot);
+                }
+                try {
+                    engine.onAgentChanged(snapshot.agent(), snapshot.activityGeneration());
+                } catch (Throwable ignored) {
+                    // The engine's own transactional rollback keeps the previous provider binding.
+                }
+                runtimeState.abortHandoff();
+                engine.onHandoffAborted();
+                return null;
+            }));
+        } catch (Throwable failure) {
+            runtimeState.abortHandoff();
+            engine.onHandoffAborted();
+        }
+    }
+
+    /**
+     * Rolls back a committed handoff when onEnter fails, but only while no newer handoff owns the
+     * session; a nested successful handoff must not be clobbered by the outer hook's failure.
+     */
+    private void rollbackAfterEnterFailure(HandoffResult handoff, Agent nextAgent) {
+        try {
+            CompletableFuture<Void> interruption = Exceptions.join(loop.submit(() -> {
+                if (closeCoordinator.isClosing()) {
+                    return CompletableFuture.<Void>completedFuture(null);
+                }
+                if (!runtimeState.matchesHandoff(nextAgent, handoff.generation())) {
+                    return CompletableFuture.<Void>completedFuture(null);
+                }
+                return speechScheduler.interruptAllAsync();
+            }));
+            Exceptions.join(interruption);
+        } catch (Throwable ignored) {
+            // Rollback below still restores the fence and best-effort state.
+        }
+        try {
+            Exceptions.join(loop.submit(() -> {
+                if (runtimeState.matchesHandoff(nextAgent, handoff.generation())) {
+                    runtimeState.restoreHandoffSnapshot(handoff.snapshot());
+                    try {
+                        engine.onAgentChanged(
+                                handoff.snapshot().agent(),
+                                handoff.snapshot().activityGeneration());
+                    } catch (Throwable ignored) {
+                        // Keep the previous binding supplied by the engine's transaction.
+                    }
+                    runtimeState.abortHandoff();
+                    engine.onHandoffAborted();
+                }
+                return null;
+            }));
+        } catch (Throwable failure) {
+            runtimeState.abortHandoff();
+            engine.onHandoffAborted();
+        }
+    }
+
+    /** Creates a terminal handle representing a reply explicitly suppressed by its hook. */
+    private static DefaultSpeechHandle stoppedSpeech() {
+        DefaultSpeechHandle handle = new DefaultSpeechHandle(
+                "speech-stopped-" + UUID.randomUUID(), 0, true);
+        handle.accept();
+        handle.authorize();
+        handle.markRunning();
+        handle.interrupt();
+        handle.completePlayout();
+        return handle;
+    }
+
     /** Supplies loop callbacks and a fresh nullable-I/O snapshot to the close coordinator. */
     private final class CloseOwner implements SessionCloseCoordinator.Owner {
         @Override
@@ -534,13 +736,20 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
-    /** Old-agent data captured before barrier drain, off-loop onExit, and the subsequent agent swap. */
+    /** Snapshot captured at handoff start for both rollback and onExit hook execution. */
     private record HandoffStart(
-            Agent previous, ChatContext chatContext, CompletableFuture<Void> interruption) {
+            HandoffSnapshot snapshot, CompletableFuture<Void> interruption) {
     }
 
     /** New activity snapshot published to the off-loop onEnter hook. */
-    private record HandoffCompletion(ChatContext chatContext, long activityGeneration) {
+    private record HandoffResult(
+            HandoffSnapshot snapshot,
+            ChatContext chatContext,
+            long generation) {
+    }
+
+    /** Loop-side result of the committed agent/history swap. */
+    private record HandoffCommit(ChatContext chatContext, long activityGeneration) {
     }
 
     /** Reply text, generation fence, and optional just-committed user turn. */

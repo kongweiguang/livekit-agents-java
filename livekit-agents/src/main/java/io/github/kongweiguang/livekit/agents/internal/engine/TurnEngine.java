@@ -59,6 +59,10 @@ public interface TurnEngine extends AutoCloseable {
     default void onHandoffStarted() {
     }
 
+    /** Clears the handoff fence after a failed transition so the session remains usable. */
+    default void onHandoffAborted() {
+    }
+
     /** Changes the agent generation and drops input belonging to the previous activity. */
     void onAgentChanged(Agent agent, long activityGeneration);
 

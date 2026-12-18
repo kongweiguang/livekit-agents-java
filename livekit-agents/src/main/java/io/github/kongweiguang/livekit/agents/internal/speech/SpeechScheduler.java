@@ -4,6 +4,7 @@
 package io.github.kongweiguang.livekit.agents.internal.speech;
 
 import io.github.kongweiguang.livekit.agents.CancellationToken;
+import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine;
@@ -15,6 +16,7 @@ import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -22,8 +24,10 @@ import org.slf4j.LoggerFactory;
  * Loop-confined priority scheduler with single-active engine execution.
  *
  * <p>Higher numeric priorities preempt interruptible active speech; equal priorities are FIFO.
- * Terminal handle notification and engine-task termination are separate: a new speech is authorized
- * only after the previous engine task exits, while stale handle outcomes remain idempotent.
+ * Handle terminal publication ({@code markCompleted}/{@code publishCompleted}) and engine task
+ * exit are tracked separately, so a handoff's interruption barrier never advances while assistant
+ * history is still being committed. Interrupted handles expose their playout future only after the
+ * engine's output barrier completes.
  */
 public final class SpeechScheduler implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(SpeechScheduler.class);
@@ -105,9 +109,7 @@ public final class SpeechScheduler implements AutoCloseable {
     public CompletableFuture<Void> interruptAllAsync() {
         ensureLoop();
         List<PendingSpeech> queued = drainPending();
-        if (!queued.isEmpty()) {
-            runOffLoop(() -> queued.forEach(speech -> speech.handle().interrupt()));
-        }
+        cancelQueued(queued);
         ActiveSpeech current = active;
         if (current != null) {
             return requestInterrupt(current);
@@ -118,10 +120,7 @@ public final class SpeechScheduler implements AutoCloseable {
     /** Cancels every queued handle without disturbing the active engine task. */
     public void cancelPending() {
         ensureLoop();
-        List<PendingSpeech> cancelled = drainPending();
-        if (!cancelled.isEmpty()) {
-            runOffLoop(() -> cancelled.forEach(speech -> speech.handle().interrupt()));
-        }
+        cancelQueued(drainPending());
     }
 
     /** Returns the currently published execution generation on the loop. */
@@ -181,6 +180,9 @@ public final class SpeechScheduler implements AutoCloseable {
     private void start(PendingSpeech next) {
         DefaultSpeechHandle handle = next.handle();
         if (!handle.authorize() || !handle.markRunning()) {
+            if (active == null) {
+                pump();
+            }
             return;
         }
         ActiveSpeech execution = new ActiveSpeech(handle, next.request());
@@ -216,40 +218,49 @@ public final class SpeechScheduler implements AutoCloseable {
         }
     }
 
-    /** Requests handle cancellation and engine-specific cleanup on an owned off-loop task. */
+    /**
+     * Requests handle cancellation and engine-specific barrier cleanup on an owned off-loop task.
+     *
+     * <p>When normal completion has already won the handle race but the engine task is still
+     * committing history, this returns a drain-only future that completes after that task exits.
+     */
     private CompletableFuture<Void> requestInterrupt(ActiveSpeech execution) {
-        if (execution.interruptRequested) {
-            CompletableFuture<Void> existing = execution.interruptionCompletion;
-            return existing == null ? CompletableFuture.completedFuture(null) : existing;
+        if (execution.interruptCallerFuture != null) {
+            return execution.interruptCallerFuture;
         }
+        CompletableFuture<Void> callerFuture = new CompletableFuture<>();
+        execution.interruptCallerFuture = callerFuture;
         if (execution.handle().isDone() && !execution.handle().isInterrupted()) {
-            return CompletableFuture.completedFuture(null);
+            /* Normal completion or failure already won; finishExecution resolves the drain wait. */
+            return callerFuture;
         }
-        execution.interruptRequested = true;
-        CompletableFuture<Void> completion = new CompletableFuture<>();
-        execution.interruptionCompletion = completion;
+        CompletableFuture<Void> barrier = new CompletableFuture<>();
+        execution.interruptionCompletion = barrier;
         runOffLoop(() -> {
             try {
                 execution.handle().interrupt();
-                CancellationToken token = execution.task == null
-                        ? CancellationToken.none()
-                        : execution.task.token();
-                engine.interruptActiveSpeech(execution.handle(), execution.request(), token);
-                completion.complete(null);
+                if (execution.handle().isInterrupted()) {
+                    CancellationToken token = execution.task == null
+                            ? CancellationToken.none()
+                            : execution.task.token();
+                    engine.interruptActiveSpeech(execution.handle(), execution.request(), token);
+                    execution.handle().completePlayout();
+                }
+                barrier.complete(null);
             } catch (Throwable failure) {
-                completion.completeExceptionally(failure);
+                Throwable cause = Exceptions.unwrap(failure);
+                execution.handle().failPlayout(cause);
+                barrier.completeExceptionally(cause);
             }
         });
-        return completion;
+        return callerFuture;
     }
 
     /** Captures all accepted handles before clearing queues so close cannot strand a handle. */
     private void interruptAllInternal() {
         List<PendingSpeech> queued = drainPending();
+        cancelQueued(queued);
         ActiveSpeech current = active;
-        if (!queued.isEmpty()) {
-            runOffLoop(() -> queued.forEach(speech -> speech.handle().interrupt()));
-        }
         if (current != null) {
             requestInterrupt(current);
         }
@@ -262,18 +273,36 @@ public final class SpeechScheduler implements AutoCloseable {
         return result;
     }
 
+    /** Cancels queued handles that never held an engine slot, so no output barrier is needed. */
+    private void cancelQueued(List<PendingSpeech> queued) {
+        if (queued.isEmpty()) {
+            return;
+        }
+        runOffLoop(() -> {
+            for (PendingSpeech speech : queued) {
+                speech.handle().interrupt();
+                if (speech.handle().isInterrupted()) {
+                    speech.handle().completePlayout();
+                }
+            }
+        });
+    }
+
     /** Queues pending-handle cleanup without confusing it with active engine termination. */
     private void onTerminatedAsync(DefaultSpeechHandle handle) {
         try {
             loop.execute(() -> {
                 pending.removeIf(speech -> speech.handle() == handle);
                 ActiveSpeech current = active;
-                if (current != null
-                        && current.handle() == handle
-                        && handle.isInterrupted()
-                        && !current.interruptRequested
-                        && !tasks.isClosed()) {
-                    requestInterrupt(current);
+                if (current != null && current.handle() == handle) {
+                    if (handle.isInterrupted()
+                            && current.interruptionCompletion == null
+                            && !tasks.isClosed()) {
+                        requestInterrupt(current);
+                    }
+                } else if (handle.isInterrupted()) {
+                    /* Queued or already-cleared handles had no engine output barrier to wait for. */
+                    handle.completePlayout();
                 }
                 if (active == null) {
                     pump();
@@ -293,9 +322,11 @@ public final class SpeechScheduler implements AutoCloseable {
             loop.execute(() -> awaitInterruptionAndFinish(execution));
         } catch (IllegalStateException closedLoop) {
             // Session close has already interrupted the handle and drained the task group.
+            finishExecutionOffLoop(execution, null);
         }
     }
 
+    /** Waits for the barrier future, then finalizes the slot on the loop. */
     private void awaitInterruptionAndFinish(ActiveSpeech execution) {
         if (execution.interruptionCompletion == null && execution.handle().isInterrupted()) {
             requestInterrupt(execution);
@@ -303,34 +334,59 @@ public final class SpeechScheduler implements AutoCloseable {
         CompletableFuture<Void> interruption = execution.interruptionCompletion;
         if (interruption != null && !interruption.isDone()) {
             interruption.whenComplete((ignored, failure) -> {
+                Throwable cause = failure == null ? null : Exceptions.unwrap(failure);
                 try {
-                    loop.execute(() -> finishExecution(execution, failure));
+                    loop.execute(() -> finishExecution(execution, cause));
                 } catch (IllegalStateException closedLoop) {
-                    // Session close owns the remaining cleanup.
+                    finishExecutionOffLoop(execution, cause);
                 }
             });
             return;
         }
-        Throwable failure = interruption == null
-                ? null
-                : interruption.handle((ignored, thrown) -> thrown).join();
+        Throwable failure = null;
+        if (interruption != null) {
+            try {
+                interruption.join();
+            } catch (CompletionException failed) {
+                failure = Exceptions.unwrap(failed);
+            }
+        }
         finishExecution(execution, failure);
     }
 
+    /** Clears the active slot on the loop, completes caller waits, and pumps the next speech. */
     private void finishExecution(ActiveSpeech execution, Throwable interruptionFailure) {
         if (active != execution) {
+            completeExecutionWaiters(execution, interruptionFailure);
             return;
         }
         active = null;
         if (interruptionFailure != null && !closed) {
             outputBarrierFailed = true;
-            List<PendingSpeech> cancelled = drainPending();
-            if (!cancelled.isEmpty()) {
-                runOffLoop(() -> cancelled.forEach(speech -> speech.handle().interrupt()));
-            }
+            cancelQueued(drainPending());
+        } else if (interruptionFailure == null) {
+            pump();
+        }
+        completeExecutionWaiters(execution, interruptionFailure);
+    }
+
+    /** Resolves caller futures after loop closure without mutating loop-confined fields. */
+    private void finishExecutionOffLoop(ActiveSpeech execution, Throwable interruptionFailure) {
+        completeExecutionWaiters(execution, interruptionFailure);
+    }
+
+    /** Completes the shared interruption caller future with the barrier/task outcome. */
+    private static void completeExecutionWaiters(
+            ActiveSpeech execution, Throwable interruptionFailure) {
+        CompletableFuture<Void> caller = execution.interruptCallerFuture;
+        if (caller == null) {
             return;
         }
-        pump();
+        if (interruptionFailure == null) {
+            caller.complete(null);
+        } else {
+            caller.completeExceptionally(interruptionFailure);
+        }
     }
 
     /** Runs cancellation hooks and external engine cleanup away from the state loop. */
@@ -356,13 +412,13 @@ public final class SpeechScheduler implements AutoCloseable {
             DefaultSpeechHandle handle, SpeechRequest request, long sequence) {
     }
 
-    /** Active execution state confined to the session loop except for its final task reference. */
+    /** Active execution state with a separate barrier completion until the task finally exits. */
     private static final class ActiveSpeech {
         private final DefaultSpeechHandle handle;
         private final SpeechRequest request;
         private volatile TaskGroup.Task task;
         private volatile CompletableFuture<Void> interruptionCompletion;
-        private boolean interruptRequested;
+        private CompletableFuture<Void> interruptCallerFuture;
 
         private ActiveSpeech(DefaultSpeechHandle handle, SpeechRequest request) {
             this.handle = handle;

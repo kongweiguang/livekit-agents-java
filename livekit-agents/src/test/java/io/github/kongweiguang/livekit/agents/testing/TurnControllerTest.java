@@ -205,8 +205,17 @@ class TurnControllerTest {
                 Duration.ofMillis(finalMillis));
     }
 
+    /**
+     * Advances virtual time and drains loop callbacks plus timers they schedule at the new
+     * instant. A single barrier is insufficient because an async timer callback can schedule a
+     * zero-remaining timer after {@link FakeClock#advance} has already finished its due scan.
+     */
     private void advance(Duration duration) {
         clock.advance(duration);
+        for (int i = 0; i < 4; i++) {
+            loop.submit(() -> null).join();
+            clock.runDueTasks();
+        }
         loop.submit(() -> null).join();
     }
 

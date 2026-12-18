@@ -222,6 +222,7 @@ class SpeechSchedulerTest {
         assertThat(winningTransitions.get()).isLessThanOrEqualTo(1);
         assertThat(handle.isDone()).isTrue();
         assertThat(handle.state()).isIn(State.INTERRUPTED, State.FAILED);
+        handle.awaitPlayout().handle((ignored, failure) -> null).get(1, TimeUnit.SECONDS);
         assertThat(handle.awaitPlayout()).isDone();
         assertThatThrownBy(() -> schedule("late", 0, true))
                 .isInstanceOf(RuntimeException.class)

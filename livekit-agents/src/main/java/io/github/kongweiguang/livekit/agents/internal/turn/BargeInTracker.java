@@ -25,6 +25,7 @@ final class BargeInTracker {
     private final ArrayDeque<PendingAutomaticTurn> pendingTurns = new ArrayDeque<>();
 
     private boolean active;
+    private boolean speechEnded;
     private Instant startedAt;
     private Duration continuousDuration = Duration.ZERO;
     private String interimText = "";
@@ -50,7 +51,9 @@ final class BargeInTracker {
         if (!active || closed) {
             return;
         }
-        scheduleTimer();
+        if (!speechEnded) {
+            scheduleTimer();
+        }
         evaluate();
     }
 
@@ -60,11 +63,12 @@ final class BargeInTracker {
             return;
         }
         Objects.requireNonNull(providedDuration, "providedDuration");
-        if (active) {
+        if (active && !speechEnded) {
             update(providedDuration);
             return;
         }
         active = true;
+        speechEnded = false;
         startedAt = clock.instant();
         continuousDuration = providedDuration;
         finalText.setLength(0);
@@ -75,7 +79,7 @@ final class BargeInTracker {
 
     /** Advances the monotonic maximum of provider duration and injected-clock elapsed time. */
     void update(Duration providedDuration) {
-        if (!active || closed) {
+        if (!active || closed || speechEnded) {
             return;
         }
         Objects.requireNonNull(providedDuration, "providedDuration");
@@ -90,12 +94,27 @@ final class BargeInTracker {
         }
     }
 
+    /**
+     * Freezes speech duration at VAD/STT end-of-speech while keeping transcript words evaluable
+     * through the endpointing attribution window. No timer runs after speech has ended.
+     */
+    void finishUtterance(Duration providedDuration) {
+        if (!active || closed) {
+            return;
+        }
+        update(providedDuration);
+        cancelTimer();
+        speechEnded = true;
+    }
+
     /** Evaluates the effective policy and triggers at most once per scheduler generation. */
     void evaluate() {
         if (!active || closed) {
             return;
         }
-        update(Duration.ZERO);
+        if (!speechEnded) {
+            update(Duration.ZERO);
+        }
         ActiveInterruption activePolicy = interruptionSource.active();
         if (activePolicy == null
                 || !activePolicy.options().enabled()
@@ -104,8 +123,17 @@ final class BargeInTracker {
             return;
         }
         InterruptionOptions options = activePolicy.options();
-        if (continuousDuration.compareTo(options.minDuration()) < 0
-                || options.minWords() > 0 && wordCount < options.minWords()) {
+        if (continuousDuration.compareTo(options.minDuration()) < 0) {
+            if (!speechEnded) {
+                /*
+                 * A timer may wake a millisecond early relative to the wall clock; reschedule for
+                 * the exact remaining duration instead of silently dropping barge-in.
+                 */
+                scheduleTimer();
+            }
+            return;
+        }
+        if (options.minWords() > 0 && wordCount < options.minWords()) {
             return;
         }
         lastInterruptedGeneration = activePolicy.speechGeneration();
@@ -184,10 +212,11 @@ final class BargeInTracker {
         return active;
     }
 
-    /** Ends one utterance but retains the generation fence and any pending turn ordering. */
+    /** Ends one utterance and clears attribution state while retaining generation/pending fences. */
     void end() {
         cancelTimer();
         active = false;
+        speechEnded = false;
         startedAt = null;
         continuousDuration = Duration.ZERO;
         finalText.setLength(0);
@@ -212,6 +241,7 @@ final class BargeInTracker {
         ActiveInterruption activePolicy = interruptionSource.active();
         if (!active
                 || closed
+                || speechEnded
                 || activePolicy == null
                 || !activePolicy.options().enabled()
                 || !activePolicy.allowInterruptions()) {

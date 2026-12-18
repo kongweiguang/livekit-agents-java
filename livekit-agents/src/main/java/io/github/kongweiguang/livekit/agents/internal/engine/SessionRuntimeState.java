@@ -92,6 +92,18 @@ public final class SessionRuntimeState implements TurnEngine.Context {
         handoffInProgress = true;
     }
 
+    /** Captures the coherent agent/history/generation snapshot before a handoff mutates state. */
+    public HandoffSnapshot snapshotForHandoff() {
+        ensureLoop();
+        return new HandoffSnapshot(agent, chatContext, activityGeneration, state);
+    }
+
+    /** Returns the generation that the next committed handoff would publish, without mutating. */
+    public long nextActivityGeneration() {
+        ensureLoop();
+        return activityGeneration + 1;
+    }
+
     /**
      * Bumps the activity generation, publishes the new agent, and appends one handoff marker.
      *
@@ -101,7 +113,28 @@ public final class SessionRuntimeState implements TurnEngine.Context {
     public long completeHandoff(
             Agent nextAgent, String fromAgentId, String handoffMessage) {
         ensureLoop();
-        long generation = ++activityGeneration;
+        return applyHandoff(nextAgent, fromAgentId, handoffMessage, activityGeneration + 1);
+    }
+
+    /**
+     * Commits a handoff under the generation already validated by the engine, so state publication
+     * cannot partially advance if provider rebinding fails first.
+     */
+    public long completeHandoff(
+            Agent nextAgent,
+            String fromAgentId,
+            String handoffMessage,
+            long expectedGeneration) {
+        ensureLoop();
+        if (expectedGeneration != activityGeneration + 1) {
+            throw new IllegalStateException("Handoff generation is stale");
+        }
+        return applyHandoff(nextAgent, fromAgentId, handoffMessage, expectedGeneration);
+    }
+
+    /** Applies one validated handoff mutation and clears the transition fence atomically. */
+    private long applyHandoff(
+            Agent nextAgent, String fromAgentId, String handoffMessage, long generation) {
         ChatContext base = nextAgent.chatContext().items().isEmpty()
                 ? chatContext
                 : nextAgent.chatContext();
@@ -109,8 +142,34 @@ public final class SessionRuntimeState implements TurnEngine.Context {
         appendChatItem(new ChatItem.AgentHandoffItem(
                 fromAgentId, nextAgent.id(), handoffMessage == null ? "" : handoffMessage));
         agent = Objects.requireNonNull(nextAgent, "nextAgent");
+        activityGeneration = generation;
         handoffInProgress = false;
         return generation;
+    }
+
+    /** Clears the loop-owned handoff fence without touching agent or history state. */
+    public void abortHandoff() {
+        handoffInProgress = false;
+    }
+
+    /** Restores a snapshot after a handoff failed before its committed activity could be used. */
+    public void restoreHandoffSnapshot(HandoffSnapshot snapshot) {
+        ensureLoop();
+        Objects.requireNonNull(snapshot, "snapshot");
+        agent = snapshot.agent;
+        chatContext = snapshot.chatContext;
+        activityGeneration = snapshot.activityGeneration;
+        handoffInProgress = false;
+        if (state != snapshot.state) {
+            state = snapshot.state;
+            events.emit(new SessionEvent.AgentStateChanged(state));
+        }
+    }
+
+    /** Returns whether the session still owns the exact committed handoff generation. */
+    public boolean matchesHandoff(Agent expectedAgent, long expectedGeneration) {
+        ensureLoop();
+        return agent == expectedAgent && activityGeneration == expectedGeneration;
     }
 
     /** Sets the immediate close fence; this volatile flag may be set by the closing caller. */
@@ -211,9 +270,10 @@ public final class SessionRuntimeState implements TurnEngine.Context {
     @Override
     public boolean commitAssistantMessage(
             DefaultSpeechHandle handle, SpeechRequest request, ChatMessage message) {
-        DefaultSpeechHandle.State state = handle.state();
-        if ((state != DefaultSpeechHandle.State.RUNNING
-                && state != DefaultSpeechHandle.State.COMPLETED)
+        DefaultSpeechHandle.State handleState = handle.state();
+        if ((handleState != DefaultSpeechHandle.State.RUNNING
+                && (handleState != DefaultSpeechHandle.State.COMPLETED
+                        || handle.isInterrupted()))
                 || !isCurrent(request.activityGeneration(), handle.generation())) {
             return false;
         }
@@ -248,6 +308,17 @@ public final class SessionRuntimeState implements TurnEngine.Context {
     private void ensureLoop() {
         if (!loop.isOnLoop()) {
             throw new IllegalStateException("Session state must change on the session loop");
+        }
+    }
+
+    /** Loop-owned snapshot used to restore consistency when a handoff fails mid-flight. */
+    public record HandoffSnapshot(
+            Agent agent, ChatContext chatContext, long activityGeneration, AgentState state) {
+        /** Keeps rollback data self-contained and immutable. */
+        public HandoffSnapshot {
+            Objects.requireNonNull(agent, "agent");
+            Objects.requireNonNull(chatContext, "chatContext");
+            Objects.requireNonNull(state, "state");
         }
     }
 }

@@ -23,4 +23,9 @@ public record PlaybackFinishedEvent(
             throw new IllegalArgumentException("playoutDuration must not be negative");
         }
     }
+
+    /** Returns the played position used by transcript synchronization. */
+    public Duration playedDuration() {
+        return playoutDuration;
+    }
 }

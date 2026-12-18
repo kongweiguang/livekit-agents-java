@@ -198,11 +198,37 @@ public final class SessionRuntimeState implements TurnEngine.Context {
     @Override
     public boolean commitAssistantMessage(
             DefaultSpeechHandle handle, SpeechRequest request, ChatMessage message) {
-        if (handle.isDone() || !isCurrent(request.activityGeneration(), handle.generation())) {
+        DefaultSpeechHandle.State state = handle.state();
+        if ((state != DefaultSpeechHandle.State.RUNNING
+                && state != DefaultSpeechHandle.State.COMPLETED)
+                || !isCurrent(request.activityGeneration(), handle.generation())) {
             return false;
         }
         appendChatItem(message);
         return true;
+    }
+
+    @Override
+    public boolean commitInterruptedAssistantMessage(
+            DefaultSpeechHandle handle, SpeechRequest request, ChatMessage message) {
+        if (!handle.isInterrupted()
+                || message.content().isEmpty()
+                || !isCurrent(request.activityGeneration(), handle.generation())) {
+            return false;
+        }
+        appendChatItem(message);
+        return true;
+    }
+
+    @Override
+    public java.util.concurrent.CompletableFuture<Void> interruptCurrentSpeech() {
+        ensureLoop();
+        java.util.concurrent.CompletableFuture<Void> interruption =
+                speechScheduler.interruptCurrentAsync();
+        if (state == AgentState.SPEAKING || state == AgentState.THINKING) {
+            setAgentState(AgentState.LISTENING);
+        }
+        return interruption;
     }
 
     /** Prevents accidental mutation from engine execution threads or event listeners. */

@@ -23,12 +23,16 @@ import io.github.kongweiguang.livekit.agents.internal.turn.SpeechRun;
 import io.github.kongweiguang.livekit.agents.internal.turn.TurnController;
 import io.github.kongweiguang.livekit.agents.internal.turn.UserTurnHooks;
 import io.github.kongweiguang.livekit.agents.internal.turn.UserTurnHooks.HookOutcome;
+import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer.SynchronizationResult;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
+import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -49,6 +53,8 @@ public final class PipelineEngine implements TurnEngine {
     private final Consumer<CommittedTurn> replyScheduler;
     private final AtomicBoolean closed = new AtomicBoolean(true);
     private final AtomicReference<SpeechRun> activeSpeech = new AtomicReference<>();
+    private final ConcurrentHashMap<Long, SpeechRun> speechRuns = new ConcurrentHashMap<>();
+    private volatile ActiveSpeechPolicy activePolicy;
 
     private Context context;
     private Agent agent;
@@ -107,7 +113,8 @@ public final class PipelineEngine implements TurnEngine {
                     audioInput,
                     this::onVadEvent,
                     this::onSttEvent,
-                    this::reportProviderFailure);
+                    this::reportProviderFailure,
+                    this::shouldDiscardInputAudio);
             inputPump.start(agent, providers);
         }
     }
@@ -140,14 +147,27 @@ public final class PipelineEngine implements TurnEngine {
 
         SpeechRun run = new SpeechRun(
                 speechEnvironment, handle, request, cancellationToken, speechAgent, speechContext);
+        speechRuns.put(handle.generation(), run);
         if (!activeSpeech.compareAndSet(null, run)) {
+            speechRuns.remove(handle.generation(), run);
             handle.interrupt();
             run.close();
             return;
         }
+        InterruptionOptions interruption = speechAgent.interruption().orElse(options.interruption());
+        activePolicy = new ActiveSpeechPolicy(
+                handle.generation(), interruption, request.allowInterruptions(), handle, run);
+        notifyActiveSpeechChanged();
         try {
             String assistantText = request.generateReply() ? run.generateReply() : run.say();
-            if (!assistantText.isBlank() && !handle.isDone() && !cancellationToken.isCancelled()) {
+            if (run.isSynchronized()) {
+                SynchronizationResult result = run.normalResult();
+                if (result != null && !result.interrupted() && !result.committedText().isBlank()) {
+                    speechResults.commitAssistant(handle, request, result.committedText());
+                }
+            } else if (!assistantText.isBlank()
+                    && !handle.isDone()
+                    && !cancellationToken.isCancelled()) {
                 speechResults.commitAssistant(handle, request, assistantText);
             }
         } catch (CancellationException cancelled) {
@@ -163,30 +183,53 @@ public final class PipelineEngine implements TurnEngine {
             } catch (Throwable cleanupFailure) {
                 reportProviderFailure(cleanupFailure);
             } finally {
-                activeSpeech.compareAndSet(run, null);
+                /* Publication follows the history commit; interrupted runs remain until cleanup. */
+                handle.publishCompleted();
+                if (!handle.isInterrupted()) {
+                    speechRuns.remove(handle.generation(), run);
+                    activeSpeech.compareAndSet(run, null);
+                    clearActivePolicy(run);
+                }
                 speechResults.markListening(handle, request);
             }
         }
     }
 
-    /** Aborts provider work and invokes the output owner's explicit interruption barrier. */
+    /** Aborts providers, awaits the strong output barrier, then commits only the played prefix. */
     @Override
     public void interruptActiveSpeech(
             DefaultSpeechHandle handle,
             SpeechRequest request,
             CancellationToken cancellationToken) {
-        SpeechRun run = activeSpeech.get();
-        if (run != null) {
-            run.abort();
+        SpeechRun run = speechRuns.get(handle.generation());
+        if (run == null) {
+            run = activeSpeech.get();
         }
-        AudioOutput output = audioOutput;
-        if (output != null) {
-            try {
-                output.clearQueue().join();
-            } catch (CancellationException ignored) {
-                // Interruption is already the requested terminal state.
-            } catch (Throwable failure) {
-                reportProviderFailure(failure);
+        try {
+            if (run != null) {
+                run.abort();
+            }
+            AudioOutput output = audioOutput;
+            PlaybackFinishedEvent playout = output == null
+                    ? null
+                    : output.clearBufferAndWait().join();
+            SynchronizationResult result = run == null ? null : run.finishInterrupted(playout);
+            if (result != null && result.interrupted()) {
+                speechResults.commitInterruptedAssistant(
+                        handle, request, result.committedText());
+            }
+        } catch (CancellationException cancelled) {
+            if (!closed.get()) {
+                throw cancelled;
+            }
+        } catch (Throwable failure) {
+            reportProviderFailure(failure);
+            throw propagate(failure);
+        } finally {
+            if (run != null) {
+                speechRuns.remove(handle.generation(), run);
+                activeSpeech.compareAndSet(run, null);
+                clearActivePolicy(run);
             }
         }
     }
@@ -289,7 +332,55 @@ public final class PipelineEngine implements TurnEngine {
                     public void onTurnCompleted(String text) {
                         onAutomaticTurn(text);
                     }
-                });
+
+                    @Override
+                    public CompletableFuture<Void> onBargeInAsync(long speechGeneration) {
+                        return PipelineEngine.this.onBargeIn(speechGeneration);
+                    }
+                },
+                this::activeInterruption,
+                options.clock());
+    }
+
+    private TurnController.ActiveInterruption activeInterruption() {
+        ActiveSpeechPolicy policy = activePolicy;
+        if (policy == null || policy.handle().isDone()) {
+            return null;
+        }
+        return new TurnController.ActiveInterruption(
+                policy.generation(), policy.interruption(), policy.allowInterruptions());
+    }
+
+    private CompletableFuture<Void> onBargeIn(long speechGeneration) {
+        ActiveSpeechPolicy policy = activePolicy;
+        if (!closed.get()
+                && policy != null
+                && policy.generation() == speechGeneration
+                && !policy.handle().isDone()) {
+            return context.interruptCurrentSpeech();
+        }
+        return CompletableFuture.completedFuture(null);
+    }
+
+    private boolean shouldDiscardInputAudio() {
+        ActiveSpeechPolicy policy = activePolicy;
+        return policy != null
+                && !policy.handle().isDone()
+                && policy.interruption().discardAudioIfUninterruptible()
+                && (!policy.interruption().enabled() || !policy.allowInterruptions());
+    }
+
+    private void notifyActiveSpeechChanged() {
+        try {
+            context.loop().execute(() -> {
+                TurnController current = controller;
+                if (current != null) {
+                    current.onActiveSpeechChanged();
+                }
+            });
+        } catch (IllegalStateException closedLoop) {
+            // Session close fences the policy snapshot as well.
+        }
     }
 
     private void onVadEvent(io.github.kongweiguang.livekit.agents.model.Vad.VadEvent event) {
@@ -344,6 +435,24 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
+    private void clearActivePolicy(SpeechRun run) {
+        ActiveSpeechPolicy policy = activePolicy;
+        if (policy != null && policy.run() == run) {
+            activePolicy = null;
+        }
+    }
+
+    private static RuntimeException propagate(Throwable failure) {
+        Throwable cause = unwrap(failure);
+        if (cause instanceof RuntimeException runtime) {
+            return runtime;
+        }
+        if (cause instanceof Error error) {
+            throw error;
+        }
+        return new IllegalStateException(cause);
+    }
+
     private void closeController() {
         TurnController current = controller;
         controller = null;
@@ -373,6 +482,15 @@ public final class PipelineEngine implements TurnEngine {
             current = current.getCause();
         }
         return current;
+    }
+
+    /** Immutable policy snapshot used by loop-side barge-in evaluation and off-loop input filtering. */
+    private record ActiveSpeechPolicy(
+            long generation,
+            InterruptionOptions interruption,
+            boolean allowInterruptions,
+            DefaultSpeechHandle handle,
+            SpeechRun run) {
     }
 
 }

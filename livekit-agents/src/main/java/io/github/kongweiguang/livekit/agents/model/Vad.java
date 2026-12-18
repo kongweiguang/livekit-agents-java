@@ -39,13 +39,17 @@ public interface Vad {
         void close();
     }
 
-    /** A timestamped VAD transition or inference result relative to the stream start. */
-    record VadEvent(Type type, Duration timestamp, double probability) {
+    /** A timestamped VAD transition with optional continuous-speech duration. */
+    record VadEvent(Type type, Duration timestamp, double probability, Duration speechDuration) {
         public VadEvent {
             Objects.requireNonNull(type, "type");
             Objects.requireNonNull(timestamp, "timestamp");
+            Objects.requireNonNull(speechDuration, "speechDuration");
             if (timestamp.isNegative()) {
                 throw new IllegalArgumentException("timestamp must not be negative");
+            }
+            if (speechDuration.isNegative()) {
+                throw new IllegalArgumentException("speechDuration must not be negative");
             }
             if (!Double.isFinite(probability) || probability < 0.0 || probability > 1.0) {
                 throw new IllegalArgumentException("probability must be between 0.0 and 1.0");
@@ -53,11 +57,19 @@ public interface Vad {
         }
 
         public VadEvent(Type type) {
-            this(type, Duration.ZERO, 0.0);
+            this(type, Duration.ZERO, 0.0, Duration.ZERO);
         }
 
         public VadEvent(Type type, Duration timestamp) {
-            this(type, timestamp, 0.0);
+            this(type, timestamp, 0.0, Duration.ZERO);
+        }
+
+        public VadEvent(Type type, Duration timestamp, double probability) {
+            this(type, timestamp, probability, Duration.ZERO);
+        }
+
+        public VadEvent(Type type, Duration timestamp, Duration speechDuration) {
+            this(type, timestamp, 0.0, speechDuration);
         }
 
         public enum Type {

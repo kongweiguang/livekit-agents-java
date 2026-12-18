@@ -24,6 +24,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /** Owns EOS-safe audio input, provider event workers, and generation-fenced stream restart. */
@@ -37,6 +38,7 @@ public final class InputPump implements AutoCloseable {
     private final Consumer<VadEvent> vadListener;
     private final BiConsumer<SpeechEvent, String> sttListener;
     private final Consumer<Throwable> errorReporter;
+    private final BooleanSupplier discardAudio;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicLong generation = new AtomicLong();
 
@@ -53,12 +55,25 @@ public final class InputPump implements AutoCloseable {
             Consumer<VadEvent> vadListener,
             BiConsumer<SpeechEvent, String> sttListener,
             Consumer<Throwable> errorReporter) {
+        this(loop, tasks, audioInput, vadListener, sttListener, errorReporter, () -> false);
+    }
+
+    /** Creates a pump with a thread-safe filter for uninterruptible-speech audio disposal. */
+    public InputPump(
+            SessionLoop loop,
+            TaskGroup tasks,
+            AudioInput audioInput,
+            Consumer<VadEvent> vadListener,
+            BiConsumer<SpeechEvent, String> sttListener,
+            Consumer<Throwable> errorReporter,
+            BooleanSupplier discardAudio) {
         this.loop = Objects.requireNonNull(loop, "loop");
         this.tasks = Objects.requireNonNull(tasks, "tasks");
         this.audioInput = Objects.requireNonNull(audioInput, "audioInput");
         this.vadListener = Objects.requireNonNull(vadListener, "vadListener");
         this.sttListener = Objects.requireNonNull(sttListener, "sttListener");
         this.errorReporter = Objects.requireNonNull(errorReporter, "errorReporter");
+        this.discardAudio = Objects.requireNonNull(discardAudio, "discardAudio");
     }
 
     /** Starts on-loop but opens every provider and performs every blocking read off-loop. */
@@ -219,6 +234,9 @@ public final class InputPump implements AutoCloseable {
             if (polled.isPresent()) {
                 source.throwIfCancelled();
                 AudioFrame frame = polled.get();
+                if (discardAudio.getAsBoolean()) {
+                    continue;
+                }
                 if (opened.vad() != null) {
                     opened.vad().pushFrame(frame);
                 }

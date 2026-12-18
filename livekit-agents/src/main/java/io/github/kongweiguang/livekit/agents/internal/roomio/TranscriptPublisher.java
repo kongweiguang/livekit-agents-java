@@ -97,6 +97,7 @@ public final class TranscriptPublisher implements TextOutput {
      * Closes the current segment if necessary and opens a fresh attribution boundary for the next
      * user turn or replacement track. Until this method is called, post-final interim data is late.
      */
+    @Override
     public CompletableFuture<Void> startSegment() {
         synchronized (lock) {
             if (closed) {

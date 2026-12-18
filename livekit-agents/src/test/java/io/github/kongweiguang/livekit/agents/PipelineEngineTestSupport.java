@@ -262,6 +262,12 @@ final class PipelineEngineTestSupport {
             return 24_000;
         }
 
+        /** This Phase 3 immediate fake intentionally retains direct-text behavior. */
+        @Override
+        public boolean supportsPlayheadReporting() {
+            return false;
+        }
+
         @Override
         public int numChannels() {
             return 1;

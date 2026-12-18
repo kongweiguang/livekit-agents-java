@@ -14,7 +14,7 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * Maps a deterministic audio playhead to captions and the committed prefix of one speech segment.
  * Timed text annotates append-only generated text; {@link #lock} makes stale clocks monotonic.
- * Since {@link TextOutput} has no flush method, an empty final transcription is the flush boundary.
+ * {@link TextOutput#flush()} is the single terminal caption boundary for each segment.
  */
 public final class TranscriptSynchronizer {
     /* Ninths of a Latin character give an exact 14:4.5 Latin/CJK speaking-rate ratio. */
@@ -23,7 +23,7 @@ public final class TranscriptSynchronizer {
     private static final double STREAMING_UNITS_PER_SECOND = 14.0 * LATIN_UNITS;
 
     private final ReentrantLock lock = new ReentrantLock();
-    private final TextOutput textOutput;
+    private final TranscriptOutputTail outputTail;
     private final StringBuilder generatedText = new StringBuilder();
     private final List<TimedSpan> timedSpans = new ArrayList<>();
 
@@ -45,7 +45,7 @@ public final class TranscriptSynchronizer {
 
     /** Creates a synchronizer; a {@code null} output still maintains authoritative committed text. */
     public TranscriptSynchronizer(TextOutput textOutput) {
-        this.textOutput = textOutput;
+        this.outputTail = new TranscriptOutputTail(textOutput);
     }
 
     /** Starts empty; rotating early is rejected rather than abandoning text without a final result. */
@@ -204,7 +204,10 @@ public final class TranscriptSynchronizer {
             ensureActiveLocked();
             Objects.requireNonNull(finalPlayedPosition, "finalPlayedPosition");
             requireNonNegative(finalPlayedPosition, "finalPlayedPosition");
-            if (interrupted && finalPlayedPosition.isZero() && emittedLength == 0) {
+            if (interrupted
+                    && emittedLength == 0
+                    && safePrefixLengthLocked(targetLengthLocked(finalPlayedPosition)) == 0) {
+                /* No audible prefix means no caption finalization and no empty history item. */
                 SynchronizationResult emptyResult =
                         new SynchronizationResult("", true, finalPlayedPosition);
                 result = emptyResult;
@@ -382,11 +385,14 @@ public final class TranscriptSynchronizer {
             nextUnmappedSpan++;
         }
     }
-    /** Sends deltas and uses an empty final transcription as the current SPI's flush boundary. */
+    /** Sends one ordered caption operation through the shared asynchronous output tail. */
     private void sendLocked(String text, boolean finalTranscript) {
-        if (textOutput != null) {
-            textOutput.sendTranscription(text, finalTranscript);
-        }
+        outputTail.send(text, finalTranscript);
+    }
+
+    /** Waits for every accepted caption write and the terminal flush before history commit. */
+    public void awaitOutput() {
+        outputTail.await();
     }
     /** Rejects use before the first beginSegment while allowing all late calls after finish. */
     private void ensureActiveLocked() {

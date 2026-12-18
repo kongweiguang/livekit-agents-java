@@ -217,19 +217,22 @@ public final class AgentSession implements AutoCloseable {
         return completeReply(prepareReply(userInput));
     }
 
-    /** Interrupts active speech and immediately restores LISTENING when no newer generation owns it. */
+    /**
+     * Interrupts active speech and completes after its output barrier and synchronized prefix
+     * commit. LISTENING is restored immediately when no newer generation owns the state.
+     */
     public CompletableFuture<Void> interrupt() {
         ensureOpen();
-        join(loop.submit(() -> {
+        return join(loop.submit(() -> {
             ensureOpen();
             ensureStarted();
-            speechScheduler.interruptCurrent();
-            if (runtimeState.state() == AgentState.SPEAKING) {
+            CompletableFuture<Void> interruption = speechScheduler.interruptCurrentAsync();
+            if (runtimeState.state() == AgentState.SPEAKING
+                    || runtimeState.state() == AgentState.THINKING) {
                 runtimeState.setAgentState(AgentState.LISTENING);
             }
-            return null;
+            return interruption;
         }));
-        return CompletableFuture.completedFuture(null);
     }
 
     /** Commits pending user input and returns the off-loop user-turn hook completion. */

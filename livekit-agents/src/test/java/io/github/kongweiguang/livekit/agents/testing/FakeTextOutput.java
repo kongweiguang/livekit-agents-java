@@ -7,6 +7,7 @@ import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import java.time.Duration;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -99,6 +100,13 @@ public final class FakeTextOutput implements TextOutput {
 
     public int inFlightCount() {
         return pending.size();
+    }
+
+    /** Settles the oldest accepted send without advancing the fake clock. */
+    public void completeNext() {
+        PendingSend send = pending.stream().findFirst()
+                .orElseThrow(() -> new NoSuchElementException("No in-flight text send"));
+        complete(send);
     }
 
     public boolean isCancelled() {

@@ -3,6 +3,10 @@
  */
 package io.github.kongweiguang.livekit.agents.internal.roomio;
 
+import io.github.kongweiguang.livekit.agents.internal.roomio.AudioOutputTypes.CaptureCommand;
+import io.github.kongweiguang.livekit.agents.internal.roomio.AudioOutputTypes.GenerationRequest;
+import io.github.kongweiguang.livekit.agents.internal.roomio.AudioOutputTypes.NativeCapture;
+import io.github.kongweiguang.livekit.agents.internal.roomio.AudioOutputTypes.PlayoutWait;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.AudioSourcePort;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.PublicationPort;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.ResamplerPort;
@@ -27,6 +31,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,14 +59,18 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private final Runnable closeCommand = this::handleClose;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicBoolean playheadPollQueued = new AtomicBoolean();
     private final CompletableFuture<Void> subscribed = new CompletableFuture<>();
     private final CompletableFuture<String> trackId = new CompletableFuture<>();
     private final Set<CaptureCommand> captures = ConcurrentHashMap.newKeySet();
-    private final Set<PlayoutWait> playoutWaits = ConcurrentHashMap.newKeySet();
+    private final PlayoutWaitTracker playoutWaitTracker = new PlayoutWaitTracker();
     private final Set<CompletableFuture<Void>> clearWaiters = ConcurrentHashMap.newKeySet();
+    private final AudioPlayheadReporter playhead = new AudioPlayheadReporter();
 
     private final AudioByteStream byteStream;
     private final Object generationLock = new Object();
+    private final AudioReplacementGate replacementGate =
+            new AudioReplacementGate(generationLock);
     private volatile long generation;
     private volatile CompletableFuture<Void> captureBarrier =
             CompletableFuture.completedFuture(null);
@@ -74,8 +83,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private ResamplerPort resampler;
     private int resamplerInputRate = -1;
     private final List<NativeCapture> inFlight = new ArrayList<>();
-    private long generationSubmittedSamples;
-    private long generationFailedSamples;
+    private volatile long generationSubmittedSamples;
+    private volatile long generationFailedSamples;
     private boolean reconciling;
     private boolean reconciliationTimedOut;
     private ScheduledFuture<?> reconcileTimer;
@@ -99,6 +108,19 @@ public final class ParticipantAudioOutput implements AudioOutput {
             return thread;
         });
         owner.execute(this::runOwner);
+        scheduler.scheduleAtFixedRate(
+                () -> {
+                    if (playheadPollQueued.compareAndSet(false, true)) {
+                        commands.offer(() -> {
+                            playheadPollQueued.set(false);
+                            updateQueuedDuration();
+                            publishPlayhead();
+                        });
+                    }
+                },
+                FRAME_SIZE_MS,
+                FRAME_SIZE_MS,
+                TimeUnit.MILLISECONDS);
     }
 
     @Override
@@ -154,11 +176,28 @@ public final class ParticipantAudioOutput implements AudioOutput {
         return clearBuffer();
     }
 
+    /** Fences early replacements and resolves after old-playout reconciliation completes. */
+    @Override
+    public CompletableFuture<PlaybackFinishedEvent> clearBufferAndWait() {
+        return replacementGate.strong(() -> {
+            if (closed.get()) {
+                return CompletableFuture.failedFuture(
+                        new CancellationException("Audio output is closed"));
+            }
+            CompletableFuture<PlaybackFinishedEvent> oldPlayout = waitForPlayout();
+            return clearQueue().thenCompose(ignored -> oldPlayout);
+        });
+    }
+
     /**
      * Immediately fences the old generation and clears native audio on the owner. The returned
      * future completes after that first clear, not after a potentially stalled old native capture.
      */
     public CompletableFuture<Void> clearBuffer() {
+        return replacementGate.await(this::clearBufferInternal);
+    }
+
+    private CompletableFuture<Void> clearBufferInternal() {
         if (closed.get()) {
             return CompletableFuture.failedFuture(
                     new CancellationException("Audio output is closed"));
@@ -187,8 +226,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
             return CompletableFuture.failedFuture(
                     new CancellationException("Audio output is closed"));
         }
-        PlayoutWait waiter = new PlayoutWait(currentGenerationRequest());
-        playoutWaits.add(waiter);
+        GenerationRequest request = currentGenerationRequest();
+        PlayoutWait waiter = playoutWaitTracker.create(request.generation(), request.barrier());
         afterSubscription(waiter.requestedGeneration, waiter.barrier, failure -> {
             if (failure != null) {
                 completePlayoutExceptionally(waiter, failure);
@@ -209,6 +248,25 @@ public final class ParticipantAudioOutput implements AudioOutput {
         return queuedDurationSeconds;
     }
 
+    @Override
+    public boolean supportsPlayheadReporting() {
+        return true;
+    }
+
+    @Override
+    public Duration playedDuration() {
+        return playhead.playedDuration();
+    }
+
+    /** Registers a non-blocking playhead listener and replays the latest snapshot on the owner. */
+    @Override
+    public AutoCloseable onPlayhead(Consumer<Duration> listener) {
+        Objects.requireNonNull(listener, "listener");
+        AutoCloseable registration = playhead.onPlayhead(listener);
+        commands.offer(() -> publishPlayhead(listener));
+        return registration;
+    }
+
     /**
      * Cancels all logical waiters immediately and queues native teardown. No caller joins the
      * owner, a subscriber future, or a capture future, so close cannot hang on those conditions.
@@ -218,6 +276,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        playhead.close();
         CancellationException cancellation = new CancellationException("Audio output closed");
         subscribed.completeExceptionally(cancellation);
         trackId.completeExceptionally(cancellation);
@@ -226,15 +285,13 @@ public final class ParticipantAudioOutput implements AudioOutput {
             barrier = captureBarrier;
             captureBarrier = CompletableFuture.failedFuture(cancellation);
         }
+        replacementGate.close(cancellation);
         barrier.completeExceptionally(cancellation);
         for (CaptureCommand capture : captures) {
             completeCapture(capture, cancellation);
         }
         captures.clear();
-        for (PlayoutWait waiter : playoutWaits) {
-            completePlayoutExceptionally(waiter, cancellation);
-        }
-        playoutWaits.clear();
+        playoutWaitTracker.failAll(cancellation);
         for (CompletableFuture<Void> waiter : clearWaiters) {
             completeClear(waiter, cancellation);
         }
@@ -243,12 +300,17 @@ public final class ParticipantAudioOutput implements AudioOutput {
     }
 
     private CompletableFuture<Void> enqueueCapture(AudioFrame frame, boolean flush) {
+        return replacementGate.await(() -> enqueueCaptureInternal(frame, flush));
+    }
+
+    private CompletableFuture<Void> enqueueCaptureInternal(AudioFrame frame, boolean flush) {
         if (closed.get()) {
             return CompletableFuture.failedFuture(
                     new CancellationException("Audio output is closed"));
         }
+        GenerationRequest request = currentGenerationRequest();
         CaptureCommand capture = new CaptureCommand(
-                frame, flush, currentGenerationRequest());
+                frame, flush, request.generation(), request.barrier());
         captures.add(capture);
         afterSubscription(capture.requestedGeneration, capture.barrier, failure -> {
             if (failure != null) {
@@ -271,7 +333,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private void afterSubscription(
             long requestedGeneration,
             CompletableFuture<Void> barrier,
-            ConsumerWithFailure callback) {
+            Consumer<Throwable> callback) {
         subscribed.whenComplete((ignored, subscriptionFailure) -> {
             if (subscriptionFailure != null) {
                 callback.accept(unwrap(subscriptionFailure));
@@ -489,6 +551,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
             future = CompletableFuture.failedFuture(failure);
         }
         updateQueuedDuration();
+        publishPlayhead();
         future.whenComplete((ignored, failure) ->
                 commands.offer(() -> handleNativeCompleted(nativeCapture, failure)));
     }
@@ -507,6 +570,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
             }
         }
         updateQueuedDuration();
+        publishPlayhead();
         if (reconciling && inFlight.isEmpty()) {
             finishReconciliation();
         }
@@ -517,10 +581,13 @@ public final class ParticipantAudioOutput implements AudioOutput {
      * generation behind a barrier until every old native submission has settled.
      */
     private void beginClear() {
+        completeClearedPlayouts(new CancellationException("Audio clear was superseded"));
         double queued = source == null ? queuedDurationSeconds : source.queuedDurationSeconds();
         long queuedSamples = Math.max(0, Math.round(queued * sampleRate));
-        long played = Math.max(0,
-                generationSubmittedSamples - generationFailedSamples - queuedSamples);
+        /* The cursor is captured before the native queue is destroyed. */
+        long played = playhead.snapshot(Math.max(0,
+                generationSubmittedSamples - generationFailedSamples - queuedSamples), sampleRate);
+        publishPlayhead();
         boolean shouldReconcile = !inFlight.isEmpty();
         if (reconcileTimer != null) {
             reconcileTimer.cancel(false);
@@ -551,13 +618,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
                 completeCapture(capture, new CancellationException("Audio buffer cleared"));
             }
         }
-        for (PlayoutWait waiter : playoutWaits) {
-            if (waiter.requestedGeneration <= oldGeneration) {
-                long playedPrefix = Math.min(waiter.targetSamples, played);
-                completePlayout(waiter, new PlaybackFinishedEvent(
-                        playedPrefix, durationOfSamples(playedPrefix), true));
-            }
-        }
+        playoutWaitTracker.deferCleared(
+                oldGeneration, generationSubmittedSamples, played);
         previousBarrier.completeExceptionally(
                 new CancellationException("Previous audio generation cleared"));
 
@@ -569,11 +631,14 @@ public final class ParticipantAudioOutput implements AudioOutput {
             source.clearQueue();
         }
         queuedDurationSeconds = 0.0;
+        playhead.reset();
         if (reconciling) {
             reconcileTimer = scheduler.schedule(
                     () -> commands.offer(() -> handleReconcileTimeout(barrierGeneration)),
                     RECONCILE_TIMEOUT_MS,
                     TimeUnit.MILLISECONDS);
+        } else {
+            completeClearedPlayouts(null);
         }
     }
 
@@ -587,8 +652,10 @@ public final class ParticipantAudioOutput implements AudioOutput {
             reconciliationTimedOut = true;
             barrier = captureBarrier;
         }
-        barrier.completeExceptionally(new TimeoutException(
-                "Previous native audio capture did not settle before the clear barrier timeout"));
+        TimeoutException timeout = new TimeoutException(
+                "Previous native audio capture did not settle before the clear barrier timeout");
+        completeClearedPlayouts(timeout);
+        barrier.completeExceptionally(timeout);
     }
 
     /** Runs the required second clear before releasing any new-generation submission. */
@@ -612,8 +679,12 @@ public final class ParticipantAudioOutput implements AudioOutput {
                         : CompletableFuture.completedFuture(null);
             }
             if (!reconciliationTimedOut && !closed.get()) {
+                /* Acknowledge the new generation before releasing its interruption waiters. */
                 barrier.complete(null);
             }
+            completeClearedPlayouts(reconciliationTimedOut
+                    ? new TimeoutException("Previous native audio capture clear timed out")
+                    : null);
         } catch (Throwable failure) {
             synchronized (generationLock) {
                 barrier = captureBarrier;
@@ -625,7 +696,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
     }
 
     private void handlePlayoutWait(PlayoutWait waiter) {
-        if (waiter.done.get()) {
+        if (waiter.done.get() || waiter.clearPending) {
             return;
         }
         if (closed.get()) {
@@ -653,7 +724,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
     }
 
     private void handlePlayoutCompleted(PlayoutWait waiter, Throwable failure) {
-        if (waiter.done.get()) {
+        if (waiter.done.get() || waiter.clearPending) {
             return;
         }
         if (failure != null) {
@@ -678,6 +749,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
             reconcileTimer = null;
         }
         inFlight.clear();
+        playoutWaitTracker.clearCleared();
         byteStream.clear();
         closeResampler();
         if (publication != null) {
@@ -747,6 +819,25 @@ public final class ParticipantAudioOutput implements AudioOutput {
 
     private void updateQueuedDuration() {
         queuedDurationSeconds = source == null ? 0.0 : source.queuedDurationSeconds();
+        playhead.update(
+                generationSubmittedSamples,
+                generationFailedSamples,
+                queuedDurationSeconds,
+                sampleRate);
+    }
+
+    /** Publishes only monotonic snapshots; listener failures are isolated from native ownership. */
+    private void publishPlayhead() {
+        playhead.publish();
+    }
+
+    private void publishPlayhead(Consumer<Duration> listener) {
+        playhead.publish(listener);
+    }
+
+    /** Completes old-generation waiters only after the required native clear barrier. */
+    private void completeClearedPlayouts(Throwable failure) {
+        playoutWaitTracker.completeCleared(failure, this::durationOfSamples);
     }
 
     private Duration durationOfSamples(long samples) {
@@ -766,19 +857,11 @@ public final class ParticipantAudioOutput implements AudioOutput {
     }
 
     private void completePlayout(PlayoutWait waiter, PlaybackFinishedEvent event) {
-        if (!waiter.done.compareAndSet(false, true)) {
-            return;
-        }
-        playoutWaits.remove(waiter);
-        waiter.future.complete(event);
+        playoutWaitTracker.complete(waiter, event);
     }
 
     private void completePlayoutExceptionally(PlayoutWait waiter, Throwable failure) {
-        if (!waiter.done.compareAndSet(false, true)) {
-            return;
-        }
-        playoutWaits.remove(waiter);
-        waiter.future.completeExceptionally(failure);
+        playoutWaitTracker.completeExceptionally(waiter, failure);
     }
 
     private void completeClear(CompletableFuture<Void> waiter, Throwable failure) {
@@ -802,59 +885,5 @@ public final class ParticipantAudioOutput implements AudioOutput {
         return current;
     }
 
-    @FunctionalInterface
-    private interface ConsumerWithFailure {
-        void accept(Throwable failure);
-    }
 
-    /** Atomic pair captured by callers and replaced as one unit by clear/close. */
-    private record GenerationRequest(long generation, CompletableFuture<Void> barrier) {
-    }
-
-    /** One caller frame or flush and all native submissions produced from it. */
-    private final class CaptureCommand {
-        private final AudioFrame frame;
-        private final boolean flush;
-        private final long requestedGeneration;
-        private final CompletableFuture<Void> barrier;
-        private final CompletableFuture<Void> future = new CompletableFuture<>();
-        private final AtomicBoolean done = new AtomicBoolean();
-        private int remaining;
-        private Throwable failure;
-
-        private CaptureCommand(
-                AudioFrame frame, boolean flush, GenerationRequest request) {
-            this.frame = frame;
-            this.flush = flush;
-            this.requestedGeneration = request.generation();
-            this.barrier = request.barrier();
-        }
-    }
-
-    /** Identity-based in-flight native submission used for second-clear reconciliation. */
-    private final class NativeCapture {
-        private final CaptureCommand capture;
-        private final long generation;
-        private final long samples;
-
-        private NativeCapture(CaptureCommand capture, long generation, long samples) {
-            this.capture = capture;
-            this.generation = generation;
-            this.samples = samples;
-        }
-    }
-
-    /** Independent playout waiter that close and clear can finish before owner execution. */
-    private final class PlayoutWait {
-        private final long requestedGeneration;
-        private final CompletableFuture<Void> barrier;
-        private final CompletableFuture<PlaybackFinishedEvent> future = new CompletableFuture<>();
-        private final AtomicBoolean done = new AtomicBoolean();
-        private long targetSamples;
-
-        private PlayoutWait(GenerationRequest request) {
-            this.requestedGeneration = request.generation();
-            this.barrier = request.barrier();
-        }
-    }
 }

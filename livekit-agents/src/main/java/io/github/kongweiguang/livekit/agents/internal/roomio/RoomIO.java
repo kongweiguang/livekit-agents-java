@@ -122,6 +122,14 @@ public final class RoomIO implements AutoCloseable {
             }
 
             @Override
+            public CompletableFuture<Void> startSegment() {
+                return output.trackId().thenCompose(trackId -> {
+                    agentTranscription.setTrackId(trackId);
+                    return agentTranscription.startSegment();
+                });
+            }
+
+            @Override
             public void close() {
                 agentTranscription.close();
             }

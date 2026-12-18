@@ -17,6 +17,7 @@ import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Internal seam between session control and deterministic Phase 1 or streaming Phase 3 engines.
@@ -94,6 +95,17 @@ public interface TurnEngine extends AutoCloseable {
         /** Appends assistant history only for a live handle and matching generations. */
         boolean commitAssistantMessage(
                 DefaultSpeechHandle handle, SpeechRequest request, ChatMessage message);
+
+        /** Appends the exact non-empty prefix after an interruption barrier, if still current. */
+        default boolean commitInterruptedAssistantMessage(
+                DefaultSpeechHandle handle, SpeechRequest request, ChatMessage message) {
+            return false;
+        }
+
+        /** Interrupts active speech and returns its barrier/prefix-commit completion. */
+        default CompletableFuture<Void> interruptCurrentSpeech() {
+            return CompletableFuture.completedFuture(null);
+        }
     }
 
     /** Immutable user-turn data captured for an off-loop agent hook. */

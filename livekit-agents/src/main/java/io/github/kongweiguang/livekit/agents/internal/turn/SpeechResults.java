@@ -46,7 +46,9 @@ public final class SpeechResults {
             DefaultSpeechHandle handle, SpeechRequest request, String assistantText) {
         try {
             boolean committed = context.loop().submit(() -> {
-                if (handle.isDone()) {
+                DefaultSpeechHandle.State state = handle.state();
+                if (state != DefaultSpeechHandle.State.RUNNING
+                        && state != DefaultSpeechHandle.State.COMPLETED) {
                     return false;
                 }
                 return context.commitAssistantMessage(
@@ -57,6 +59,25 @@ public final class SpeechResults {
             }
         } catch (IllegalStateException closedLoop) {
             handle.interrupt();
+        }
+    }
+
+    /** Commits only the synchronizer's non-empty interrupted prefix with both generation fences. */
+    public void commitInterruptedAssistant(
+            DefaultSpeechHandle handle, SpeechRequest request, String committedText) {
+        if (committedText.isEmpty()) {
+            return;
+        }
+        try {
+            context.loop().submit(() -> {
+                if (!handle.isInterrupted()) {
+                    return false;
+                }
+                return context.commitInterruptedAssistantMessage(
+                        handle, request, ChatMessage.assistant(committedText));
+            }).join();
+        } catch (IllegalStateException closedLoop) {
+            // Session close wins; no late history mutation is permitted.
         }
     }
 

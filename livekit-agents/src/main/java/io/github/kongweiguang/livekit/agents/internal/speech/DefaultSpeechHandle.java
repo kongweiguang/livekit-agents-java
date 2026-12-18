@@ -43,6 +43,7 @@ public final class DefaultSpeechHandle implements SpeechHandle {
 
     private State state = State.PENDING;
     private boolean accepted;
+    private boolean terminalPublished;
     private Throwable error;
     private CancellationToken.Source executionSource;
 
@@ -234,14 +235,45 @@ public final class DefaultSpeechHandle implements SpeechHandle {
         }
     }
 
-    /** Completes a running speech; stale or interrupted completions return false. */
-    public boolean complete() {
+    /**
+     * Marks normal completion without publishing awaiters yet. The engine uses this short
+     * transition as the linearization point against interruption, then commits history before
+     * calling {@link #publishCompleted()}.
+     */
+    public boolean markCompleted() {
         lock.lock();
         try {
             if (state != State.RUNNING) {
                 return false;
             }
             state = State.COMPLETED;
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Publishes a previously marked completion after its authoritative commit has finished. */
+    public void publishCompleted() {
+        if (state() == State.COMPLETED) {
+            finishTerminal(null, null, false);
+        }
+    }
+
+    /** Completes a running speech; stale or interrupted completions return false. */
+    public boolean complete() {
+        lock.lock();
+        try {
+            if (state == State.COMPLETED) {
+                if (terminalPublished) {
+                    return false;
+                }
+            } else {
+                if (state != State.RUNNING) {
+                    return false;
+                }
+                state = State.COMPLETED;
+            }
         } finally {
             lock.unlock();
         }
@@ -249,13 +281,13 @@ public final class DefaultSpeechHandle implements SpeechHandle {
         return true;
     }
 
-    /** Fails any non-terminal state and preserves the first terminal outcome under races. */
+    /** Fails running work, or an unpublished completion whose final output/commit failed. */
     public boolean fail(Throwable cause) {
         Objects.requireNonNull(cause, "cause");
         lock.lock();
         CancellationToken.Source source;
         try {
-            if (isTerminal(state)) {
+            if (isTerminal(state) && !(state == State.COMPLETED && !terminalPublished)) {
                 return false;
             }
             state = State.FAILED;
@@ -276,6 +308,18 @@ public final class DefaultSpeechHandle implements SpeechHandle {
      * speech, so early future completion cannot create concurrent engine execution.
      */
     private void finishTerminal(CancellationToken.Source source, Throwable cause, boolean failed) {
+        lock.lock();
+        try {
+            /* A failure that wins the state race must also win publication. */
+            if (terminalPublished
+                    || !failed && state == State.FAILED
+                    || failed && state != State.FAILED) {
+                return;
+            }
+            terminalPublished = true;
+        } finally {
+            lock.unlock();
+        }
         try {
             terminationListener.run();
         } catch (Throwable failure) {

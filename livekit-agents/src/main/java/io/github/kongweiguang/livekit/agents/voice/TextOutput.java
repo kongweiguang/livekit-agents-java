@@ -17,6 +17,11 @@ public interface TextOutput extends AutoCloseable {
 
     CompletableFuture<Void> sendTranscription(String text, boolean finalTranscript);
 
+    /** Rotates the current transcription segment without emitting an empty assistant message. */
+    default CompletableFuture<Void> startSegment() {
+        return CompletableFuture.completedFuture(null);
+    }
+
     /** Flushes buffered text and marks the current streaming transcription final. */
     default CompletableFuture<Void> flush() {
         return sendTranscription("", true);

@@ -54,7 +54,7 @@ public final class SessionReplyScheduler {
                     runtimeState.activityGeneration(),
                     generateReply,
                     runtimeState.agent(),
-                    runtimeState.chatContext()));
+                    null));
             events.emit(new SessionEvent.SpeechCreated(handle));
             return handle;
         }));
@@ -75,7 +75,7 @@ public final class SessionReplyScheduler {
                     allowInterruptions,
                     runtimeState.activityGeneration(),
                     runtimeState.agent(),
-                    runtimeState.chatContext()));
+                    null));
             events.emit(new SessionEvent.SpeechCreated(handle));
             return handle;
         }));
@@ -97,7 +97,7 @@ public final class SessionReplyScheduler {
                     turn.activityGeneration(),
                     true,
                     turn.agent(),
-                    turn.chatContext()));
+                    null));
             events.emit(new SessionEvent.SpeechCreated(handle));
             return handle;
         }));

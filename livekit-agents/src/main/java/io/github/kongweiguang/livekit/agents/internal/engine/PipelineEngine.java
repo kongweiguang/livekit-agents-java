@@ -15,6 +15,7 @@ import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TimerScheduler;
+import io.github.kongweiguang.livekit.agents.internal.engine.AgentHookExecutor.HookOutcome;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
@@ -23,8 +24,6 @@ import io.github.kongweiguang.livekit.agents.internal.turn.ProviderSet;
 import io.github.kongweiguang.livekit.agents.internal.turn.SpeechResults;
 import io.github.kongweiguang.livekit.agents.internal.turn.SpeechRun;
 import io.github.kongweiguang.livekit.agents.internal.turn.TurnController;
-import io.github.kongweiguang.livekit.agents.internal.turn.UserTurnHooks;
-import io.github.kongweiguang.livekit.agents.internal.turn.UserTurnHooks.HookOutcome;
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer.SynchronizationResult;
 import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
@@ -41,16 +40,20 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Streaming voice engine coordinating loop-confined turns and bounded virtual-thread data workers.
+ * Single streaming/manual voice engine coordinating loop-confined turns and bounded virtual-thread
+ * data workers.
  *
  * <p>Provider calls and external hooks never run on the session loop. History and state results
  * return to that loop and are fenced by activity and speech generations before becoming visible.
+ * Provider-free manual sessions use the same engine and resolve their echo fallback inside {@link
+ * SpeechRun}, so a later handoff can upgrade the same live session to a full provider pipeline.
  */
 public final class PipelineEngine implements TurnEngine {
     private static final Logger LOGGER = LoggerFactory.getLogger(PipelineEngine.class);
@@ -67,15 +70,15 @@ public final class PipelineEngine implements TurnEngine {
 
     private Context context;
     private Agent agent;
+    private ProviderSet providers;
     private AudioInput audioInput;
     private AudioOutput audioOutput;
-    private TextOutput textOutput;
     private TurnController controller;
     private InputPump inputPump;
-    private UserTurnHooks userTurnHooks;
+    private AgentHookExecutor hookExecutor;
     private SpeechRun.Environment speechEnvironment;
     private SpeechResults speechResults;
-    private boolean handoffTransition;
+    private volatile boolean handoffTransition;
     private long activityGeneration;
 
     /** Creates an engine bound to the session's existing task group and reply scheduler. */
@@ -85,10 +88,22 @@ public final class PipelineEngine implements TurnEngine {
             AgentSession session,
             Map<String, Object> userdata,
             Consumer<CommittedTurn> replyScheduler) {
+        this(options, tasks, session, userdata, null, replyScheduler);
+    }
+
+    /** Creates an engine sharing the session's single hook executor instance. */
+    public PipelineEngine(
+            SessionOptions options,
+            TaskGroup tasks,
+            AgentSession session,
+            Map<String, Object> userdata,
+            AgentHookExecutor hookExecutor,
+            Consumer<CommittedTurn> replyScheduler) {
         this.options = Objects.requireNonNull(options, "options");
         this.tasks = Objects.requireNonNull(tasks, "tasks");
         this.session = Objects.requireNonNull(session, "session");
         this.userdata = Objects.requireNonNull(userdata, "userdata");
+        this.hookExecutor = hookExecutor;
         this.replyScheduler = Objects.requireNonNull(replyScheduler, "replyScheduler");
     }
 
@@ -105,12 +120,12 @@ public final class PipelineEngine implements TurnEngine {
         this.agent = Objects.requireNonNull(agent, "agent");
         this.audioInput = audioInput;
         this.audioOutput = audioOutput;
-        this.textOutput = textOutput;
         this.activityGeneration = context.activityGeneration();
         this.handoffTransition = false;
         this.closed.set(false);
-        ProviderSet providers = ProviderSet.from(agent, options);
-        this.controller = newController(providers);
+        ProviderSet effective = ProviderSet.from(agent, options);
+        this.providers = effective;
+        this.controller = newController(effective);
         this.controller.setEouEvaluator(this::startEouEvaluation);
         this.speechResults = new SpeechResults(context);
         this.speechEnvironment = new SpeechRun.Environment(
@@ -120,22 +135,17 @@ public final class PipelineEngine implements TurnEngine {
                 textOutput,
                 speechResults::transition,
                 this::reportProviderFailure);
-        this.userTurnHooks = new UserTurnHooks(
-                tasks, session, userdata, context.events(), closed::get);
-        if (audioInput != null && (providers.vad() != null || providers.stt() != null)) {
-            this.inputPump = new InputPump(
-                    context.loop(),
-                    tasks,
-                    audioInput,
-                    this::onVadEvent,
-                    this::onSttEvent,
-                    this::reportProviderFailure,
-                    this::shouldDiscardInputAudio);
-            inputPump.start(agent, providers);
+        if (this.hookExecutor == null) {
+            this.hookExecutor = new AgentHookExecutor(
+                    session, tasks, context.events(), userdata);
+        }
+        if (audioInput != null && needsInput(effective)) {
+            this.inputPump = newInputPump();
+            inputPump.start(agent, effective);
         }
     }
 
-    /** Executes direct TTS text or a streaming LLM reply on the scheduler's virtual thread. */
+    /** Executes direct TTS text, echo fallback, or a streaming LLM reply off-loop. */
     @Override
     public void executeSpeech(
             DefaultSpeechHandle handle,
@@ -144,40 +154,60 @@ public final class PipelineEngine implements TurnEngine {
         Objects.requireNonNull(handle, "handle");
         Objects.requireNonNull(request, "request");
         Objects.requireNonNull(cancellationToken, "cancellationToken");
-        if (handle.isDone()) {
-            return;
-        }
-        if (closed.get()) {
-            handle.interrupt();
-            return;
-        }
         Agent speechAgent = request.agent() == null ? context.agent() : request.agent();
+        /*
+         * Resolve fresh history at execution time unless the request carries an explicit custom
+         * override; queued replies must observe assistant messages committed by earlier speech.
+         */
         ChatContext speechContext = request.chatContext() == null
                 ? context.chatContext()
                 : request.chatContext();
-        AgentState initialState = request.generateReply() ? AgentState.THINKING : AgentState.SPEAKING;
-        if (!speechResults.transition(handle, request, cancellationToken, initialState)) {
-            handle.interrupt();
-            return;
-        }
-
         SpeechRun run = new SpeechRun(
                 speechEnvironment, handle, request, cancellationToken, speechAgent, speechContext);
         speechRuns.put(handle.generation(), run);
-        if (!activeSpeech.compareAndSet(null, run)) {
-            speechRuns.remove(handle.generation(), run);
-            handle.interrupt();
-            run.close();
-            return;
-        }
-        InterruptionOptions interruption = speechAgent.interruption().orElse(options.interruption());
-        activePolicy = new ActiveSpeechPolicy(
-                handle.generation(), interruption, request.allowInterruptions(), handle, run);
-        notifyActiveSpeechChanged();
         try {
+            if (closed.get()
+                    || handle.isDone()
+                    || cancellationToken.isCancelled()
+                    || run.isAborted()) {
+                handle.interrupt();
+                return;
+            }
+            ProviderSet speechProviders = ProviderSet.from(speechAgent, options);
+            boolean echoReply = request.generateReply()
+                    && speechProviders.llm() == null
+                    && speechAgent.llmNode().isEmpty();
+            AgentState initialState = request.generateReply() && !echoReply
+                    ? AgentState.THINKING
+                    : AgentState.SPEAKING;
+            if (!speechResults.transition(handle, request, cancellationToken, initialState)) {
+                handle.interrupt();
+                return;
+            }
+            if (!activeSpeech.compareAndSet(null, run)) {
+                handle.interrupt();
+                return;
+            }
+            InterruptionOptions interruption =
+                    speechAgent.interruption().orElse(options.interruption());
+            activePolicy = new ActiveSpeechPolicy(
+                    handle.generation(), interruption, request.allowInterruptions(), handle, run);
+            if (closed.get()
+                    || handle.isDone()
+                    || cancellationToken.isCancelled()
+                    || run.isAborted()) {
+                handle.interrupt();
+                return;
+            }
+            notifyActiveSpeechChanged();
             String assistantText = request.generateReply() ? run.generateReply() : run.say();
-            if (!assistantText.isBlank() && !cancellationToken.isCancelled()) {
-                speechResults.commitAssistant(handle, request, assistantText);
+            if (!assistantText.isBlank()) {
+                if (cancellationToken.isCancelled()
+                        || !speechResults.commitAssistant(handle, request, assistantText)) {
+                    if (!handle.rejectUnpublishedCompletion()) {
+                        handle.fail(new CancellationException("Speech generation is stale"));
+                    }
+                }
             }
         } catch (CancellationException cancelled) {
             handle.interrupt();
@@ -195,11 +225,7 @@ public final class PipelineEngine implements TurnEngine {
             } finally {
                 /* Publication follows the history commit; interrupted runs remain until cleanup. */
                 handle.publishCompleted();
-                if (!handle.isInterrupted()) {
-                    speechRuns.remove(handle.generation(), run);
-                    activeSpeech.compareAndSet(run, null);
-                    clearActivePolicy(run);
-                }
+                removeRun(handle, run);
                 speechResults.markListening(handle, request);
             }
         }
@@ -213,17 +239,19 @@ public final class PipelineEngine implements TurnEngine {
             CancellationToken cancellationToken) {
         SpeechRun run = speechRuns.get(handle.generation());
         if (run == null) {
-            run = activeSpeech.get();
+            /*
+             * No run for this exact generation was ever published; touching the shared output
+             * barrier here could clear a newer speech's audio.
+             */
+            return;
         }
         try {
-            if (run != null) {
-                run.abort();
-            }
+            run.abort();
             AudioOutput output = audioOutput;
             PlaybackFinishedEvent playout = output == null
                     ? null
                     : output.clearBufferAndWait().join();
-            SynchronizationResult result = run == null ? null : run.finishInterrupted(playout);
+            SynchronizationResult result = run.finishInterrupted(playout);
             if (result != null && result.interrupted()) {
                 String committed = result.committedText();
                 if (!committed.isEmpty()) {
@@ -238,11 +266,7 @@ public final class PipelineEngine implements TurnEngine {
             reportProviderFailure(failure);
             throw Exceptions.propagate(failure);
         } finally {
-            if (run != null) {
-                speechRuns.remove(handle.generation(), run);
-                activeSpeech.compareAndSet(run, null);
-                clearActivePolicy(run);
-            }
+            removeRun(handle, run);
         }
     }
 
@@ -281,11 +305,18 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
+    /** Clears the handoff fence after a failed transition without disturbing newer work. */
+    @Override
+    public void onHandoffAborted() {
+        handoffTransition = false;
+    }
+
     /**
-     * Rebind policy and provider resources for the new activity while keeping healthy streams alive.
+     * Rebinds policy and provider resources for the new activity while keeping healthy streams alive.
      *
      * <p>{@link InputPump#reconfigure} retains unchanged STT/VAD streams and only reopens providers
-     * that the new agent overrides; RoomIO audio/text owners remain untouched for the session.
+     * that the new agent overrides; RoomIO audio/text owners remain untouched for the session. A
+     * failure restores the previous engine binding before propagating for session-level rollback.
      */
     @Override
     public void onAgentChanged(Agent agent, long activityGeneration) {
@@ -295,29 +326,60 @@ public final class PipelineEngine implements TurnEngine {
             throw new IllegalArgumentException("activityGeneration must not be negative");
         }
         ProviderSet newProviders = ProviderSet.from(nextAgent, options);
-        this.agent = nextAgent;
-        this.activityGeneration = activityGeneration;
-        this.handoffTransition = false;
-        if (controller != null) {
-            controller.reconfigure(
-                    newProviders.mode(),
-                    newProviders.endpointing(),
-                    newProviders.stt() != null);
-        }
-        if (inputPump != null) {
-            inputPump.reconfigure(nextAgent, newProviders);
-        } else if (audioInput != null
-                && (newProviders.vad() != null || newProviders.stt() != null)) {
-            InputPump pump = new InputPump(
-                    context.loop(),
-                    tasks,
-                    audioInput,
-                    this::onVadEvent,
-                    this::onSttEvent,
-                    this::reportProviderFailure,
-                    this::shouldDiscardInputAudio);
-            this.inputPump = pump;
-            pump.start(nextAgent, newProviders);
+        Agent previousAgent = this.agent;
+        ProviderSet previousProviders = this.providers;
+        long previousGeneration = this.activityGeneration;
+        boolean previousHandoffTransition = this.handoffTransition;
+        InputPump createdPump = null;
+        try {
+            if (controller != null) {
+                controller.reconfigure(
+                        newProviders.mode(),
+                        newProviders.endpointing(),
+                        newProviders.stt() != null);
+            }
+            if (inputPump != null) {
+                inputPump.reconfigure(nextAgent, newProviders);
+            } else if (audioInput != null && needsInput(newProviders)) {
+                createdPump = newInputPump();
+                createdPump.start(nextAgent, newProviders);
+                inputPump = createdPump;
+            }
+            this.agent = nextAgent;
+            this.providers = newProviders;
+            this.activityGeneration = activityGeneration;
+            this.handoffTransition = false;
+        } catch (Throwable failure) {
+            if (createdPump != null) {
+                inputPump = null;
+                try {
+                    createdPump.close();
+                } catch (Throwable ignored) {
+                    // Keep the original binding failure as the surfaced cause.
+                }
+            }
+            try {
+                if (controller != null && previousProviders != null) {
+                    controller.reconfigure(
+                            previousProviders.mode(),
+                            previousProviders.endpointing(),
+                            previousProviders.stt() != null);
+                }
+            } catch (Throwable ignored) {
+                // Best-effort restore; the original failure still reaches session rollback.
+            }
+            try {
+                if (inputPump != null && previousAgent != null && previousProviders != null) {
+                    inputPump.reconfigure(previousAgent, previousProviders);
+                }
+            } catch (Throwable ignored) {
+                // Best-effort restore; the original failure still reaches session rollback.
+            }
+            this.agent = previousAgent;
+            this.providers = previousProviders;
+            this.activityGeneration = previousGeneration;
+            this.handoffTransition = previousHandoffTransition;
+            throw failure;
         }
     }
 
@@ -344,6 +406,7 @@ public final class PipelineEngine implements TurnEngine {
         }
         try {
             tasks.spawn("pipeline-speech-close", ignored -> {
+                speechRuns.values().forEach(SpeechRun::abort);
                 SpeechRun run = activeSpeech.get();
                 if (run != null) {
                     run.abort();
@@ -356,9 +419,13 @@ public final class PipelineEngine implements TurnEngine {
 
     /** Runs one user-turn hook off-loop; StopResponse is silent control flow, never an error. */
     public CompletableFuture<HookOutcome> invokeUserTurn(CommittedTurn turn) {
-        return userTurnHooks.invoke(turn);
+        if (closed.get()) {
+            return CompletableFuture.completedFuture(HookOutcome.STOP);
+        }
+        return hookExecutor.invokeUserTurn(turn);
     }
 
+    /** Builds a loop-confined controller with the configured clock and interruption source. */
     private TurnController newController(ProviderSet providers) {
         return new TurnController(
                 context.loop(),
@@ -393,6 +460,24 @@ public final class PipelineEngine implements TurnEngine {
                 options.clock());
     }
 
+    /** Creates the shared input pump bound to the session loop and task group. */
+    private InputPump newInputPump() {
+        return new InputPump(
+                context.loop(),
+                tasks,
+                audioInput,
+                this::onVadEvent,
+                this::onSttEvent,
+                this::reportProviderFailure,
+                this::shouldDiscardInputAudio);
+    }
+
+    /** Returns whether the effective provider set needs audio input polling. */
+    private static boolean needsInput(ProviderSet providers) {
+        return providers.vad() != null || providers.stt() != null;
+    }
+
+    /** Returns the interruption policy for the active speech, or null after terminal completion. */
     private TurnController.ActiveInterruption activeInterruption() {
         ActiveSpeechPolicy policy = activePolicy;
         if (policy == null || policy.handle().isDone()) {
@@ -402,6 +487,7 @@ public final class PipelineEngine implements TurnEngine {
                 policy.generation(), policy.interruption(), policy.allowInterruptions());
     }
 
+    /** Interrupts the active speech only when its generation still matches the requested fence. */
     private CompletableFuture<Void> onBargeIn(long speechGeneration) {
         ActiveSpeechPolicy policy = activePolicy;
         if (!closed.get()
@@ -413,6 +499,7 @@ public final class PipelineEngine implements TurnEngine {
         return CompletableFuture.completedFuture(null);
     }
 
+    /** Drops input frames only while an uninterruptible active speech forbids barge-in. */
     private boolean shouldDiscardInputAudio() {
         ActiveSpeechPolicy policy = activePolicy;
         return policy != null
@@ -421,6 +508,7 @@ public final class PipelineEngine implements TurnEngine {
                 && (!policy.interruption().enabled() || !policy.allowInterruptions());
     }
 
+    /** Re-evaluates barge-in after speech activation without touching loop state off-loop. */
     private void notifyActiveSpeechChanged() {
         try {
             context.loop().execute(() -> {
@@ -434,6 +522,7 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
+    /** Routes VAD events to the controller unless a handoff currently fences old input. */
     private void onVadEvent(io.github.kongweiguang.livekit.agents.model.Vad.VadEvent event) {
         if (handoffTransition) {
             return;
@@ -444,6 +533,7 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
+    /** Routes STT events with their resolved language unless a handoff fences old input. */
     private void onSttEvent(
             io.github.kongweiguang.livekit.agents.model.Stt.SpeechEvent event, String language) {
         if (handoffTransition) {
@@ -489,17 +579,27 @@ public final class PipelineEngine implements TurnEngine {
         return new CommittedTurn(agent, message, context.chatContext(), activityGeneration);
     }
 
+    /** Emits provider failures only while the engine and session context are still live. */
     private void reportProviderFailure(Throwable failure) {
         if (!closed.get() && context != null) {
             context.events().emit(new SessionEvent.ErrorOccurred(Exceptions.unwrap(failure)));
         }
     }
 
+    /** Removes one registered run without ever touching a newer generation's active publication. */
+    private void removeRun(DefaultSpeechHandle handle, SpeechRun run) {
+        speechRuns.remove(handle.generation(), run);
+        activeSpeech.compareAndSet(run, null);
+        clearActivePolicy(run);
+    }
+
     /** Starts one off-loop EOU prediction bounded by the effective endpointing max delay. */
     private AutoCloseable startEouEvaluation(
             TurnController.EouRequest request,
             BiConsumer<Long, TurnController.EouAction> decision) {
-        TurnDetector detector = agent.turnDetector().or(options::turnDetector).orElse(null);
+        TurnDetector detector = providers == null
+                ? agent.turnDetector().or(options::turnDetector).orElse(null)
+                : providers.turnDetector();
         if (detector == null) {
             decision.accept(request.generation(), TurnController.EouAction.COMMIT_AT_MIN_DELAY);
             return () -> { };
@@ -509,14 +609,7 @@ public final class PipelineEngine implements TurnEngine {
                 .withItem(ChatMessage.user(request.transcript()));
         CancellationToken.Source token = CancellationToken.source();
         EouAttempt attempt = new EouAttempt(
-                request.generation(),
-                activity,
-                token,
-                snapshot,
-                request.language(),
-                request.maxWait(),
-                detector,
-                decision);
+                request.generation(), activity, token, request.maxWait(), decision);
         try {
             attempt.timeout = context.loop().schedule(
                     request.maxWait(), () -> onEouTimeout(attempt));
@@ -525,7 +618,7 @@ public final class PipelineEngine implements TurnEngine {
             return () -> { };
         }
         try {
-            tasks.spawn("eou-predict-" + request.generation(), taskToken -> {
+            TaskGroup.Task task = tasks.spawn("eou-predict-" + request.generation(), taskToken -> {
                 CancellationToken.Registration registration = taskToken.onCancel(token::cancel);
                 try {
                     if (token.isCancelled()) {
@@ -582,6 +675,7 @@ public final class PipelineEngine implements TurnEngine {
                     registration.close();
                 }
             });
+            attempt.attachTask(task);
         } catch (Throwable failure) {
             attempt.cancel();
             if (activityGeneration == activity && !closed.get()) {
@@ -605,6 +699,7 @@ public final class PipelineEngine implements TurnEngine {
                 if (!attempt.finish()) {
                     return;
                 }
+                attempt.clearTimeout();
                 if (closed.get() || activityGeneration != attempt.activityGeneration) {
                     return;
                 }
@@ -628,7 +723,7 @@ public final class PipelineEngine implements TurnEngine {
         if (!attempt.finish()) {
             return;
         }
-        attempt.token.cancel();
+        attempt.cancel();
         if (closed.get() || activityGeneration != attempt.activityGeneration) {
             return;
         }
@@ -646,30 +741,24 @@ public final class PipelineEngine implements TurnEngine {
         private final long turnGeneration;
         private final long activityGeneration;
         private final CancellationToken.Source token;
-        private final ChatContext snapshot;
-        private final String language;
         private final Duration maxWait;
-        private final TurnDetector detector;
         private final BiConsumer<Long, TurnController.EouAction> decision;
         private final AtomicBoolean finished = new AtomicBoolean();
+        private final ReentrantLock taskLock = new ReentrantLock();
+        private TaskGroup.Task task;
+        private boolean cancelled;
         private volatile TimerScheduler.Cancellable timeout;
 
         private EouAttempt(
                 long turnGeneration,
                 long activityGeneration,
                 CancellationToken.Source token,
-                ChatContext snapshot,
-                String language,
                 Duration maxWait,
-                TurnDetector detector,
                 BiConsumer<Long, TurnController.EouAction> decision) {
             this.turnGeneration = turnGeneration;
             this.activityGeneration = activityGeneration;
             this.token = token;
-            this.snapshot = snapshot;
-            this.language = language;
             this.maxWait = maxWait;
-            this.detector = detector;
             this.decision = decision;
         }
 
@@ -677,18 +766,50 @@ public final class PipelineEngine implements TurnEngine {
             return finished.compareAndSet(false, true);
         }
 
-        private void cancel() {
-            finished.set(true);
+        /** Publishes the worker task without racing an already cancelled attempt. */
+        private void attachTask(TaskGroup.Task worker) {
+            boolean cancelNow;
+            taskLock.lock();
+            try {
+                task = worker;
+                cancelNow = cancelled;
+            } finally {
+                taskLock.unlock();
+            }
+            if (cancelNow && !worker.isDone()) {
+                worker.cancel();
+            }
+        }
+
+        /** Releases the hard-timeout timer once an outcome has been delivered. */
+        private void clearTimeout() {
             TimerScheduler.Cancellable timer = timeout;
             timeout = null;
             if (timer != null) {
                 timer.cancel();
             }
-            token.cancel();
         }
 
+        /** Cancels both the cooperative token and the owned virtual-thread prediction task. */
+        private void cancel() {
+            finished.set(true);
+            clearTimeout();
+            token.cancel();
+            TaskGroup.Task worker;
+            taskLock.lock();
+            try {
+                cancelled = true;
+                worker = task;
+            } finally {
+                taskLock.unlock();
+            }
+            if (worker != null && !worker.isDone()) {
+                worker.cancel();
+            }
+        }
     }
 
+    /** Clears the policy snapshot only when it still belongs to the supplied run. */
     private void clearActivePolicy(SpeechRun run) {
         ActiveSpeechPolicy policy = activePolicy;
         if (policy != null && policy.run() == run) {
@@ -696,6 +817,7 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
+    /** Closes the loop-confined turn controller from the session loop. */
     private void closeController() {
         TurnController current = controller;
         controller = null;
@@ -704,12 +826,14 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
+    /** Confirms loop ownership for callbacks that mutate controller or provider state. */
     private void ensureLoop() {
         if (!context.loop().isOnLoop()) {
             throw new IllegalStateException("PipelineEngine callback must run on the session loop");
         }
     }
 
+    /** Rejects engine work after close or off the session loop. */
     private void ensureLoopAndOpen() {
         if (closed.get()) {
             throw new IllegalStateException("Turn engine is closed");
@@ -725,5 +849,4 @@ public final class PipelineEngine implements TurnEngine {
             DefaultSpeechHandle handle,
             SpeechRun run) {
     }
-
 }

@@ -40,9 +40,16 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
-/** One bounded, cancellable direct-TTS or single-pass streaming-LLM speech execution. */
+/**
+ * One bounded, cancellable direct-TTS, echo, or single-pass streaming-LLM speech execution.
+ *
+ * <p>Provider stream handoff is coordinated under {@link #streamLock}: an interruption that wins
+ * before a provider returns closes the late stream immediately without spawning workers, and
+ * {@link #close()} always closes every registered stream before joining worker tasks.
+ */
 public final class SpeechRun implements AutoCloseable {
     private static final int TEXT_CHANNEL_CAPACITY = 8;
 
@@ -57,21 +64,24 @@ public final class SpeechRun implements AutoCloseable {
     private final AsyncChannel<String> textInput = new AsyncChannel<>(TEXT_CHANNEL_CAPACITY);
     private final List<TaskGroup.Task> workers = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
-    private final AtomicBoolean aborted = new AtomicBoolean();
     private final AtomicBoolean finalizationClaimed = new AtomicBoolean();
     private final CompletableFuture<SynchronizationResult> finalization = new CompletableFuture<>();
     private final AtomicReference<SynchronizationResult> finalResult = new AtomicReference<>();
     private final StringBuilder assistantText = new StringBuilder();
+    private final ReentrantLock streamLock = new ReentrantLock();
     private final TranscriptSynchronizer synchronizer;
 
     private volatile AsyncStream<String> textStream;
-    private volatile TtsStream ttsStream;
-    private volatile AsyncStream<LlmChunk> llmStream;
+    private TtsStream ttsStream;
+    private AsyncStream<LlmChunk> llmStream;
     private volatile AutoCloseable playheadRegistration;
     private volatile boolean normalCompletion;
+    private volatile boolean aborted;
+    private volatile boolean segmentStarted;
     private boolean ttsEnabled;
     private boolean inputFinished;
     private boolean speaking;
+    private boolean streamedTranscription;
 
     /** Creates one run; the parent token immediately aborts it when interruption wins. */
     public SpeechRun(
@@ -96,7 +106,7 @@ public final class SpeechRun implements AutoCloseable {
         this.parentRegistration = parent.onCancel(this::abort);
     }
 
-    /** Streams direct text, or an external text-token stream, through optional TTS and text output. */
+    /** Streams direct text, an echo reply, or an external text-token stream through optional TTS. */
     public String say() {
         try {
             beginSynchronizedSegment();
@@ -119,16 +129,23 @@ public final class SpeechRun implements AutoCloseable {
         }
     }
 
-    /** Streams one LLM completion into TTS and captions without any multi-step tool loop. */
+    /**
+     * Streams one LLM completion into TTS and captions, or echoes the request text when the
+     * effective agent has neither an LLM provider nor an llmNode.
+     */
     public String generateReply() {
         try {
             beginSynchronizedSegment();
             startTtsWorkers();
-            llmStream = openLlmStream(speechContext);
+            if (providers.llm() == null && agent.llmNode().isEmpty()) {
+                emitDirectText(request.text());
+                return finishSpeech();
+            }
+            AsyncStream<LlmChunk> stream = openLlmStream(speechContext);
             while (true) {
                 cancellation.throwIfCancelled();
                 throwWorkerFailure();
-                Optional<LlmChunk> next = llmStream.next();
+                Optional<LlmChunk> next = stream.next();
                 if (next.isEmpty()) {
                     break;
                 }
@@ -169,6 +186,7 @@ public final class SpeechRun implements AutoCloseable {
                 textInput.send(delta, cancellation);
             }
             if (synchronizer == null && environment.textOutput() != null) {
+                streamedTranscription = true;
                 await(environment.textOutput().sendTranscription(delta, false), cancellation);
             }
         }
@@ -180,6 +198,7 @@ public final class SpeechRun implements AutoCloseable {
         if (text.isEmpty()) {
             return;
         }
+        assistantText.append(text);
         if (synchronizer != null) {
             synchronizer.pushText(text);
         }
@@ -191,7 +210,7 @@ public final class SpeechRun implements AutoCloseable {
         }
     }
 
-    /** Opens one streaming completion against the latest generation-fenced snapshot. */
+    /** Opens one streaming completion and registers it only if interruption has not already won. */
     private AsyncStream<LlmChunk> openLlmStream(ChatContext context) {
         LlmRequest llmRequest = buildLlmRequest(agent, context, cancellation);
         AsyncStream<LlmChunk> stream;
@@ -205,7 +224,9 @@ public final class SpeechRun implements AutoCloseable {
             }
             stream = llm.chat(llmRequest, cancellation);
         }
-        return Objects.requireNonNull(stream, "llm.chat() returned null");
+        AsyncStream<LlmChunk> opened =
+                Objects.requireNonNull(stream, "llm.chat() returned null");
+        return registerLlmStream(opened);
     }
 
     /** Streams one model delta concurrently into TTS and the streaming transcript lane. */
@@ -225,6 +246,7 @@ public final class SpeechRun implements AutoCloseable {
             textInput.send(delta, cancellation);
         }
         if (synchronizer == null && environment.textOutput() != null) {
+            streamedTranscription = true;
             await(environment.textOutput().sendTranscription(delta, false), cancellation);
         }
     }
@@ -247,8 +269,10 @@ public final class SpeechRun implements AutoCloseable {
         }
         if (environment.textOutput() != null) {
             await(environment.textOutput().startSegment(), cancellation);
+            cancellation.throwIfCancelled();
         }
         synchronizer.beginSegment();
+        segmentStarted = true;
         playheadRegistration = environment.audioOutput().onPlayhead(
                 position -> synchronizer.advancePlayhead(position));
     }
@@ -259,32 +283,39 @@ public final class SpeechRun implements AutoCloseable {
         if (!ttsEnabled) {
             return;
         }
+        cancellation.throwIfCancelled();
         TtsOptions options = providers.ttsOptions();
+        TtsStream opened;
         if (agent.ttsNode().isPresent()) {
-            ttsStream = agent.ttsNode().orElseThrow().openStream(
+            opened = agent.ttsNode().orElseThrow().openStream(
                     providers.tts(), options, cancellation);
         } else {
-            ttsStream = providers.tts().openStream(options, cancellation);
+            opened = providers.tts().openStream(options, cancellation);
         }
-        ttsStream = Objects.requireNonNull(ttsStream, "tts.openStream() returned null");
-        workers.add(spawnWorker("tts-feeder", this::feedTts));
-        workers.add(spawnWorker("tts-audio", this::drainTtsAudio));
+        opened = Objects.requireNonNull(opened, "tts.openStream() returned null");
+        TtsStream stream = registerTtsStream(opened);
+        cancellation.throwIfCancelled();
+        workers.add(spawnWorker("tts-feeder", () -> feedTts(stream)));
+        cancellation.throwIfCancelled();
+        workers.add(spawnWorker("tts-audio", () -> drainTtsAudio(stream)));
     }
 
-    private void feedTts() {
+    /** Feeds accepted text to one already-registered TTS stream and terminates its input. */
+    private void feedTts(TtsStream stream) {
         while (true) {
             Optional<String> next = textInput.next();
             if (next.isEmpty()) {
-                ttsStream.flush();
-                ttsStream.endInput();
+                stream.flush();
+                stream.endInput();
                 return;
             }
-            ttsStream.pushText(next.get());
+            stream.pushText(next.get());
         }
     }
 
-    private void drainTtsAudio() {
-        AsyncStream<TtsEvent> events = ttsStream.events();
+    /** Drains synthesized audio/timed text from one registered TTS stream into the output barrier. */
+    private void drainTtsAudio(TtsStream stream) {
+        AsyncStream<TtsEvent> events = stream.events();
         while (true) {
             Optional<TtsEvent> next = events.next();
             if (next.isEmpty()) {
@@ -307,6 +338,45 @@ public final class SpeechRun implements AutoCloseable {
         }
     }
 
+    /** Stores one opened TTS stream under the abort lock or closes it immediately when aborted. */
+    private TtsStream registerTtsStream(TtsStream opened) {
+        boolean accepted;
+        streamLock.lock();
+        try {
+            accepted = !aborted && !cancellation.isCancelled();
+            if (accepted) {
+                ttsStream = opened;
+            }
+        } finally {
+            streamLock.unlock();
+        }
+        if (!accepted) {
+            closeQuietly(opened);
+            throw new CancellationException("Speech interrupted");
+        }
+        return opened;
+    }
+
+    /** Stores one opened LLM stream under the abort lock or closes it immediately when aborted. */
+    private AsyncStream<LlmChunk> registerLlmStream(AsyncStream<LlmChunk> opened) {
+        boolean accepted;
+        streamLock.lock();
+        try {
+            accepted = !aborted && !cancellation.isCancelled();
+            if (accepted) {
+                llmStream = opened;
+            }
+        } finally {
+            streamLock.unlock();
+        }
+        if (!accepted) {
+            closeQuietly(opened);
+            throw new CancellationException("Speech interrupted");
+        }
+        return opened;
+    }
+
+    /** Runs one owned worker and routes its failure into the shared first-failure fence. */
     private TaskGroup.Task spawnWorker(String name, Runnable action) {
         return environment.tasks().spawn(name, taskToken -> {
             CancellationToken.Registration registration = taskToken.onCancel(cancellation::cancel);
@@ -320,6 +390,7 @@ public final class SpeechRun implements AutoCloseable {
         });
     }
 
+    /** Completes text/TTS input once and mirrors the output-specific final transcription boundary. */
     private void finishInput() {
         if (inputFinished) {
             return;
@@ -330,11 +401,13 @@ public final class SpeechRun implements AutoCloseable {
         }
         if (synchronizer != null) {
             synchronizer.endText();
-        } else if (environment.textOutput() != null) {
+        } else if (environment.textOutput() != null
+                && (ttsEnabled || streamedTranscription)) {
             await(environment.textOutput().flush(), cancellation);
         }
     }
 
+    /** Waits for every spawned worker and rethrows the first recorded failure, if any. */
     private void awaitWorkers() {
         for (TaskGroup.Task worker : workers) {
             worker.completion().join();
@@ -342,6 +415,7 @@ public final class SpeechRun implements AutoCloseable {
         throwWorkerFailure();
     }
 
+    /** Waits for normal playout or returns an empty cursor when this run produced no audio. */
     private PlaybackFinishedEvent awaitPlayout() {
         if (ttsEnabled) {
             return await(environment.audioOutput().waitForPlayout(), cancellation);
@@ -351,14 +425,17 @@ public final class SpeechRun implements AutoCloseable {
 
     /** Claims normal completion before publishing it, then flushes the full generated transcript. */
     private void finishNormal(PlaybackFinishedEvent playout) {
-        if (synchronizer == null) {
-            return;
-        }
         if (!handle.markCompleted()) {
             throw new CancellationException("Speech generation is stale");
         }
         if (!finalizationClaimed.compareAndSet(false, true)) {
             awaitFinalization();
+            return;
+        }
+        if (synchronizer == null) {
+            finalResult.set(null);
+            normalCompletion = false;
+            finalization.complete(null);
             return;
         }
         try {
@@ -376,6 +453,8 @@ public final class SpeechRun implements AutoCloseable {
     /**
      * Finishes an interrupted segment from the exact post-barrier playhead. Repeated callers share
      * one result, and a normal completion that already won is never truncated or committed twice.
+     * An interruption that lands before {@code beginSegment()} finalizes an empty interrupted
+     * result instead of asking the synchronizer to finish a non-existent segment.
      */
     public SynchronizationResult finishInterrupted(PlaybackFinishedEvent playout) {
         if (synchronizer == null) {
@@ -390,6 +469,13 @@ public final class SpeechRun implements AutoCloseable {
         }
         if (!finalizationClaimed.compareAndSet(false, true)) {
             return awaitFinalization();
+        }
+        if (!segmentStarted) {
+            SynchronizationResult empty =
+                    new SynchronizationResult("", true, Duration.ZERO);
+            finalResult.set(empty);
+            finalization.complete(empty);
+            return empty;
         }
         Duration position = playout == null
                 ? environment.audioOutput().playedDuration()
@@ -406,6 +492,7 @@ public final class SpeechRun implements AutoCloseable {
         }
     }
 
+    /** Joins the single shared finalization outcome created by normal or interrupted completion. */
     private SynchronizationResult awaitFinalization() {
         return finalization.join();
     }
@@ -421,6 +508,12 @@ public final class SpeechRun implements AutoCloseable {
         return synchronizer != null;
     }
 
+    /** Returns whether interruption has already won this run. */
+    public boolean isAborted() {
+        return aborted || cancellation.isCancelled();
+    }
+
+    /** Rethrows the first recorded worker failure before inspecting provider output. */
     private void throwWorkerFailure() {
         Throwable workerFailure = failure.get();
         if (workerFailure != null) {
@@ -428,6 +521,7 @@ public final class SpeechRun implements AutoCloseable {
         }
     }
 
+    /** Prefers the first worker failure over the main-loop exception that observed it. */
     private RuntimeException propagateFailure(Throwable thrown) {
         Throwable workerFailure = failure.get();
         return Exceptions.propagate(workerFailure == null ? thrown : workerFailure);
@@ -446,20 +540,27 @@ public final class SpeechRun implements AutoCloseable {
 
     /** Cancellation-only path used by interruption and main-task cleanup; never joins workers. */
     public void abort() {
-        if (!aborted.compareAndSet(false, true)) {
-            return;
+        boolean first;
+        streamLock.lock();
+        try {
+            first = !aborted;
+            aborted = true;
+        } finally {
+            streamLock.unlock();
         }
-        textInput.abort();
-        cancellation.cancel();
-        closeQuietly(llmStream);
-        closeQuietly(ttsStream);
-        closeQuietly(textStream);
+        if (first) {
+            textInput.abort();
+            cancellation.cancel();
+        }
+        closeStreams();
     }
 
     /** Aborts providers, then joins only from the main speech task, never a worker itself. */
     @Override
     public void close() {
         abort();
+        /* Re-close even when abort already won, covering any stream published in the race window. */
+        closeStreams();
         parentRegistration.close();
         closeQuietly(playheadRegistration);
         playheadRegistration = null;
@@ -469,6 +570,31 @@ public final class SpeechRun implements AutoCloseable {
             } catch (Throwable cleanupFailure) {
                 environment.errorReporter().accept(cleanupFailure);
             }
+        }
+    }
+
+    /** Atomically detaches and closes every provider stream registered on this run. */
+    private void closeStreams() {
+        List<AutoCloseable> closing = new ArrayList<>(3);
+        streamLock.lock();
+        try {
+            if (ttsStream != null) {
+                closing.add(ttsStream);
+                ttsStream = null;
+            }
+            if (llmStream != null) {
+                closing.add(llmStream);
+                llmStream = null;
+            }
+            if (textStream != null) {
+                closing.add(textStream);
+                textStream = null;
+            }
+        } finally {
+            streamLock.unlock();
+        }
+        for (AutoCloseable closeable : closing) {
+            closeQuietly(closeable);
         }
     }
 
@@ -507,6 +633,7 @@ public final class SpeechRun implements AutoCloseable {
         }
     }
 
+    /** Closes provider resources without allowing teardown failures to mask speech outcomes. */
     private static void closeQuietly(AutoCloseable closeable) {
         if (closeable == null) {
             return;

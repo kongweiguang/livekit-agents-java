@@ -30,8 +30,8 @@ public record SpeechRequest(
         if (activityGeneration < 0) {
             throw new IllegalArgumentException("activityGeneration must not be negative");
         }
-        if ((agent == null) != (chatContext == null)) {
-            throw new IllegalArgumentException("agent and chatContext must be supplied together");
+        if (agent == null && chatContext != null) {
+            throw new IllegalArgumentException("a custom chatContext requires an agent snapshot");
         }
     }
 
@@ -41,7 +41,11 @@ public record SpeechRequest(
         this(text, null, priority, allowInterruptions, activityGeneration, false, null, null);
     }
 
-    /** Creates text speech with captured agent state for reply generation. */
+    /**
+     * Creates text speech with captured agent state for reply generation. A {@code null}
+     * chatContext asks the engine to resolve fresh session history at execution time; a non-null
+     * value is treated as an explicit custom override.
+     */
     public SpeechRequest(
             String text,
             int priority,
@@ -54,7 +58,10 @@ public record SpeechRequest(
                 generateReply, agent, chatContext);
     }
 
-    /** Creates streamed direct speech with captured agent state for transcript synchronization. */
+    /**
+     * Creates streamed direct speech with captured agent state for transcript synchronization. A
+     * {@code null} chatContext resolves fresh session history at execution time.
+     */
     public SpeechRequest(
             AsyncStream<String> textStream,
             int priority,

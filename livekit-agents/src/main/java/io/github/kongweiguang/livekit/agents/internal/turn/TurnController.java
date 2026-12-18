@@ -43,7 +43,6 @@ public final class TurnController implements AutoCloseable {
     private EndpointingOptions endpointing;
     private boolean sttEnabled;
     private UserState userState = UserState.AWAY;
-    private EouHook eouHook = Runnable::run;
     private EouEvaluator eouEvaluator;
     private String currentLanguage = "auto";
     private long eouGeneration;
@@ -52,7 +51,7 @@ public final class TurnController implements AutoCloseable {
     private AutoCloseable eouCancellation;
     private Instant speechEndedAt;
     private boolean turnOpen;
-    private boolean speaking;
+    private boolean startBoundaryReceived;
     private boolean speechBoundaryReceived;
     private boolean endpointPending;
     private boolean minDelayElapsed;
@@ -102,12 +101,6 @@ public final class TurnController implements AutoCloseable {
         this.eouEvaluator = Objects.requireNonNull(eouEvaluator, "eouEvaluator");
     }
 
-    /** Installs the semantic hook; the supplied fallback retains fixed endpointing. */
-    public void setEouHook(EouHook eouHook) {
-        ensureLoopAndOpen();
-        this.eouHook = Objects.requireNonNull(eouHook, "eouHook");
-    }
-
     /** Replaces turn policy after a handoff while cancelling any pending endpointing work. */
     public void reconfigure(TurnMode mode, EndpointingOptions endpointing, boolean sttEnabled) {
         ensureLoopAndOpen();
@@ -140,8 +133,13 @@ public final class TurnController implements AutoCloseable {
             case END_OF_SPEECH -> {
                 bargeInTracker.update(event.speechDuration());
                 bargeInTracker.evaluate();
-                endSpeech();
-                bargeInTracker.end();
+                if (turnOpen) {
+                    endSpeech();
+                    bargeInTracker.finishUtterance(event.speechDuration());
+                } else {
+                    /* A stray end boundary must not emit a spurious SPEAKING -> LISTENING. */
+                    bargeInTracker.end();
+                }
             }
             case INFERENCE_DONE -> {
                 bargeInTracker.update(event.speechDuration());
@@ -164,6 +162,9 @@ public final class TurnController implements AutoCloseable {
                  * from dropping the next turn's final transcript.
                  */
                 releaseLateFinalFence();
+                if (turnOpen || mode != TurnMode.VAD && mode != TurnMode.EOU) {
+                    startBoundaryReceived = true;
+                }
                 /*
                  * VAD/EOU own utterance boundaries through VAD events. A late STT start event
                  * arriving after VAD END must not reopen the barge-in tracker and self-interrupt
@@ -180,12 +181,22 @@ public final class TurnController implements AutoCloseable {
             }
             case END_OF_SPEECH -> {
                 bargeInTracker.evaluate();
-                if (mode == TurnMode.EOU && turnOpen && !endpointPending) {
-                    endSpeech();
-                    bargeInTracker.end();
-                } else if (mode != TurnMode.VAD && mode != TurnMode.EOU) {
-                    endSpeech();
-                    bargeInTracker.end();
+                if (mode == TurnMode.EOU) {
+                    /*
+                     * VAD owns active speech boundaries in EOU sessions; an early STT end event
+                     * must not cut off open VAD speech or call endSpeech twice.
+                     */
+                    if (turnOpen && !endpointPending && !speechBoundaryReceived) {
+                        endSpeech();
+                        bargeInTracker.finishUtterance(Duration.ZERO);
+                    }
+                } else if (mode != TurnMode.VAD) {
+                    if (turnOpen) {
+                        endSpeech();
+                        bargeInTracker.finishUtterance(Duration.ZERO);
+                    } else {
+                        bargeInTracker.end();
+                    }
                 }
             }
             case INTERIM_TRANSCRIPT -> {
@@ -218,9 +229,9 @@ public final class TurnController implements AutoCloseable {
         currentLanguage = eventLanguage;
         releaseLateFinalFence();
         if (!turnOpen) {
-            openTurn(true);
+            openTurn();
         }
-        speaking = true;
+        startBoundaryReceived = true;
         speechBoundaryReceived = true;
         tracker.cancelEndpointing();
         tracker.cancelAway();
@@ -289,9 +300,16 @@ public final class TurnController implements AutoCloseable {
             if (mode == TurnMode.VAD || mode == TurnMode.EOU) {
                 return;
             }
-            openTurn(true);
+            openTurn();
         }
-        speaking = true;
+        if (endpointPending) {
+            /*
+             * A late interim during the endpointing attribution window must not reopen user
+             * speech state or cancel the away deadline.
+             */
+            buffer.setInterim(cleaned);
+            return;
+        }
         buffer.setInterim(cleaned);
         transition(UserState.SPEAKING);
         tracker.cancelAway();
@@ -308,9 +326,8 @@ public final class TurnController implements AutoCloseable {
         callbacks.onTranscript(cleaned, true, language);
         if (mode == TurnMode.MANUAL) {
             if (!turnOpen) {
-                openTurn(true);
+                openTurn();
             }
-            speaking = true;
             buffer.appendFinal(cleaned);
             transition(UserState.SPEAKING);
             restartAwayTimer();
@@ -325,7 +342,7 @@ public final class TurnController implements AutoCloseable {
             }
             // EOU/STT finals can win the cross-provider race before VAD START; keep the
             // transcript so the later speech boundary does not lose the user's utterance.
-            openTurn(false);
+            openTurn();
         }
         buffer.appendFinal(cleaned);
         if (mode == TurnMode.EOU
@@ -353,9 +370,9 @@ public final class TurnController implements AutoCloseable {
         releaseLateFinalFence();
         cancelEou();
         if (!turnOpen) {
-            openTurn(true);
+            openTurn();
         }
-        speaking = true;
+        startBoundaryReceived = true;
         speechBoundaryReceived = true;
         tracker.cancelEndpointing();
         tracker.cancelAway();
@@ -366,9 +383,8 @@ public final class TurnController implements AutoCloseable {
 
     private void endSpeech() {
         if (!turnOpen) {
-            openTurn(false);
+            return;
         }
-        speaking = false;
         speechBoundaryReceived = true;
         if (mode == TurnMode.MANUAL) {
             transition(UserState.LISTENING);
@@ -408,7 +424,7 @@ public final class TurnController implements AutoCloseable {
         String candidate = buffer.currentText();
         String transcript = candidate == null ? "" : candidate;
         if (eouEvaluator == null) {
-            eouHook.onEndOfSpeech(this::startFixedEndpointing);
+            startFixedEndpointing();
             return;
         }
         eouPending = true;
@@ -552,10 +568,15 @@ public final class TurnController implements AutoCloseable {
     private void completeTurn(String text, boolean automatic) {
         tracker.cancelEndpointing();
         boolean notify = automatic && text != null;
+        boolean sawStartBoundary = startBoundaryReceived;
         resetTurn();
         transition(UserState.LISTENING);
         restartAwayTimer();
-        if (automatic && sttEnabled && mode != TurnMode.MANUAL) {
+        if (automatic && sttEnabled && mode != TurnMode.MANUAL && sawStartBoundary) {
+            /*
+             * Final-only STT providers never emit START_OF_SPEECH; fencing their next final
+             * would drop the next utterance, so only boundary-capable turns engage the fence.
+             */
             ignoreTranscriptsUntilBoundary = true;
             tracker.scheduleLateFinal(
                     endpointing.sttFinalTimeout(),
@@ -564,12 +585,12 @@ public final class TurnController implements AutoCloseable {
         if (notify) {
             bargeInTracker.dispatchTurn(text);
         }
+        bargeInTracker.end();
     }
 
-    private void openTurn(boolean isSpeaking) {
+    private void openTurn() {
         resetTurn();
         turnOpen = true;
-        speaking = isSpeaking;
         tracker.cancelAway();
         transition(UserState.SPEAKING);
     }
@@ -577,7 +598,7 @@ public final class TurnController implements AutoCloseable {
     private void resetTurn() {
         cancelEou();
         turnOpen = false;
-        speaking = false;
+        startBoundaryReceived = false;
         speechBoundaryReceived = false;
         endpointPending = false;
         minDelayElapsed = false;
@@ -682,12 +703,6 @@ public final class TurnController implements AutoCloseable {
     @FunctionalInterface
     public interface InterruptionSource {
         ActiveInterruption active();
-    }
-
-    /** Semantic hook; implementations must return quickly and use the fallback or commit explicitly. */
-    @FunctionalInterface
-    public interface EouHook {
-        void onEndOfSpeech(Runnable fixedEndpointingFallback);
     }
 
     /** One generation-tagged semantic endpointing request. */

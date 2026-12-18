@@ -224,6 +224,44 @@ class EouTurnDetectionTest {
     }
 
     @Test
+    void resumedSpeechCancelsOwnedEouWorkerTaskAndToken() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch interrupted = new CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean tokenCancelled =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        TurnDetector detector = new TurnDetector() {
+            @Override
+            public double predictEndOfTurn(
+                    ChatContext chatContext,
+                    String language,
+                    io.github.kongweiguang.livekit.agents.CancellationToken token) {
+                token.onCancel(() -> tokenCancelled.set(true));
+                entered.countDown();
+                try {
+                    new CountDownLatch(1).await();
+                } catch (InterruptedException cancelled) {
+                    interrupted.countDown();
+                    Thread.currentThread().interrupt();
+                }
+                return 0.05;
+            }
+        };
+        Harness harness = start(clock, detector, endpointing(100, 500, 200),
+                new CopyOnWriteArrayList<>());
+        harness.vad().latestStream().emit(new VadEvent(VadEvent.Type.START_OF_SPEECH));
+        harness.stt().latestStream().emitFinal("hello");
+        awaitFinalTranscript(harness, "hello");
+        harness.vad().latestStream().emit(new VadEvent(VadEvent.Type.END_OF_SPEECH));
+        awaitCondition(() -> entered.getCount() == 0);
+
+        harness.vad().latestStream().emit(new VadEvent(VadEvent.Type.START_OF_SPEECH));
+        awaitCondition(() -> harness.session().userState() == UserState.SPEAKING);
+
+        assertThat(interrupted.await(1, TimeUnit.SECONDS)).isTrue();
+        assertThat(tokenCancelled).isTrue();
+    }
+
+    @Test
     void stalePredictionAfterResumedSpeechIsDiscardedByGenerationFence() throws Exception {
         AtomicInteger calls = new AtomicInteger();
         CountDownLatch releaseFirst = new CountDownLatch(1);

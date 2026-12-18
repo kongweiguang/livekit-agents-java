@@ -88,6 +88,12 @@ class OptionsAndLanguageWiringTest {
                 .clock(clock)
                 .build();
         AgentSession session = session(options);
+        List<SessionEvent.UserInputTranscribed> transcripts = new CopyOnWriteArrayList<>();
+        session.onEvent(event -> {
+            if (event instanceof SessionEvent.UserInputTranscribed transcript) {
+                transcripts.add(transcript);
+            }
+        });
         Agent agent = Agent.builder()
                 .turnMode(TurnMode.EOU)
                 .turnDetector(detector)
@@ -104,9 +110,12 @@ class OptionsAndLanguageWiringTest {
         assertThat(stt.options.getFirst()).isEqualTo(new SttOptions("zh", true));
 
         vad.latestStream().emit(new VadEvent(VadEvent.Type.START_OF_SPEECH));
+        awaitCondition(() -> session.userState() == UserState.SPEAKING);
+        session.awaitLoopBarrier();
         stt.latestStream().emit(new SpeechEvent(
                 SpeechEvent.Type.FINAL_TRANSCRIPT,
                 new SpeechData("bonjour", 1.0, "fr")));
+        awaitFinalTranscript(session, transcripts, "bonjour");
         vad.latestStream().emit(new VadEvent(VadEvent.Type.END_OF_SPEECH));
         awaitCondition(() -> detectorLanguages.size() == 1);
         assertThat(detectorLanguages).containsExactly("fr");
@@ -114,9 +123,12 @@ class OptionsAndLanguageWiringTest {
         awaitCondition(() -> userTexts(session).contains("bonjour"));
 
         vad.latestStream().emit(new VadEvent(VadEvent.Type.START_OF_SPEECH));
+        awaitCondition(() -> session.userState() == UserState.SPEAKING);
+        session.awaitLoopBarrier();
         stt.latestStream().emit(new SpeechEvent(
                 SpeechEvent.Type.FINAL_TRANSCRIPT,
                 new SpeechData("merci", 1.0, null)));
+        awaitFinalTranscript(session, transcripts, "merci");
         vad.latestStream().emit(new VadEvent(VadEvent.Type.END_OF_SPEECH));
         awaitCondition(() -> detectorLanguages.size() == 2);
         assertThat(detectorLanguages).containsExactly("fr", "zh");
@@ -158,6 +170,15 @@ class OptionsAndLanguageWiringTest {
                 .filter(message -> message.role() == ChatRole.USER)
                 .map(ChatMessage::content)
                 .toList();
+    }
+
+    private static void awaitFinalTranscript(
+            AgentSession session,
+            List<SessionEvent.UserInputTranscribed> transcripts,
+            String text) throws InterruptedException {
+        awaitCondition(() -> transcripts.stream()
+                .anyMatch(event -> event.finalTranscript() && event.text().equals(text)));
+        session.awaitLoopBarrier();
     }
 
     private static void awaitCondition(Condition condition) throws InterruptedException {

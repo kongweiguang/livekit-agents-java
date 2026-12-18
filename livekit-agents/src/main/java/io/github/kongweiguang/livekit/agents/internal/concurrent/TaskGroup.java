@@ -36,9 +36,11 @@ public final class TaskGroup implements AutoCloseable {
     private final Condition terminated = lock.newCondition();
     private final Map<Task, Boolean> tasks = new LinkedHashMap<>();
     private final Set<Thread> cancellationWorkers = new HashSet<>();
+    private final Set<Thread> completingThreads = new HashSet<>();
     private volatile CancellationToken.Registration parentRegistration;
 
     private long nextTaskId;
+    private int completingCount;
     private boolean closed;
 
     /** Creates an independent task scope. */
@@ -143,7 +145,7 @@ public final class TaskGroup implements AutoCloseable {
 
         lock.lock();
         try {
-            while (!tasks.isEmpty() || !cancellationWorkers.isEmpty()) {
+            while (!tasks.isEmpty() || !cancellationWorkers.isEmpty() || completingCount > 0) {
                 long elapsed = System.nanoTime() - startNanos;
                 if (elapsed >= budgetNanos) {
                     break;
@@ -156,11 +158,15 @@ public final class TaskGroup implements AutoCloseable {
                     break;
                 }
             }
-            boolean drained = tasks.isEmpty() && cancellationWorkers.isEmpty();
+            boolean drained = tasks.isEmpty()
+                    && cancellationWorkers.isEmpty()
+                    && completingCount == 0;
             if (!drained) {
                 LOGGER.warn(
-                        "{} task(s) and {} cancellation worker(s) in {} outlived close timeout {}",
+                        "{} task(s), {} completing task(s) and {} cancellation worker(s) in {} "
+                                + "outlived close timeout {}",
                         tasks.size(),
+                        completingCount,
                         cancellationWorkers.size(),
                         name,
                         timeout);
@@ -205,6 +211,7 @@ public final class TaskGroup implements AutoCloseable {
         lock.lock();
         try {
             return cancellationWorkers.contains(current)
+                    || completingThreads.contains(current)
                     || tasks.keySet().stream().anyMatch(task -> task.thread == current);
         } finally {
             lock.unlock();
@@ -212,10 +219,13 @@ public final class TaskGroup implements AutoCloseable {
     }
 
     /**
-     * Runs user code outside the lifecycle lock and resolves completion before removal.
-
-     * <p>This ordering prevents closeAndAwait from returning while a removed task's future is still
-     * incomplete; dependent callbacks still execute without the lifecycle lock held.
+     * Runs user code outside the lifecycle lock, removes the task before resolving completion, and
+     * keeps it accounted in {@code completingCount} until completion callbacks return.
+     *
+     * <p>Removal before completion makes {@code liveTaskCount() == 0} immediately observable to
+     * callers unblocked by {@code task.completion()}; the completion counter still prevents
+     * closeAndAwait from returning while a future is not yet done. Callbacks never run under the
+     * lifecycle lock.
      */
     private void run(Task task, Consumer<CancellationToken> action) {
         Throwable failure = null;
@@ -224,17 +234,30 @@ public final class TaskGroup implements AutoCloseable {
         } catch (Throwable thrown) {
             failure = thrown;
         } finally {
-            if (failure == null) {
-                task.completion.complete(null);
-            } else {
-                task.completion.completeExceptionally(failure);
-            }
+            Thread current = Thread.currentThread();
             lock.lock();
             try {
                 tasks.remove(task);
-                terminated.signalAll();
+                completingCount++;
+                completingThreads.add(current);
             } finally {
                 lock.unlock();
+            }
+            try {
+                if (failure == null) {
+                    task.completion.complete(null);
+                } else {
+                    task.completion.completeExceptionally(failure);
+                }
+            } finally {
+                lock.lock();
+                try {
+                    completingCount--;
+                    completingThreads.remove(current);
+                    terminated.signalAll();
+                } finally {
+                    lock.unlock();
+                }
             }
         }
     }
@@ -365,7 +388,7 @@ public final class TaskGroup implements AutoCloseable {
             return source;
         }
 
-        /** Completes after the task exits and before its live-set removal becomes visible. */
+        /** Completes after the task exits and after its live-set removal is visible. */
         public CompletableFuture<Void> completion() {
             return completion;
         }

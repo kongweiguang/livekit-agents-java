@@ -41,6 +41,17 @@ class TaskGroupTest {
     }
 
     @Test
+    void completionJoinAlwaysObservesTaskRemovedFromLiveSet() {
+        TaskGroup group = new TaskGroup("stress-group");
+        for (int i = 0; i < 500; i++) {
+            TaskGroup.Task task = group.spawn("rapid", token -> { });
+            task.completion().join();
+            assertThat(group.liveTaskCount()).isZero();
+        }
+        group.close();
+    }
+
+    @Test
     void taskCancellationFiresChildHookAndInterruptsWait() throws Exception {
         TaskGroup group = new TaskGroup("cancel-group");
         CountDownLatch hook = new CountDownLatch(1);

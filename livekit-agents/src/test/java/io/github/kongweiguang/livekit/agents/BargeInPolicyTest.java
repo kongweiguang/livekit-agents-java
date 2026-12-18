@@ -296,11 +296,13 @@ class BargeInPolicyTest {
         private void startUserSpeech() throws InterruptedException {
             vad.latestStream().emit(new VadEvent(VadEvent.Type.START_OF_SPEECH));
             awaitCondition(() -> session.userState() == UserState.SPEAKING);
+            session.awaitLoopBarrier();
         }
 
         private void endUserSpeech() throws InterruptedException {
             vad.latestStream().emit(new VadEvent(VadEvent.Type.END_OF_SPEECH));
             awaitCondition(() -> session.userState() == UserState.LISTENING);
+            session.awaitLoopBarrier();
         }
 
         private void interim(String value) throws InterruptedException {

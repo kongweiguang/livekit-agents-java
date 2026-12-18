@@ -297,6 +297,12 @@ public final class AgentSession implements AutoCloseable {
         }));
     }
 
+    /** Synchronizes with loop callbacks already queued for this session. */
+    void awaitLoopBarrier() {
+        ensureOpen();
+        Exceptions.join(loop.submit(() -> null));
+    }
+
     /**
      * Performs ordered off-loop onExit, agent swap, and onEnter handoff under a new activity
      * generation. State transitions serialize through an async queue without holding a lock across

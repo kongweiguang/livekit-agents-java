@@ -32,6 +32,8 @@ final class BargeInTracker {
     private int wordCount;
     private long lastInterruptedGeneration = Long.MIN_VALUE;
     private TimerScheduler.Cancellable timer;
+    private ActiveInterruption timerPolicy;
+    private long timerGeneration;
     private CompletableFuture<Void> interruptionCompletion = CompletableFuture.completedFuture(null);
     private boolean closed;
 
@@ -124,10 +126,12 @@ final class BargeInTracker {
         }
         InterruptionOptions options = activePolicy.options();
         if (continuousDuration.compareTo(options.minDuration()) < 0) {
-            if (!speechEnded) {
+            if (!speechEnded && timer == null) {
                 /*
                  * A timer may wake a millisecond early relative to the wall clock; reschedule for
-                 * the exact remaining duration instead of silently dropping barge-in.
+                 * the exact remaining duration instead of silently dropping barge-in. Never tear
+                 * down an already-armed timer for the same policy here: observers may advance the
+                 * injected clock between the cancel and the replacement schedule.
                  */
                 scheduleTimer();
             }
@@ -237,7 +241,6 @@ final class BargeInTracker {
     }
 
     private void scheduleTimer() {
-        cancelTimer();
         ActiveInterruption activePolicy = interruptionSource.active();
         if (!active
                 || closed
@@ -245,24 +248,44 @@ final class BargeInTracker {
                 || activePolicy == null
                 || !activePolicy.options().enabled()
                 || !activePolicy.allowInterruptions()) {
+            cancelTimer();
             return;
         }
+        if (timer != null && activePolicy.equals(timerPolicy)) {
+            return;
+        }
+        cancelTimer();
         Duration remaining = activePolicy.options().minDuration().minus(continuousDuration);
         if (remaining.isNegative()) {
             remaining = Duration.ZERO;
         }
+        long generation = ++timerGeneration;
         try {
-            timer = loop.schedule(remaining, this::evaluate);
+            timer = loop.schedule(remaining, () -> onTimer(generation));
+            timerPolicy = activePolicy;
         } catch (IllegalStateException closedLoop) {
             timer = null;
+            timerPolicy = null;
         }
     }
 
+    /** Clears the fired timer before evaluation so early wakes can arm a fresh remaining delay. */
+    private void onTimer(long generation) {
+        if (generation != timerGeneration) {
+            return;
+        }
+        timer = null;
+        timerPolicy = null;
+        evaluate();
+    }
+
     private void cancelTimer() {
+        timerGeneration++;
         if (timer != null) {
             timer.cancel();
             timer = null;
         }
+        timerPolicy = null;
     }
 
     /** Counts Latin words and each CJK ideograph/kana/Hangul code point by Unicode code point. */

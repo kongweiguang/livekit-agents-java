@@ -223,10 +223,13 @@ public final class PipelineEngine implements TurnEngine {
             } catch (Throwable cleanupFailure) {
                 reportProviderFailure(cleanupFailure);
             } finally {
-                /* Publication follows the history commit; interrupted runs remain until cleanup. */
-                handle.publishCompleted();
+                /*
+                 * Restore clean active-run state and LISTENING before publishing completion, so
+                 * awaiters unblocked by awaitDone()/awaitPlayout() observe the finalized session.
+                 */
                 removeRun(handle, run);
                 speechResults.markListening(handle, request);
+                handle.publishCompleted();
             }
         }
     }

@@ -16,6 +16,7 @@ import io.github.kongweiguang.livekit.agents.internal.engine.AgentHookExecutor;
 import io.github.kongweiguang.livekit.agents.internal.engine.BasicTurnEngine;
 import io.github.kongweiguang.livekit.agents.internal.engine.SessionRuntimeState;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechScheduler;
@@ -44,8 +45,6 @@ import java.util.function.Consumer;
  * owned and closed by a successfully started session; Room ownership remains with the caller.
  */
 public final class AgentSession implements AutoCloseable {
-    private static final String PHASE_2 = "RoomIO implemented in Phase 2";
-
     private final SessionOptions options;
     private final SessionLoop loop;
     private final EventDispatcher events;
@@ -60,6 +59,7 @@ public final class AgentSession implements AutoCloseable {
     private volatile AudioInput audioInput;
     private volatile AudioOutput audioOutput;
     private volatile TextOutput textOutput;
+    private volatile RoomIO roomIO;
 
     /** Creates an unstarted session and validates session-level EOU configuration. */
     public AgentSession(SessionOptions options) {
@@ -85,25 +85,57 @@ public final class AgentSession implements AutoCloseable {
                 new CloseOwner());
     }
 
-    /** Delegates to the RoomOptions overload; RoomIO remains an explicit Phase 2 boundary. */
+    /** Starts Direct Room I/O with default participant, audio, text, and disconnect options. */
     public CompletableFuture<Void> start(Agent agent, Room room) {
         return start(agent, room, RoomOptions.defaults());
     }
 
-    /** Rejects Room startup cleanly without partially initializing Phase 1 runtime state. */
+    /**
+     * Starts a session over caller-owned Room I/O. RoomIO starts after the runtime accepts the
+     * agent but before onEnter, so chat and state hooks are live before user code schedules work.
+     */
     public CompletableFuture<Void> start(Agent agent, Room room, RoomOptions roomOptions) {
         Objects.requireNonNull(agent, "agent");
         Objects.requireNonNull(room, "room");
         Objects.requireNonNull(roomOptions, "roomOptions");
-        throw new UnsupportedOperationException(PHASE_2);
+        ensureOpen();
+        ensureStartedByConfiguration(agent);
+        RoomIO directRoomIO = new RoomIO(this, room, roomOptions, this::reportError);
+        try {
+            CompletableFuture<Void> result = startInternal(
+                    agent,
+                    directRoomIO.audioInput(),
+                    directRoomIO.audioOutput(),
+                    directRoomIO.textOutput(),
+                    directRoomIO);
+            result.whenComplete((ignored, failure) -> {
+                if (failure != null) {
+                    directRoomIO.close();
+                }
+            });
+            return result;
+        } catch (RuntimeException | Error failure) {
+            directRoomIO.close();
+            throw failure;
+        }
     }
 
     /**
-     * Starts a functional Phase 1 session over nullable I/O and returns after the off-loop onEnter
-     * hook completes. Null I/O supports headless and text-only operation.
+     * Starts a session over nullable supplied I/O and returns after the off-loop onEnter hook.
+     * Null I/O supports headless and text-only operation.
      */
     public CompletableFuture<Void> start(
             Agent agent, AudioInput audioInput, AudioOutput audioOutput, TextOutput textOutput) {
+        return startInternal(agent, audioInput, audioOutput, textOutput, null);
+    }
+
+    /** Shares the runtime linearization point between supplied-I/O and Direct Room startup. */
+    private CompletableFuture<Void> startInternal(
+            Agent agent,
+            AudioInput audioInput,
+            AudioOutput audioOutput,
+            TextOutput textOutput,
+            RoomIO directRoomIO) {
         Objects.requireNonNull(agent, "agent");
         ensureOpen();
         ensureStartedByConfiguration(agent);
@@ -116,6 +148,7 @@ public final class AgentSession implements AutoCloseable {
             this.audioInput = audioInput;
             this.audioOutput = audioOutput;
             this.textOutput = textOutput;
+            this.roomIO = directRoomIO;
             try {
                 engine.start(runtimeState, agent, audioInput, audioOutput, textOutput);
             } catch (RuntimeException | Error failure) {
@@ -123,11 +156,20 @@ public final class AgentSession implements AutoCloseable {
                 this.audioInput = null;
                 this.audioOutput = null;
                 this.textOutput = null;
+                this.roomIO = null;
                 throw failure;
             }
             runtimeState.setAgentState(AgentState.LISTENING);
             return runtimeState.chatContext();
         }));
+        if (directRoomIO != null) {
+            try {
+                join(directRoomIO.start());
+            } catch (RuntimeException | Error failure) {
+                close();
+                throw failure;
+            }
+        }
         return hookExecutor.invoke(
                 agent, startContext, agent.onEnter().orElse(null), "onEnter");
     }
@@ -448,6 +490,10 @@ public final class AgentSession implements AutoCloseable {
 
         @Override
         public List<Resource> resources() {
+            RoomIO currentRoomIO = roomIO;
+            if (currentRoomIO != null) {
+                return List.of(new Resource("roomIO", currentRoomIO));
+            }
             return List.of(
                     new Resource("audioInput", audioInput),
                     new Resource("audioOutput", audioOutput),

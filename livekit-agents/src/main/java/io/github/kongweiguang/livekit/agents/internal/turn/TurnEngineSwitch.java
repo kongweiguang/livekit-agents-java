@@ -157,6 +157,14 @@ public final class TurnEngineSwitch implements TurnEngine {
     }
 
     @Override
+    public void onHandoffStarted() {
+        TurnEngine current = delegate;
+        if (current != null) {
+            current.onHandoffStarted();
+        }
+    }
+
+    @Override
     public void onAgentChanged(Agent agent, long activityGeneration) {
         delegate().onAgentChanged(agent, activityGeneration);
     }

@@ -265,6 +265,10 @@ public final class AgentSession implements AutoCloseable {
     /**
      * Performs ordered off-loop onExit, agent swap, and onEnter handoff under a new activity
      * generation. Concurrent handoffs serialize; new-agent onEnter may immediately schedule speech.
+     *
+     * <p>Effective provider/TurnMode validation runs before any live state mutation. Active speech
+     * is interrupted and drained through the Phase 4B output barrier before onExit, then the new
+     * generation atomically replaces the agent and history marker before onEnter runs.
      */
     public CompletableFuture<Void> updateAgent(Agent nextAgent) {
         Objects.requireNonNull(nextAgent, "nextAgent");
@@ -280,26 +284,30 @@ public final class AgentSession implements AutoCloseable {
                 if (runtimeState.handoffInProgress()) {
                     throw new IllegalStateException("Agent handoff is already in progress");
                 }
-                long generation = runtimeState.beginHandoff();
-                speechScheduler.interruptAll();
-                return new HandoffStart(
-                        runtimeState.agent(), runtimeState.chatContext(), generation);
+                Agent previous = runtimeState.agent();
+                ChatContext previousChat = runtimeState.chatContext();
+                runtimeState.beginHandoff();
+                engine.onHandoffStarted();
+                CompletableFuture<Void> interruption = speechScheduler.interruptAllAsync();
+                return new HandoffStart(previous, previousChat, interruption);
             }));
+            join(handoff.interruption());
             join(hookExecutor.invoke(
                     handoff.previous(),
                     handoff.chatContext(),
                     handoff.previous().onExit().orElse(null),
                     "onExit"));
 
-            ChatContext enterContext = join(loop.submit(() -> {
+            HandoffCompletion completion = join(loop.submit(() -> {
                 ensureOpen();
-                runtimeState.completeHandoff(nextAgent);
-                engine.onAgentChanged(nextAgent, handoff.activityGeneration());
+                long generation = runtimeState.completeHandoff(
+                        nextAgent, handoff.previous().id(), "");
+                engine.onAgentChanged(nextAgent, generation);
                 runtimeState.setAgentState(AgentState.LISTENING);
-                return runtimeState.chatContext();
+                return new HandoffCompletion(runtimeState.chatContext(), generation);
             }));
             join(hookExecutor.invoke(
-                    nextAgent, enterContext, nextAgent.onEnter().orElse(null), "onEnter"));
+                    nextAgent, completion.chatContext(), nextAgent.onEnter().orElse(null), "onEnter"));
             return CompletableFuture.completedFuture(null);
         } finally {
             handoffLock.unlock();
@@ -505,9 +513,13 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
-    /** Old-agent data captured before off-loop onExit and the subsequent agent swap. */
+    /** Old-agent data captured before barrier drain, off-loop onExit, and the subsequent agent swap. */
     private record HandoffStart(
-            Agent previous, ChatContext chatContext, long activityGeneration) {
+            Agent previous, ChatContext chatContext, CompletableFuture<Void> interruption) {
+    }
+
+    /** New activity snapshot published to the off-loop onEnter hook. */
+    private record HandoffCompletion(ChatContext chatContext, long activityGeneration) {
     }
 
     /** Reply text, generation fence, and optional just-committed user turn. */

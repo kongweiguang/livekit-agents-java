@@ -101,6 +101,20 @@ public final class SpeechScheduler implements AutoCloseable {
         interruptAllInternal();
     }
 
+    /** Interrupts all accepted speech and completes after the active output barrier/prefix commit. */
+    public CompletableFuture<Void> interruptAllAsync() {
+        ensureLoop();
+        List<PendingSpeech> queued = drainPending();
+        if (!queued.isEmpty()) {
+            runOffLoop(() -> queued.forEach(speech -> speech.handle().interrupt()));
+        }
+        ActiveSpeech current = active;
+        if (current != null) {
+            return requestInterrupt(current);
+        }
+        return CompletableFuture.completedFuture(null);
+    }
+
     /** Cancels every queued handle without disturbing the active engine task. */
     public void cancelPending() {
         ensureLoop();

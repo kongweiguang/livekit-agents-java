@@ -38,6 +38,7 @@ final class SessionTestSupport {
     /** Extracts message content while retaining immutable snapshot ordering. */
     static List<String> contents(ChatContext context) {
         return context.items().stream()
+                .filter(ChatMessage.class::isInstance)
                 .map(ChatMessage.class::cast)
                 .map(ChatMessage::content)
                 .toList();
@@ -46,6 +47,7 @@ final class SessionTestSupport {
     /** Extracts roles to distinguish user input from deterministic assistant replies. */
     static List<ChatRole> roles(ChatContext context) {
         return context.items().stream()
+                .filter(ChatMessage.class::isInstance)
                 .map(ChatMessage.class::cast)
                 .map(ChatMessage::role)
                 .toList();

@@ -372,6 +372,7 @@ public final class ToolRunner {
     /** Converts outcomes in input order, making handoff arbitration independent of thread timing. */
     private static ExecutionBatch buildBatch(AtomicReferenceArray<Outcome> outcomes) {
         List<FunctionCallOutputItem> outputs = new ArrayList<>(outcomes.length());
+        List<ToolResult> results = new ArrayList<>(outcomes.length());
         List<Throwable> errors = new ArrayList<>();
         Agent handoff = null;
         String handoffCallId = null;
@@ -382,6 +383,7 @@ public final class ToolRunner {
                 throw new IllegalStateException("Missing tool outcome at index " + index);
             }
             outputs.add(outcome.output());
+            results.add(outcome.result());
             replyRequired |= outcome.replyRequired();
             if (outcome.unexpected() != null) {
                 errors.add(outcome.unexpected());
@@ -398,7 +400,7 @@ public final class ToolRunner {
             }
         }
         return new ExecutionBatch(
-                outputs, Optional.ofNullable(handoff), replyRequired, errors);
+                outputs, results, Optional.ofNullable(handoff), replyRequired, errors);
     }
 
     /** Validates the supported JSON Schema keywords recursively before user code is invoked. */
@@ -630,16 +632,21 @@ public final class ToolRunner {
         }
     }
 
-    /** Immutable ordered outputs, deterministic handoff choice, reply accounting, and fatal data. */
+    /** Immutable ordered outputs, originating results, handoff choice, reply accounting, and errors. */
     public record ExecutionBatch(
             List<FunctionCallOutputItem> outputs,
+            List<ToolResult> results,
             Optional<Agent> handoffAgent,
             boolean replyRequired,
             List<Throwable> errors) {
         public ExecutionBatch {
             outputs = List.copyOf(Objects.requireNonNull(outputs, "outputs"));
+            results = List.copyOf(Objects.requireNonNull(results, "results"));
             Objects.requireNonNull(handoffAgent, "handoffAgent");
             errors = List.copyOf(Objects.requireNonNull(errors, "errors"));
+            if (results.size() != outputs.size()) {
+                throw new IllegalArgumentException("results must align with outputs");
+            }
             replyRequired |= outputs.stream().anyMatch(FunctionCallOutputItem::isError);
         }
     }
@@ -647,6 +654,7 @@ public final class ToolRunner {
     /** One input-position outcome; unexpected failures remain separate from expected tool errors. */
     private record Outcome(
             FunctionCallOutputItem output,
+            ToolResult result,
             Agent handoff,
             boolean replyRequired,
             Throwable unexpected) {
@@ -654,28 +662,27 @@ public final class ToolRunner {
             return switch (result) {
                 case ToolResult.TextOutput text -> new Outcome(
                         new FunctionCallOutputItem(call.callId(), text.content(), false),
-                        null, text.replyRequired(), null);
+                        text, null, text.replyRequired(), null);
                 case ToolResult.ErrorOutput error -> new Outcome(
                         new FunctionCallOutputItem(call.callId(), error.message(), true),
-                        null, true, null);
+                        error, null, true, null);
                 case ToolResult.Handoff handoff -> new Outcome(
                         new FunctionCallOutputItem(call.callId(), handoff.message(), false),
-                        handoff.nextAgent(), true, null);
+                        handoff, handoff.nextAgent(), true, null);
             };
         }
 
         private static Outcome error(String callId, String message) {
             return new Outcome(new FunctionCallOutputItem(callId, message, true),
-                    null, true, null);
+                    ToolResult.error(message), null, true, null);
         }
 
         private static Outcome unexpected(FunctionCallItem call, Throwable failure) {
+            String message = "Tool '" + call.name()
+                    + "' failed because of an internal error";
             return new Outcome(
-                    new FunctionCallOutputItem(
-                            call.callId(),
-                            "Tool '" + call.name() + "' failed because of an internal error",
-                            true),
-                    null, true, failure);
+                    new FunctionCallOutputItem(call.callId(), message, true),
+                    ToolResult.error(message), null, true, failure);
         }
     }
 

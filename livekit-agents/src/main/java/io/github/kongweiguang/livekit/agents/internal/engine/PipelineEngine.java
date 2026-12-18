@@ -13,6 +13,7 @@ import io.github.kongweiguang.livekit.agents.UserState;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
+import io.github.kongweiguang.livekit.agents.internal.concurrent.TimerScheduler;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
@@ -24,20 +25,26 @@ import io.github.kongweiguang.livekit.agents.internal.turn.TurnController;
 import io.github.kongweiguang.livekit.agents.internal.turn.UserTurnHooks;
 import io.github.kongweiguang.livekit.agents.internal.turn.UserTurnHooks.HookOutcome;
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer.SynchronizationResult;
+import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Streaming voice engine coordinating loop-confined turns and bounded virtual-thread data workers.
@@ -46,6 +53,8 @@ import java.util.function.Consumer;
  * return to that loop and are fenced by activity and speech generations before becoming visible.
  */
 public final class PipelineEngine implements TurnEngine {
+    private static final Logger LOGGER = LoggerFactory.getLogger(PipelineEngine.class);
+
     private final SessionOptions options;
     private final TaskGroup tasks;
     private final AgentSession session;
@@ -58,12 +67,15 @@ public final class PipelineEngine implements TurnEngine {
 
     private Context context;
     private Agent agent;
+    private AudioInput audioInput;
     private AudioOutput audioOutput;
+    private TextOutput textOutput;
     private TurnController controller;
     private InputPump inputPump;
     private UserTurnHooks userTurnHooks;
     private SpeechRun.Environment speechEnvironment;
     private SpeechResults speechResults;
+    private boolean handoffTransition;
     private long activityGeneration;
 
     /** Creates an engine bound to the session's existing task group and reply scheduler. */
@@ -91,11 +103,15 @@ public final class PipelineEngine implements TurnEngine {
         this.context = Objects.requireNonNull(context, "context");
         ensureLoop();
         this.agent = Objects.requireNonNull(agent, "agent");
+        this.audioInput = audioInput;
         this.audioOutput = audioOutput;
+        this.textOutput = textOutput;
         this.activityGeneration = context.activityGeneration();
+        this.handoffTransition = false;
         this.closed.set(false);
         ProviderSet providers = ProviderSet.from(agent, options);
         this.controller = newController(providers);
+        this.controller.setEouEvaluator(this::startEouEvaluation);
         this.speechResults = new SpeechResults(context);
         this.speechEnvironment = new SpeechRun.Environment(
                 options,
@@ -103,7 +119,31 @@ public final class PipelineEngine implements TurnEngine {
                 audioOutput,
                 textOutput,
                 speechResults::transition,
-                this::reportProviderFailure);
+                this::reportProviderFailure,
+                new SpeechRun.History() {
+                    @Override
+                    public ChatContext commitToolRequest(
+                            DefaultSpeechHandle handle,
+                            SpeechRequest request,
+                            String assistantPreamble,
+                            java.util.List<io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallItem> calls) {
+                        return speechResults.commitToolRequest(
+                                handle, request, assistantPreamble, calls);
+                    }
+
+                    @Override
+                    public ChatContext commitToolOutputs(
+                            DefaultSpeechHandle handle,
+                            SpeechRequest request,
+                            java.util.List<io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallOutputItem> outputs,
+                            java.util.List<SessionEvent.FunctionToolExecution> executions) {
+                        return speechResults.commitToolOutputs(
+                                handle, request, outputs, executions);
+                    }
+                },
+                this::requestHandoff,
+                session,
+                userdata);
         this.userTurnHooks = new UserTurnHooks(
                 tasks, session, userdata, context.events(), closed::get);
         if (audioInput != null && (providers.vad() != null || providers.stt() != null)) {
@@ -160,14 +200,7 @@ public final class PipelineEngine implements TurnEngine {
         notifyActiveSpeechChanged();
         try {
             String assistantText = request.generateReply() ? run.generateReply() : run.say();
-            if (run.isSynchronized()) {
-                SynchronizationResult result = run.normalResult();
-                if (result != null && !result.interrupted() && !result.committedText().isBlank()) {
-                    speechResults.commitAssistant(handle, request, result.committedText());
-                }
-            } else if (!assistantText.isBlank()
-                    && !handle.isDone()
-                    && !cancellationToken.isCancelled()) {
+            if (!assistantText.isBlank() && !cancellationToken.isCancelled()) {
                 speechResults.commitAssistant(handle, request, assistantText);
             }
         } catch (CancellationException cancelled) {
@@ -215,8 +248,10 @@ public final class PipelineEngine implements TurnEngine {
                     : output.clearBufferAndWait().join();
             SynchronizationResult result = run == null ? null : run.finishInterrupted(playout);
             if (result != null && result.interrupted()) {
-                speechResults.commitInterruptedAssistant(
-                        handle, request, result.committedText());
+                String uncommitted = run.uncommittedAssistantText(result.committedText());
+                if (!uncommitted.isEmpty()) {
+                    speechResults.commitInterruptedAssistant(handle, request, uncommitted);
+                }
             }
         } catch (CancellationException cancelled) {
             if (!closed.get()) {
@@ -255,19 +290,58 @@ public final class PipelineEngine implements TurnEngine {
         controller.clearUserTurn();
     }
 
+    /** Fences old input and semantic inference as soon as a handoff starts draining. */
+    @Override
+    public void onHandoffStarted() {
+        if (closed.get() || context == null) {
+            return;
+        }
+        ensureLoop();
+        handoffTransition = true;
+        TurnController current = controller;
+        if (current != null) {
+            current.clearUserTurn();
+        }
+    }
+
     /**
-     * Fences pending input to the new activity. Long-lived audio streams intentionally remain
-     * alive across handoff; provider-node rebinding is a Phase 5 handoff responsibility.
+     * Rebind policy and provider resources for the new activity while keeping healthy streams alive.
+     *
+     * <p>{@link InputPump#reconfigure} retains unchanged STT/VAD streams and only reopens providers
+     * that the new agent overrides; RoomIO audio/text owners remain untouched for the session.
      */
     @Override
     public void onAgentChanged(Agent agent, long activityGeneration) {
         ensureLoopAndOpen();
-        this.agent = Objects.requireNonNull(agent, "agent");
+        Agent nextAgent = Objects.requireNonNull(agent, "agent");
         if (activityGeneration < 0) {
             throw new IllegalArgumentException("activityGeneration must not be negative");
         }
+        ProviderSet newProviders = ProviderSet.from(nextAgent, options);
+        this.agent = nextAgent;
         this.activityGeneration = activityGeneration;
-        controller.clearUserTurn();
+        this.handoffTransition = false;
+        if (controller != null) {
+            controller.reconfigure(
+                    newProviders.mode(),
+                    newProviders.endpointing(),
+                    newProviders.stt() != null);
+        }
+        if (inputPump != null) {
+            inputPump.reconfigure(nextAgent, newProviders);
+        } else if (audioInput != null
+                && (newProviders.vad() != null || newProviders.stt() != null)) {
+            InputPump pump = new InputPump(
+                    context.loop(),
+                    tasks,
+                    audioInput,
+                    this::onVadEvent,
+                    this::onSttEvent,
+                    this::reportProviderFailure,
+                    this::shouldDiscardInputAudio);
+            this.inputPump = pump;
+            pump.start(nextAgent, newProviders);
+        }
     }
 
     /** Fences input/events, closes the controller on-loop, and aborts active providers off-loop. */
@@ -384,6 +458,9 @@ public final class PipelineEngine implements TurnEngine {
     }
 
     private void onVadEvent(io.github.kongweiguang.livekit.agents.model.Vad.VadEvent event) {
+        if (handoffTransition) {
+            return;
+        }
         TurnController current = controller;
         if (current != null) {
             current.onVadEvent(event);
@@ -392,6 +469,9 @@ public final class PipelineEngine implements TurnEngine {
 
     private void onSttEvent(
             io.github.kongweiguang.livekit.agents.model.Stt.SpeechEvent event, String language) {
+        if (handoffTransition) {
+            return;
+        }
         TurnController current = controller;
         if (current != null) {
             current.onSttEvent(event, language);
@@ -401,6 +481,9 @@ public final class PipelineEngine implements TurnEngine {
     /** Commits an automatic turn once, then sequences its hook and optional reply off-loop. */
     private void onAutomaticTurn(String text) {
         ensureLoopAndOpen();
+        if (handoffTransition) {
+            return;
+        }
         CommittedTurn turn = commitText(text);
         if (turn == null) {
             return;
@@ -433,6 +516,216 @@ public final class PipelineEngine implements TurnEngine {
         if (!closed.get() && context != null) {
             context.events().emit(new SessionEvent.ErrorOccurred(unwrap(failure)));
         }
+    }
+
+    /** Schedules an off-loop, generation-fenced handoff requested by a tool result. */
+    private void requestHandoff(Agent nextAgent) {
+        Objects.requireNonNull(nextAgent, "nextAgent");
+        try {
+            tasks.spawn("agent-handoff", ignored -> {
+                try {
+                    session.updateAgent(nextAgent).join();
+                } catch (Throwable failure) {
+                    reportProviderFailure(unwrap(failure));
+                }
+            });
+        } catch (Throwable failure) {
+            reportProviderFailure(failure);
+        }
+    }
+
+    /** Starts one off-loop EOU prediction bounded by the effective endpointing max delay. */
+    private AutoCloseable startEouEvaluation(
+            TurnController.EouRequest request,
+            BiConsumer<Long, TurnController.EouAction> decision) {
+        TurnDetector detector = options.turnDetector().orElse(null);
+        if (detector == null) {
+            decision.accept(request.generation(), TurnController.EouAction.COMMIT_AT_MIN_DELAY);
+            return () -> { };
+        }
+        long activity = activityGeneration;
+        ChatContext snapshot = context.chatContext()
+                .withItem(ChatMessage.user(request.transcript()));
+        CancellationToken.Source token = CancellationToken.source();
+        EouAttempt attempt = new EouAttempt(
+                request.generation(),
+                activity,
+                token,
+                snapshot,
+                request.language(),
+                request.maxWait(),
+                detector,
+                decision);
+        try {
+            attempt.timeout = context.loop().schedule(
+                    request.maxWait(), () -> onEouTimeout(attempt));
+        } catch (IllegalStateException closedLoop) {
+            token.cancel();
+            return () -> { };
+        }
+        try {
+            tasks.spawn("eou-predict-" + request.generation(), taskToken -> {
+                CancellationToken.Registration registration = taskToken.onCancel(token::cancel);
+                try {
+                    if (token.isCancelled()) {
+                        return;
+                    }
+                    boolean supported;
+                    try {
+                        supported = detector.supportsLanguage(request.language());
+                    } catch (Throwable failure) {
+                        deliverEouOutcome(attempt, null, failure);
+                        return;
+                    }
+                    if (token.isCancelled()) {
+                        return;
+                    }
+                    if (!supported) {
+                        deliverEouOutcome(
+                                attempt,
+                                TurnController.EouAction.COMMIT_AT_MIN_DELAY,
+                                null);
+                        return;
+                    }
+                    double probability = detector.predictEndOfTurn(
+                            snapshot, request.language(), token);
+                    if (token.isCancelled()) {
+                        return;
+                    }
+                    if (!Double.isFinite(probability) || probability < 0.0 || probability > 1.0) {
+                        deliverEouOutcome(
+                                attempt,
+                                null,
+                                new IllegalArgumentException(
+                                        "EOU probability out of range: " + probability));
+                        return;
+                    }
+                    double threshold = detector.unlikelyThreshold(request.language());
+                    if (!Double.isFinite(threshold) || threshold < 0.0 || threshold > 1.0) {
+                        deliverEouOutcome(
+                                attempt,
+                                null,
+                                new IllegalArgumentException(
+                                        "EOU threshold out of range: " + threshold));
+                        return;
+                    }
+                    TurnController.EouAction action = probability >= threshold
+                            ? TurnController.EouAction.COMMIT_AT_MIN_DELAY
+                            : TurnController.EouAction.EXTEND_TO_MAX_DELAY;
+                    deliverEouOutcome(attempt, action, null);
+                } catch (Throwable failure) {
+                    if (!token.isCancelled()) {
+                        deliverEouOutcome(attempt, null, failure);
+                    }
+                } finally {
+                    registration.close();
+                }
+            });
+        } catch (Throwable failure) {
+            attempt.cancel();
+            if (activityGeneration == activity && !closed.get()) {
+                LOGGER.warn("Unable to schedule semantic endpointing; using fixed delays", failure);
+                context.events().emit(new SessionEvent.ErrorOccurred(unwrap(failure)));
+                decision.accept(
+                        request.generation(), TurnController.EouAction.COMMIT_AT_MIN_DELAY);
+            }
+            return () -> { };
+        }
+        return attempt::cancel;
+    }
+
+    /** Posts a semantic outcome back to the loop and fences stale activity/turn generations. */
+    private void deliverEouOutcome(
+            EouAttempt attempt,
+            TurnController.EouAction action,
+            Throwable failure) {
+        try {
+            context.loop().execute(() -> {
+                if (!attempt.finish()) {
+                    return;
+                }
+                if (closed.get() || activityGeneration != attempt.activityGeneration) {
+                    return;
+                }
+                if (failure != null) {
+                    LOGGER.warn("Semantic endpointing failed; falling back to fixed delays", failure);
+                    context.events().emit(new SessionEvent.ErrorOccurred(unwrap(failure)));
+                    attempt.decision.accept(
+                            attempt.turnGeneration,
+                            TurnController.EouAction.COMMIT_AT_MIN_DELAY);
+                } else {
+                    attempt.decision.accept(attempt.turnGeneration, action);
+                }
+            });
+        } catch (IllegalStateException closedLoop) {
+            // Session close already fences all pending semantic work.
+        }
+    }
+
+    /** Hard timeout fallback keeps the hard maxDelay bound even when detector I/O hangs. */
+    private void onEouTimeout(EouAttempt attempt) {
+        if (!attempt.finish()) {
+            return;
+        }
+        attempt.token.cancel();
+        if (closed.get() || activityGeneration != attempt.activityGeneration) {
+            return;
+        }
+        TimeoutException timeout = new TimeoutException(
+                "Semantic endpointing timed out after " + attempt.maxWait);
+        LOGGER.warn("Semantic endpointing timed out; falling back to hard endpointing bound");
+        context.events().emit(new SessionEvent.ErrorOccurred(timeout));
+        attempt.decision.accept(
+                attempt.turnGeneration,
+                TurnController.EouAction.COMMIT_AT_MIN_DELAY);
+    }
+
+    /** One semantic prediction attempt fenced by activity and turn generations. */
+    private static final class EouAttempt {
+        private final long turnGeneration;
+        private final long activityGeneration;
+        private final CancellationToken.Source token;
+        private final ChatContext snapshot;
+        private final String language;
+        private final Duration maxWait;
+        private final TurnDetector detector;
+        private final BiConsumer<Long, TurnController.EouAction> decision;
+        private final AtomicBoolean finished = new AtomicBoolean();
+        private volatile TimerScheduler.Cancellable timeout;
+
+        private EouAttempt(
+                long turnGeneration,
+                long activityGeneration,
+                CancellationToken.Source token,
+                ChatContext snapshot,
+                String language,
+                Duration maxWait,
+                TurnDetector detector,
+                BiConsumer<Long, TurnController.EouAction> decision) {
+            this.turnGeneration = turnGeneration;
+            this.activityGeneration = activityGeneration;
+            this.token = token;
+            this.snapshot = snapshot;
+            this.language = language;
+            this.maxWait = maxWait;
+            this.detector = detector;
+            this.decision = decision;
+        }
+
+        private boolean finish() {
+            return finished.compareAndSet(false, true);
+        }
+
+        private void cancel() {
+            finished.set(true);
+            TimerScheduler.Cancellable timer = timeout;
+            timeout = null;
+            if (timer != null) {
+                timer.cancel();
+            }
+            token.cancel();
+        }
+
     }
 
     private void clearActivePolicy(SpeechRun run) {

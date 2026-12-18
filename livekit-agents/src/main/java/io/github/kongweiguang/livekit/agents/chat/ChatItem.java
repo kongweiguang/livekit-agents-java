@@ -67,6 +67,11 @@ public sealed interface ChatItem permits
             requireText(toAgentId, "toAgentId");
             Objects.requireNonNull(message, "message");
         }
+
+        /** Creates a marker without an optional user-visible explanation. */
+        public AgentHandoffItem(String fromAgentId, String toAgentId) {
+            this(fromAgentId, toAgentId, "");
+        }
     }
 
     private static void requireText(String value, String name) {

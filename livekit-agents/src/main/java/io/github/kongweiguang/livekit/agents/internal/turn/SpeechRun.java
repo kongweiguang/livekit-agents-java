@@ -5,18 +5,24 @@ package io.github.kongweiguang.livekit.agents.internal.turn;
 
 import io.github.kongweiguang.livekit.agents.Agent;
 import io.github.kongweiguang.livekit.agents.AgentConfigurationException;
+import io.github.kongweiguang.livekit.agents.AgentSession;
 import io.github.kongweiguang.livekit.agents.AgentState;
 import io.github.kongweiguang.livekit.agents.CancellationToken;
+import io.github.kongweiguang.livekit.agents.SessionEvent;
 import io.github.kongweiguang.livekit.agents.SessionOptions;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
+import io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallItem;
+import io.github.kongweiguang.livekit.agents.chat.ChatItem.FunctionCallOutputItem;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer;
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer.SynchronizationResult;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
+import io.github.kongweiguang.livekit.agents.internal.tools.ToolRunner;
+import io.github.kongweiguang.livekit.agents.internal.tools.ToolRunner.ExecutionBatch;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmRequest;
@@ -26,12 +32,14 @@ import io.github.kongweiguang.livekit.agents.model.Tts.TimedText;
 import io.github.kongweiguang.livekit.agents.model.Tts.TtsEvent;
 import io.github.kongweiguang.livekit.agents.model.Tts.TtsOptions;
 import io.github.kongweiguang.livekit.agents.model.Tts.TtsStream;
+import io.github.kongweiguang.livekit.agents.tools.ToolResult;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
@@ -41,9 +49,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** One bounded, cancellable direct-TTS or streaming-LLM speech execution. */
 public final class SpeechRun implements AutoCloseable {
+    private static final Logger LOGGER = LoggerFactory.getLogger(SpeechRun.class);
     private static final int TEXT_CHANNEL_CAPACITY = 8;
 
     private final Environment environment;
@@ -63,6 +74,9 @@ public final class SpeechRun implements AutoCloseable {
     private final AtomicReference<SynchronizationResult> finalResult = new AtomicReference<>();
     private final StringBuilder assistantText = new StringBuilder();
     private final TranscriptSynchronizer synchronizer;
+    private final ToolRunner toolRunner;
+    private final History history;
+    private volatile int intermediateCommittedChars;
 
     private volatile TtsStream ttsStream;
     private volatile AsyncStream<LlmChunk> llmStream;
@@ -91,6 +105,9 @@ public final class SpeechRun implements AutoCloseable {
                 && environment.audioOutput().supportsPlayheadReporting()
                 ? new TranscriptSynchronizer(environment.textOutput())
                 : null;
+        this.history = environment.history();
+        this.toolRunner = new ToolRunner(
+                agent.tools(), environment.session(), environment.userdata());
         this.parentRegistration = parent.onCancel(this::abort);
     }
 
@@ -120,7 +137,7 @@ public final class SpeechRun implements AutoCloseable {
         }
     }
 
-    /** Pipes each LLM delta concurrently into bounded TTS input and streaming text output. */
+    /** Pipes each LLM step into TTS, commits tool steps, and continues until a final or silent turn. */
     public String generateReply() {
         try {
             if (providers.llm() == null) {
@@ -128,51 +145,153 @@ public final class SpeechRun implements AutoCloseable {
             }
             beginSynchronizedSegment();
             startTtsWorkers();
-            LlmRequest llmRequest = buildLlmRequest(agent, speechContext);
-            if (agent.llmNode().isPresent()) {
-                llmStream = agent.llmNode().orElseThrow().chat(
-                        providers.llm(), llmRequest, cancellation);
-            } else {
-                llmStream = providers.llm().chat(llmRequest, cancellation);
-            }
-            llmStream = Objects.requireNonNull(llmStream, "llm.chat() returned null");
+            ChatContext workingContext = speechContext;
+            int step = 0;
             while (true) {
-                Optional<LlmChunk> next = llmStream.next();
-                if (next.isEmpty()) {
-                    break;
-                }
                 cancellation.throwIfCancelled();
                 throwWorkerFailure();
-                String delta = next.get().deltaText();
-                if (delta.isEmpty()) {
-                    continue;
-                }
-                if (!speaking) {
-                    speaking = true;
-                    if (!environment.transition().transition(
-                            handle, request, cancellation, AgentState.SPEAKING)) {
-                        throw new CancellationException("Speech generation is stale");
+                ToolRunner.ToolCallAssembler assembler = toolRunner.newAssembler();
+                int stepStart = assistantText.length();
+                llmStream = openLlmStream(workingContext);
+                while (true) {
+                    Optional<LlmChunk> next = llmStream.next();
+                    if (next.isEmpty()) {
+                        break;
+                    }
+                    cancellation.throwIfCancelled();
+                    throwWorkerFailure();
+                    LlmChunk chunk = next.get();
+                    if (!chunk.toolCallDeltas().isEmpty()) {
+                        assembler.accept(chunk);
+                    }
+                    String delta = chunk.deltaText();
+                    if (!delta.isEmpty()) {
+                        emitTextDelta(delta);
                     }
                 }
-                assistantText.append(delta);
-                if (synchronizer != null) {
-                    synchronizer.pushText(delta);
+
+                ToolRunner.AssemblyResult assembled = assembler.finish();
+                if (assembled.calls().isEmpty() && assembled.errors().isEmpty()) {
+                    return finishSpeech();
                 }
-                if (ttsEnabled) {
-                    textInput.send(delta, cancellation);
+                String preamble = assistantText.substring(stepStart);
+                ChatContext committedContext = history.commitToolRequest(
+                        handle, request, preamble, assembled.calls());
+                if (committedContext == null) {
+                    throw new CancellationException("Speech generation is stale");
                 }
-                if (synchronizer == null && environment.textOutput() != null) {
-                    await(environment.textOutput().sendTranscription(delta, false), cancellation);
+                if (!preamble.isBlank()) {
+                    intermediateCommittedChars += preamble.length();
                 }
+                try {
+                    ToolRunner.checkStepBudget(step, environment.options().maxToolSteps());
+                } catch (IllegalStateException exhausted) {
+                    LOGGER.warn("Stopping tool loop: {}", exhausted.getMessage());
+                    environment.errorReporter().accept(exhausted);
+                    return finishSpeech();
+                }
+
+                ExecutionBatch batch = assembled.calls().isEmpty()
+                        ? null
+                        : toolRunner.execute(assembled.calls(), cancellation);
+                List<FunctionCallOutputItem> outputs = new ArrayList<>();
+                List<SessionEvent.FunctionToolExecution> executions = new ArrayList<>();
+                for (FunctionCallOutputItem error : assembled.errors()) {
+                    outputs.add(error);
+                    executions.add(new SessionEvent.FunctionToolExecution(
+                            error.callId(), "unknown", ToolResult.error(error.output())));
+                }
+                if (batch != null) {
+                    for (int index = 0; index < batch.outputs().size(); index++) {
+                        FunctionCallItem call = assembled.calls().get(index);
+                        outputs.add(batch.outputs().get(index));
+                        executions.add(new SessionEvent.FunctionToolExecution(
+                                call.callId(), call.name(), batch.results().get(index)));
+                    }
+                    for (Throwable unexpected : batch.errors()) {
+                        LOGGER.warn("Tool execution failed unexpectedly", unexpected);
+                        environment.errorReporter().accept(unexpected);
+                    }
+                }
+                ChatContext afterTools = history.commitToolOutputs(
+                        handle, request, outputs, executions);
+                if (afterTools == null) {
+                    throw new CancellationException("Speech generation is stale");
+                }
+                if (batch != null && batch.handoffAgent().isPresent()) {
+                    environment.handoff().accept(batch.handoffAgent().orElseThrow());
+                    throw new CancellationException("Agent handoff requested by tool");
+                }
+                boolean replyRequired = !assembled.errors().isEmpty()
+                        || batch != null && batch.replyRequired();
+                if (!replyRequired) {
+                    return finishSpeech();
+                }
+                workingContext = afterTools;
+                step++;
             }
-            finishInput();
-            awaitWorkers();
-            PlaybackFinishedEvent playout = awaitPlayout();
-            finishNormal(playout);
-            return synchronizer == null ? assistantText.toString() : normalResult().committedText();
         } catch (Throwable thrown) {
             throw propagateFailure(thrown);
         }
+    }
+
+    /** Opens one streaming completion against the latest generation-fenced snapshot. */
+    private AsyncStream<LlmChunk> openLlmStream(ChatContext context) {
+        LlmRequest llmRequest = buildLlmRequest(agent, context);
+        AsyncStream<LlmChunk> stream;
+        if (agent.llmNode().isPresent()) {
+            stream = agent.llmNode().orElseThrow().chat(
+                    providers.llm(), llmRequest, cancellation);
+        } else {
+            stream = providers.llm().chat(llmRequest, cancellation);
+        }
+        return Objects.requireNonNull(stream, "llm.chat() returned null");
+    }
+
+    /** Streams one model delta concurrently into TTS and the streaming transcript lane. */
+    private void emitTextDelta(String delta) {
+        if (!speaking) {
+            speaking = true;
+            if (!environment.transition().transition(
+                    handle, request, cancellation, AgentState.SPEAKING)) {
+                throw new CancellationException("Speech generation is stale");
+            }
+        }
+        assistantText.append(delta);
+        if (synchronizer != null) {
+            synchronizer.pushText(delta);
+        }
+        if (ttsEnabled) {
+            textInput.send(delta, cancellation);
+        }
+        if (synchronizer == null && environment.textOutput() != null) {
+            await(environment.textOutput().sendTranscription(delta, false), cancellation);
+        }
+    }
+
+    /** Completes ordered TTS/caption output and returns only the not-yet-committed assistant suffix. */
+    private String finishSpeech() {
+        finishInput();
+        awaitWorkers();
+        PlaybackFinishedEvent playout = awaitPlayout();
+        finishNormal(playout);
+        String full = synchronizer == null
+                ? assistantText.toString()
+                : normalResult().committedText();
+        return uncommittedAssistantText(full);
+    }
+
+    /** Removes assistant prefixes already committed by earlier tool steps from a final segment. */
+    public String uncommittedAssistantText(String fullText) {
+        Objects.requireNonNull(fullText, "fullText");
+        int committed = intermediateCommittedChars;
+        if (committed <= 0) {
+            return fullText;
+        }
+        if (fullText.length() <= committed) {
+            return "";
+        }
+        return fullText.substring(committed);
     }
 
     /** Starts a fresh publisher/synchronizer segment and subscribes to monotonic playhead snapshots. */
@@ -478,13 +597,36 @@ public final class SpeechRun implements AutoCloseable {
             AudioOutput audioOutput,
             TextOutput textOutput,
             StateTransition transition,
-            Consumer<Throwable> errorReporter) {
+            Consumer<Throwable> errorReporter,
+            History history,
+            Consumer<Agent> handoff,
+            AgentSession session,
+            Map<String, Object> userdata) {
         public Environment {
             Objects.requireNonNull(options, "options");
             Objects.requireNonNull(tasks, "tasks");
             Objects.requireNonNull(transition, "transition");
             Objects.requireNonNull(errorReporter, "errorReporter");
+            Objects.requireNonNull(history, "history");
+            Objects.requireNonNull(handoff, "handoff");
+            Objects.requireNonNull(session, "session");
+            Objects.requireNonNull(userdata, "userdata");
         }
+    }
+
+    /** Loop-gated history commits used by multi-step tool execution. */
+    public interface History {
+        ChatContext commitToolRequest(
+                DefaultSpeechHandle handle,
+                SpeechRequest request,
+                String assistantPreamble,
+                List<FunctionCallItem> calls);
+
+        ChatContext commitToolOutputs(
+                DefaultSpeechHandle handle,
+                SpeechRequest request,
+                List<FunctionCallOutputItem> outputs,
+                List<SessionEvent.FunctionToolExecution> executions);
     }
 
     /** Loop-side state transition port, keeping SpeechRun independent of the runtime state owner. */

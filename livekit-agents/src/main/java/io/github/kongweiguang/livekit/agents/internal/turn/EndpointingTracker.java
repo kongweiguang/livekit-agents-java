@@ -46,23 +46,51 @@ public final class EndpointingTracker implements AutoCloseable {
             Runnable onMaxDelay) {
         ensureLoopAndOpen();
         Objects.requireNonNull(options, "options");
+        startEndpointing(
+                options.minDelay(),
+                options.minDelay().plus(options.sttFinalTimeout()),
+                options.maxDelay(),
+                onMinDelay,
+                onSttFinalTimeout,
+                onMaxDelay);
+    }
+
+    /**
+     * Starts a bounded window with caller-resolved remaining delays from end-of-speech.
+     *
+     * <p>EOU uses this to preserve a single end-of-speech timeline even when inference latency
+     * delays the threshold decision; every delay is absolute from the call, never negative.
+     */
+    public void startEndpointing(
+            Duration minDelay,
+            Duration sttFinalDelay,
+            Duration maxDelay,
+            Runnable onMinDelay,
+            Runnable onSttFinalTimeout,
+            Runnable onMaxDelay) {
+        ensureLoopAndOpen();
+        Objects.requireNonNull(minDelay, "minDelay");
+        Objects.requireNonNull(sttFinalDelay, "sttFinalDelay");
+        Objects.requireNonNull(maxDelay, "maxDelay");
         Objects.requireNonNull(onMinDelay, "onMinDelay");
         Objects.requireNonNull(onSttFinalTimeout, "onSttFinalTimeout");
         Objects.requireNonNull(onMaxDelay, "onMaxDelay");
+        if (minDelay.isNegative() || sttFinalDelay.isNegative() || maxDelay.isNegative()) {
+            throw new IllegalArgumentException("endpointing delays must not be negative");
+        }
         cancelEndpointing();
         long generation = endpointGeneration;
-        minDelayTask = loop.schedule(options.minDelay(), () -> {
+        minDelayTask = loop.schedule(minDelay, () -> {
             if (isEndpointCurrent(generation)) {
                 onMinDelay.run();
             }
         });
-        sttFinalTask = loop.schedule(
-                options.minDelay().plus(options.sttFinalTimeout()), () -> {
-                    if (isEndpointCurrent(generation)) {
-                        onSttFinalTimeout.run();
-                    }
-                });
-        maxDelayTask = loop.schedule(options.maxDelay(), () -> {
+        sttFinalTask = loop.schedule(sttFinalDelay, () -> {
+            if (isEndpointCurrent(generation)) {
+                onSttFinalTimeout.run();
+            }
+        });
+        maxDelayTask = loop.schedule(maxDelay, () -> {
             if (isEndpointCurrent(generation)) {
                 onMaxDelay.run();
             }

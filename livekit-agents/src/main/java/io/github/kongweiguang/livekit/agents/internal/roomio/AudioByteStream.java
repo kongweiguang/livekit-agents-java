@@ -14,8 +14,12 @@ import java.util.Objects;
  *
  * <p>Fixed mode always emits the requested target size. Progressive mode starts at 20 ms and
  * doubles after every emission until the target is reached, reducing time to first audio without
- * permanently sacrificing throughput. Flush emits only complete sample frames and retains an odd
- * trailing byte so a later push cannot become channel- or sample-misaligned.
+ * permanently sacrificing throughput. A read offset and threshold compaction keep slicing
+ * amortized O(N) instead of shifting the whole queue on every emitted frame. Flush emits only
+ * complete sample frames and retains an odd trailing byte so a later push cannot become channel-
+ * or sample-misaligned. {@link #push(AudioFrame)} returns the original frame unchanged, including
+ * {@code userData()}, when the buffer is empty and the frame matches the current slice size;
+ * sliced or coalesced frames carry fresh empty metadata.
  */
 public final class AudioByteStream {
     private static final int PROGRESSIVE_START_MS = 20;
@@ -27,7 +31,8 @@ public final class AudioByteStream {
     private final int targetBytesPerFrame;
     private final int initialBytesPerFrame;
     private byte[] buffer = new byte[8192];
-    private int bufferedBytes;
+    private int start;
+    private int end;
     private int currentBytesPerFrame;
 
     /** Creates a fixed-size slicer. */
@@ -75,19 +80,7 @@ public final class AudioByteStream {
             return List.of();
         }
         append(data);
-        List<AudioFrame> frames = new ArrayList<>();
-        while (bufferedBytes >= currentBytesPerFrame) {
-            byte[] frameData = Arrays.copyOf(buffer, currentBytesPerFrame);
-            int remaining = bufferedBytes - currentBytesPerFrame;
-            System.arraycopy(buffer, currentBytesPerFrame, buffer, 0, remaining);
-            bufferedBytes = remaining;
-            frames.add(AudioFrame.fromPcm16(frameData, sampleRate, numChannels));
-            if (currentBytesPerFrame < targetBytesPerFrame) {
-                currentBytesPerFrame = (int) Math.min(
-                        targetBytesPerFrame, (long) currentBytesPerFrame * 2);
-            }
-        }
-        return frames;
+        return sliceAvailable();
     }
 
     /** Appends one frame's PCM payload after validating its wire geometry. */
@@ -95,6 +88,11 @@ public final class AudioByteStream {
         Objects.requireNonNull(frame, "frame");
         if (frame.sampleRate() != sampleRate || frame.numChannels() != numChannels) {
             throw new IllegalArgumentException("AudioFrame geometry does not match this stream");
+        }
+        int frameBytes = Math.multiplyExact(frame.samplesPerChannel(), bytesPerSampleFrame);
+        if (bufferedBytes() == 0 && frameBytes == currentBytesPerFrame) {
+            advanceProgressive();
+            return List.of(frame);
         }
         return push(frame.pcmBytes());
     }
@@ -106,14 +104,14 @@ public final class AudioByteStream {
 
     /** Emits the buffered complete-sample tail, retaining any incomplete PCM16 sample frame. */
     public List<AudioFrame> flush() {
-        int completeBytes = bufferedBytes - bufferedBytes % bytesPerSampleFrame;
+        int available = bufferedBytes();
+        int completeBytes = available - available % bytesPerSampleFrame;
         if (completeBytes == 0) {
             return List.of();
         }
-        byte[] frameData = Arrays.copyOf(buffer, completeBytes);
-        int remaining = bufferedBytes - completeBytes;
-        System.arraycopy(buffer, completeBytes, buffer, 0, remaining);
-        bufferedBytes = remaining;
+        byte[] frameData = Arrays.copyOfRange(buffer, start, start + completeBytes);
+        start += completeBytes;
+        compactIfNeeded();
         return List.of(AudioFrame.fromPcm16(frameData, sampleRate, numChannels));
     }
 
@@ -124,18 +122,43 @@ public final class AudioByteStream {
 
     /** Drops all buffered bytes and restarts progressive sizing for a new audio burst. */
     public void clear() {
-        bufferedBytes = 0;
+        start = 0;
+        end = 0;
         resetProgressive();
     }
 
     /** Returns the number of complete and partial bytes currently waiting for more input. */
     public int bufferedBytes() {
-        return bufferedBytes;
+        return end - start;
     }
 
     /** Returns buffered duration in seconds, including a partial sample frame when present. */
     public double bufferedDurationSeconds() {
-        return bufferedBytes / (double) bytesPerSampleFrame / sampleRate;
+        return bufferedBytes() / (double) bytesPerSampleFrame / sampleRate;
+    }
+
+    private List<AudioFrame> sliceAvailable() {
+        if (bufferedBytes() < currentBytesPerFrame) {
+            return List.of();
+        }
+        List<AudioFrame> frames = new ArrayList<>(
+                Math.max(1, bufferedBytes() / currentBytesPerFrame));
+        while (bufferedBytes() >= currentBytesPerFrame) {
+            byte[] frameData =
+                    Arrays.copyOfRange(buffer, start, start + currentBytesPerFrame);
+            start += currentBytesPerFrame;
+            frames.add(AudioFrame.fromPcm16(frameData, sampleRate, numChannels));
+            advanceProgressive();
+        }
+        compactIfNeeded();
+        return frames;
+    }
+
+    private void advanceProgressive() {
+        if (currentBytesPerFrame < targetBytesPerFrame) {
+            currentBytesPerFrame = (int) Math.min(
+                    targetBytesPerFrame, (long) currentBytesPerFrame * 2);
+        }
     }
 
     private static int defaultSamplesPerChannel(int sampleRate) {
@@ -145,14 +168,38 @@ public final class AudioByteStream {
         return Math.max(1, sampleRate / 10);
     }
 
-    /** Grows the private buffer geometrically so arbitrary network chunks remain accepted. */
+    /** Grows the private buffer geometrically and compacts consumed prefixes before growth. */
     private void append(byte[] data) {
-        int required = Math.addExact(bufferedBytes, data.length);
-        if (required > buffer.length) {
-            int grown = Math.max(required, Math.multiplyExact(buffer.length, 2));
-            buffer = Arrays.copyOf(buffer, grown);
+        int buffered = bufferedBytes();
+        if (end + data.length > buffer.length) {
+            if (start > 0) {
+                System.arraycopy(buffer, start, buffer, 0, buffered);
+                start = 0;
+                end = buffered;
+            }
+            if (buffered + data.length > buffer.length) {
+                int grown = Math.max(
+                        Math.addExact(buffered, data.length),
+                        Math.multiplyExact(buffer.length, 2));
+                buffer = Arrays.copyOf(buffer, grown);
+            }
         }
-        System.arraycopy(data, 0, buffer, bufferedBytes, data.length);
-        bufferedBytes = required;
+        System.arraycopy(data, 0, buffer, end, data.length);
+        end += data.length;
+    }
+
+    /** Reclaims consumed prefix space once it reaches half the buffer, keeping copies amortized O(N). */
+    private void compactIfNeeded() {
+        int buffered = end - start;
+        if (buffered == 0) {
+            start = 0;
+            end = 0;
+            return;
+        }
+        if (start >= buffer.length / 2) {
+            System.arraycopy(buffer, start, buffer, 0, buffered);
+            start = 0;
+            end = buffered;
+        }
     }
 }

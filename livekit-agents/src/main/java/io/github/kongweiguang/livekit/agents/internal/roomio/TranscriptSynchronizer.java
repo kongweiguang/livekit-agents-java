@@ -7,14 +7,18 @@ import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Maps a deterministic audio playhead to captions and the committed prefix of one speech segment.
- * Timed text annotates append-only generated text; {@link #lock} makes stale clocks monotonic.
- * {@link TextOutput#flush()} is the single terminal caption boundary for each segment.
+ * Timed text annotates append-only generated text through a whitespace-normalized mapping so
+ * tokenizer whitespace collapse cannot freeze releases; {@link #lock} makes clocks monotonic.
+ * {@link TextOutput#flush()} is the single terminal caption boundary for each segment, and output
+ * callbacks are dispatched only after {@link #lock} has been released.
  */
 public final class TranscriptSynchronizer {
     /* Ninths of a Latin character give an exact 14:4.5 Latin/CJK speaking-rate ratio. */
@@ -23,6 +27,8 @@ public final class TranscriptSynchronizer {
     private static final double STREAMING_UNITS_PER_SECOND = 14.0 * LATIN_UNITS;
 
     private final ReentrantLock lock = new ReentrantLock();
+    private final ReentrantLock dispatchLock = new ReentrantLock();
+    private final ConcurrentLinkedQueue<OutputAction> outbound = new ConcurrentLinkedQueue<>();
     private final TranscriptOutputTail outputTail;
     private final StringBuilder generatedText = new StringBuilder();
     private final List<TimedSpan> timedSpans = new ArrayList<>();
@@ -55,6 +61,7 @@ public final class TranscriptSynchronizer {
             if (segmentActive && !finished) {
                 throw new IllegalStateException("The current segment has not finished");
             }
+            outputTail.reset();
             generatedText.setLength(0);
             timedSpans.clear();
             playhead = Duration.ZERO;
@@ -72,7 +79,7 @@ public final class TranscriptSynchronizer {
         }
     }
 
-    /** Appends text and resolves waiting annotations; an unmatched annotation blocks later ones. */
+    /** Appends text and resolves waiting annotations; an unmatched annotation paces by duration. */
     public void pushText(String text) {
         lock.lock();
         try {
@@ -90,6 +97,7 @@ public final class TranscriptSynchronizer {
         } finally {
             lock.unlock();
         }
+        dispatchOutbound();
     }
 
     /** Annotates current or future pushed text; offsets are relative to this speech segment. */
@@ -106,6 +114,7 @@ public final class TranscriptSynchronizer {
         } finally {
             lock.unlock();
         }
+        dispatchOutbound();
     }
 
     /** Adds one synthesized audio chunk's duration to the fallback timeline. */
@@ -124,6 +133,7 @@ public final class TranscriptSynchronizer {
         } finally {
             lock.unlock();
         }
+        dispatchOutbound();
     }
 
     /** Converts per-channel PCM samples exactly, then reuses the serialized audio-duration path. */
@@ -148,10 +158,12 @@ public final class TranscriptSynchronizer {
             }
             ensureActiveLocked();
             textEnded = true;
+            mapPendingTimedSpansLocked();
             releaseLocked(playhead);
         } finally {
             lock.unlock();
         }
+        dispatchOutbound();
     }
 
     /** Ends audio, switching fallback pacing from streaming rates to the synthesized-duration ratio. */
@@ -169,6 +181,7 @@ public final class TranscriptSynchronizer {
         } finally {
             lock.unlock();
         }
+        dispatchOutbound();
     }
 
     /** Releases the newly visible suffix; stale positions collapse onto the highest playhead. */
@@ -188,14 +201,15 @@ public final class TranscriptSynchronizer {
         } finally {
             lock.unlock();
         }
+        dispatchOutbound();
     }
 
     /**
      * Returns the exact caption/commit prefix. Normal completion flushes all text; interruption
-     * clamps the due prefix to prior emissions. Zero interruption without emissions emits nothing.
-     * Repeated calls return the original result without duplicating output.
+     * clamps the due prefix to prior emissions. Empty segments emit no transcript operation.
      */
     public SynchronizationResult finish(Duration finalPlayedPosition, boolean interrupted) {
+        SynchronizationResult finishedResult;
         lock.lock();
         try {
             if (finished) {
@@ -204,13 +218,17 @@ public final class TranscriptSynchronizer {
             ensureActiveLocked();
             Objects.requireNonNull(finalPlayedPosition, "finalPlayedPosition");
             requireNonNegative(finalPlayedPosition, "finalPlayedPosition");
-            if (interrupted
-                    && emittedLength == 0
-                    && safePrefixLengthLocked(targetLengthLocked(finalPlayedPosition)) == 0) {
-                /* No audible prefix means no caption finalization and no empty history item. */
+            if (generatedText.isEmpty()
+                    || interrupted
+                            && emittedLength == 0
+                            && safePrefixLengthLocked(targetLengthLocked(
+                                    finalPlayedPosition)) == 0) {
                 SynchronizationResult emptyResult =
-                        new SynchronizationResult("", true, finalPlayedPosition);
+                        new SynchronizationResult("", interrupted, finalPlayedPosition);
                 result = emptyResult;
+                if (finalPlayedPosition.compareTo(playhead) > 0) {
+                    playhead = finalPlayedPosition;
+                }
                 finished = true;
                 return emptyResult;
             }
@@ -224,20 +242,22 @@ public final class TranscriptSynchronizer {
             if (finalPlayedPosition.compareTo(playhead) > 0) {
                 playhead = finalPlayedPosition;
             }
-            SynchronizationResult finishedResult =
+            finishedResult =
                     new SynchronizationResult(committedText, interrupted, finalPlayedPosition);
             result = finishedResult;
-            /* Fence re-entrant producers before calling external output code. */
+            /* Fence re-entrant producers before dispatching outbound output actions. */
             finished = true;
             if (!delta.isEmpty()) {
-                sendLocked(delta, false);
+                enqueueOutputLocked(delta, false);
             }
-            sendLocked("", true);
-            return finishedResult;
+            enqueueOutputLocked("", true);
         } finally {
             lock.unlock();
         }
+        dispatchOutbound();
+        return finishedResult;
     }
+
     /** Emits at most the suffix between the old and new monotonic prefix lengths. */
     private void releaseLocked(Duration position) {
         int requestedLength = targetLengthLocked(position);
@@ -248,8 +268,9 @@ public final class TranscriptSynchronizer {
         String delta = generatedText.substring(emittedLength, targetLength);
         /* Update first so re-entrant output callbacks cannot emit the same delta twice. */
         emittedLength = targetLength;
-        sendLocked(delta, false);
+        enqueueOutputLocked(delta, false);
     }
+
     /** Holds back trailing high surrogates and cuts between a pair until the low surrogate arrives. */
     private int safePrefixLengthLocked(int requestedLength) {
         int length = Math.min(requestedLength, generatedText.length());
@@ -261,6 +282,7 @@ public final class TranscriptSynchronizer {
         }
         return length;
     }
+
     /** Chooses provider annotations whenever present, otherwise conservative duration/rate pacing. */
     private int targetLengthLocked(Duration position) {
         if (position.isZero() || generatedText.isEmpty()) {
@@ -270,12 +292,22 @@ public final class TranscriptSynchronizer {
                 ? fallbackTargetLocked(position)
                 : timedTargetLocked(position);
     }
-    /** Releases complete annotated ranges and interpolates only the active sentence/word range. */
+
+    /**
+     * Releases mapped annotated ranges and interpolates only the active range. Any unmapped or
+     * skipped span falls back to duration/rate pacing so malformed provider annotations never
+     * freeze captions at zero.
+     */
     private int timedTargetLocked(Duration position) {
         int target = 0;
+        boolean useFallback = false;
         for (TimedSpan span : timedSpans) {
+            if (span.skipped) {
+                useFallback = true;
+                continue;
+            }
             if (!span.mapped()) {
-                /* Never jump over an annotation whose generated-text range is still unknown. */
+                useFallback = true;
                 break;
             }
             Tts.TimedText timing = span.timing;
@@ -286,12 +318,16 @@ public final class TranscriptSynchronizer {
                         / seconds(timing.endTime().minus(timing.startTime()));
                 int localLength = interpolatedPrefix(timing.text(), fraction);
                 if (localLength > 0) {
-                    target = Math.max(target, span.start + localLength);
+                    target = Math.max(target, span.generatedOffsetForPrefix(localLength));
                 }
             }
         }
+        if (useFallback) {
+            target = Math.max(target, fallbackTargetLocked(position));
+        }
         return Math.min(target, generatedText.length());
     }
+
     /** Uses duration ratio after audio ends and speaking-rate budgeting while audio streams. */
     private int fallbackTargetLocked(Duration position) {
         if (audioEnded) {
@@ -309,6 +345,7 @@ public final class TranscriptSynchronizer {
         double budgetUnits = seconds(position) * STREAMING_UNITS_PER_SECOND;
         return snapToBoundary(generatedText, prefixForUnits(generatedText, budgetUnits));
     }
+
     /** Interpolates by spoken code-point weight, then moves Latin cuts back to a clean boundary. */
     private static int interpolatedPrefix(String text, double fraction) {
         if (fraction <= 0.0 || text.isEmpty()) {
@@ -320,6 +357,7 @@ public final class TranscriptSynchronizer {
         int prefix = prefixForUnits(text, spokenUnits(text) * fraction);
         return snapToBoundary(text, prefix);
     }
+
     /** Takes only whole code points whose cumulative speaking cost fits the supplied budget. */
     private static int prefixForUnits(CharSequence text, double budgetUnits) {
         int index = 0;
@@ -335,6 +373,7 @@ public final class TranscriptSynchronizer {
         }
         return index;
     }
+
     /** Moves cuts out of Latin words and surrogate pairs while preserving CJK/emoji code points. */
     private static int snapToBoundary(CharSequence text, int requestedIndex) {
         int index = Math.max(0, Math.min(requestedIndex, text.length()));
@@ -349,6 +388,7 @@ public final class TranscriptSynchronizer {
         }
         return index;
     }
+
     /** Defines stable cut points without treating supplementary characters as two independent chars. */
     private static boolean isCleanBoundary(CharSequence text, int index) {
         if (index <= 0 || index >= text.length()) {
@@ -371,51 +411,201 @@ public final class TranscriptSynchronizer {
         }
         return !isWordCodePoint(previous) || !isWordCodePoint(next);
     }
-    /** Resolves only the unmapped suffix; earlier matches remain stable because text is append-only. */
+
+    /**
+     * Resolves only the unmapped suffix against a whitespace-normalized haystack, preserving
+     * exact generated offsets and prefix interpolation maps. Once text has ended, spans that still
+     * do not match are skipped so later spans can map and fallback pacing can advance.
+     */
     private void mapPendingTimedSpansLocked() {
+        if (nextUnmappedSpan >= timedSpans.size()) {
+            return;
+        }
+        NormalizedText haystack = normalizeText(generatedText);
         while (nextUnmappedSpan < timedSpans.size()) {
             TimedSpan span = timedSpans.get(nextUnmappedSpan);
-            int start = generatedText.indexOf(span.timing.text(), mappingCursor);
-            if (start < 0) {
+            String needle = normalizeWhitespace(span.timing.text());
+            if (needle.isEmpty()) {
+                span.start = mappingCursor;
+                span.end = mappingCursor;
+                span.timingToGenerated = new int[] {mappingCursor};
+                nextUnmappedSpan++;
+                continue;
+            }
+            int searchFrom = normalizedIndexAtOrAfter(haystack, mappingCursor);
+            int match = haystack.text.indexOf(needle, searchFrom);
+            if (match < 0) {
+                if (textEnded) {
+                    span.skipped = true;
+                    nextUnmappedSpan++;
+                    continue;
+                }
                 return;
             }
+            int start = haystack.starts[match];
+            int matchEndNormalized = match + needle.length();
+            int end = haystack.ends[matchEndNormalized - 1];
             span.start = start;
-            span.end = start + span.timing.text().length();
-            mappingCursor = span.end;
+            span.end = end;
+            span.timingToGenerated =
+                    buildTimingMapping(span.timing.text(), generatedText, start, end);
+            mappingCursor = end;
             nextUnmappedSpan++;
         }
     }
-    /** Sends one ordered caption operation through the shared asynchronous output tail. */
-    private void sendLocked(String text, boolean finalTranscript) {
-        outputTail.send(text, finalTranscript);
+
+    /** Collapses whitespace runs to one space while retaining original offsets per normalized char. */
+    private static NormalizedText normalizeText(CharSequence source) {
+        int length = source.length();
+        StringBuilder normalized = new StringBuilder(length);
+        int[] starts = new int[length];
+        int[] ends = new int[length];
+        int count = 0;
+        int index = 0;
+        while (index < length) {
+            char current = source.charAt(index);
+            if (Character.isWhitespace(current)) {
+                int runStart = index;
+                while (index < length && Character.isWhitespace(source.charAt(index))) {
+                    index++;
+                }
+                normalized.append(' ');
+                starts[count] = runStart;
+                ends[count] = index;
+                count++;
+            } else {
+                normalized.append(current);
+                starts[count] = index;
+                ends[count] = index + 1;
+                count++;
+                index++;
+            }
+        }
+        return new NormalizedText(
+                normalized.toString(),
+                Arrays.copyOf(starts, count),
+                Arrays.copyOf(ends, count));
+    }
+
+    /** Normalizes span timing text with the same whitespace-collapse rule as the haystack. */
+    private static String normalizeWhitespace(CharSequence text) {
+        StringBuilder normalized = new StringBuilder(text.length());
+        boolean inWhitespace = false;
+        for (int index = 0; index < text.length(); index++) {
+            char current = text.charAt(index);
+            if (Character.isWhitespace(current)) {
+                if (!inWhitespace) {
+                    normalized.append(' ');
+                    inWhitespace = true;
+                }
+            } else {
+                normalized.append(current);
+                inWhitespace = false;
+            }
+        }
+        return normalized.toString();
+    }
+
+    /** Maps an original generated-text cursor to the first normalized character ending past it. */
+    private static int normalizedIndexAtOrAfter(NormalizedText text, int originalOffset) {
+        int low = 0;
+        int high = text.ends.length;
+        while (low < high) {
+            int middle = (low + high) >>> 1;
+            if (text.ends[middle] <= originalOffset) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        return low;
+    }
+
+    /** Builds timing-text prefix -> generated-text offset map across any whitespace run widths. */
+    private static int[] buildTimingMapping(
+            String timingText, CharSequence generatedText, int start, int end) {
+        int[] mapping = new int[timingText.length() + 1];
+        mapping[0] = start;
+        int timingIndex = 0;
+        int generatedIndex = start;
+        while (timingIndex < timingText.length()) {
+            char current = timingText.charAt(timingIndex);
+            if (Character.isWhitespace(current)) {
+                int timingEnd = timingIndex;
+                while (timingEnd < timingText.length()
+                        && Character.isWhitespace(timingText.charAt(timingEnd))) {
+                    timingEnd++;
+                }
+                int generatedEnd = generatedIndex;
+                while (generatedEnd < end
+                        && Character.isWhitespace(generatedText.charAt(generatedEnd))) {
+                    generatedEnd++;
+                }
+                for (int prefix = timingIndex + 1; prefix <= timingEnd; prefix++) {
+                    mapping[prefix] = generatedEnd;
+                }
+                timingIndex = timingEnd;
+                generatedIndex = generatedEnd;
+            } else {
+                timingIndex++;
+                generatedIndex++;
+                mapping[timingIndex] = Math.min(generatedIndex, end);
+            }
+        }
+        mapping[mapping.length - 1] = end;
+        return mapping;
+    }
+
+    /** Queues one ordered caption operation for lock-free dispatch. */
+    private void enqueueOutputLocked(String text, boolean finalTranscript) {
+        outbound.add(new OutputAction(text, finalTranscript));
+    }
+
+    /** Dispatches queued caption actions in FIFO order without holding the synchronizer lock. */
+    private void dispatchOutbound() {
+        dispatchLock.lock();
+        try {
+            OutputAction action;
+            while ((action = outbound.poll()) != null) {
+                outputTail.send(action.text, action.finalTranscript);
+            }
+        } finally {
+            dispatchLock.unlock();
+        }
     }
 
     /** Waits for every accepted caption write and the terminal flush before history commit. */
     public void awaitOutput() {
+        dispatchOutbound();
         outputTail.await();
     }
+
     /** Rejects use before the first beginSegment while allowing all late calls after finish. */
     private void ensureActiveLocked() {
         if (!segmentActive) {
             throw new IllegalStateException("No active segment; call beginSegment() first");
         }
     }
+
     /** Prevents audio chunks from being appended after the duration timeline was declared complete. */
     private void ensureAudioInputOpenLocked() {
         if (audioEnded) {
             throw new IllegalStateException("Audio input has ended");
         }
     }
+
     /** Converts a non-negative duration to seconds without Duration.toNanos() overflow. */
     private static double seconds(Duration duration) {
         return duration.getSeconds() + duration.getNano() / 1_000_000_000.0;
     }
+
     /** Validates the external time contract at the API boundary. */
     private static void requireNonNegative(Duration duration, String name) {
         if (duration.isNegative()) {
             throw new IllegalArgumentException(name + " must not be negative");
         }
     }
+
     /** Sums integer speaking weights so ratio calculations never depend on UTF-16 code-unit counts. */
     private static long spokenUnits(CharSequence text) {
         long units = 0;
@@ -426,10 +616,12 @@ public final class TranscriptSynchronizer {
         }
         return units;
     }
+
     /** Gives CJK code points the exact relative cost implied by 14 Latin versus 4.5 CJK chars/sec. */
     private static long unitsFor(int codePoint) {
         return isCjk(codePoint) ? CJK_UNITS : LATIN_UNITS;
     }
+
     /** Recognizes CJK scripts and their common punctuation without classifying emoji as CJK. */
     private static boolean isCjk(int codePoint) {
         Character.UnicodeScript script = Character.UnicodeScript.of(codePoint);
@@ -444,11 +636,13 @@ public final class TranscriptSynchronizer {
                 || codePoint >= 0xFF3B && codePoint <= 0xFF40
                 || codePoint >= 0xFF5B && codePoint <= 0xFF65;
     }
+
     /** Keeps apostrophes inside words while treating other punctuation as a preferred cut point. */
     private static boolean isWordCodePoint(int codePoint) {
         return !isCjk(codePoint)
                 && (Character.isLetterOrDigit(codePoint) || codePoint == '\'' || codePoint == 0x2019);
     }
+
     /** Identifies Unicode punctuation for deterministic word-boundary snapping. */
     private static boolean isPunctuation(int codePoint) {
         return switch (Character.getType(codePoint)) {
@@ -462,6 +656,7 @@ public final class TranscriptSynchronizer {
             default -> false;
         };
     }
+
     /** The exact caption/commit prefix and the caller-supplied terminal playhead position. */
     public record SynchronizationResult(String committedText, boolean interrupted, Duration playedPosition) {
         public SynchronizationResult {
@@ -470,16 +665,36 @@ public final class TranscriptSynchronizer {
             requireNonNegative(playedPosition, "playedPosition");
         }
     }
-    /** A provider interval and its resolved half-open range in the append-only generated text. */
+
+    /** A provider interval and its resolved half-open range in append-only generated text. */
     private static final class TimedSpan {
         private final Tts.TimedText timing;
         private int start = -1;
         private int end = -1;
+        private int[] timingToGenerated;
+        private boolean skipped;
+
         private TimedSpan(Tts.TimedText timing) {
             this.timing = timing;
         }
+
         private boolean mapped() {
             return start >= 0;
         }
+
+        private int generatedOffsetForPrefix(int timingPrefixLength) {
+            if (timingToGenerated == null) {
+                return Math.min(end, start + timingPrefixLength);
+            }
+            int index = Math.max(0, Math.min(
+                    timingPrefixLength, timingToGenerated.length - 1));
+            return timingToGenerated[index];
+        }
+    }
+
+    private record NormalizedText(String text, int[] starts, int[] ends) {
+    }
+
+    private record OutputAction(String text, boolean finalTranscript) {
     }
 }

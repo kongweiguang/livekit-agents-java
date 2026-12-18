@@ -3,34 +3,28 @@
  */
 package io.github.kongweiguang.livekit.agents.internal.roomio;
 
-import io.github.kongweiguang.livekit.agents.internal.roomio.AudioOutputTypes.PlayoutWait;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
-/** Generation-scoped playout waiters and the owner-confined cleared-cursor queue. */
+/** Owner-confined playout waiters and the deferred cleared-cursor queue. */
 final class PlayoutWaitTracker {
-    private final Set<PlayoutWait> waiters = ConcurrentHashMap.newKeySet();
+    private final List<PlayoutWait> waiters = new ArrayList<>();
     private final List<ClearedPlayout> cleared = new ArrayList<>();
 
-    PlayoutWait create(long generation, CompletableFuture<Void> barrier) {
-        PlayoutWait waiter = new PlayoutWait(generation, barrier);
+    /** Registers a waiter; callers must be on the single audio owner thread. */
+    PlayoutWait create(long generation, CompletableFuture<PlaybackFinishedEvent> future) {
+        PlayoutWait waiter = new PlayoutWait(generation, future);
         waiters.add(waiter);
         return waiter;
     }
 
-    Set<PlayoutWait> snapshot() {
-        return Set.copyOf(waiters);
-    }
-
     /** Snapshots every old waiter before its generation's native queue is cleared. */
     void deferCleared(long oldGeneration, long submittedSamples, long playedSamples) {
-        for (PlayoutWait waiter : snapshot()) {
+        for (PlayoutWait waiter : List.copyOf(waiters)) {
             if (waiter.requestedGeneration <= oldGeneration) {
                 waiter.clearPending = true;
                 waiter.targetSamples = Math.max(waiter.targetSamples, submittedSamples);
@@ -41,14 +35,16 @@ final class PlayoutWaitTracker {
     }
 
     void complete(PlayoutWait waiter, PlaybackFinishedEvent event) {
-        if (waiter.done.compareAndSet(false, true)) {
+        if (!waiter.done) {
+            waiter.done = true;
             waiters.remove(waiter);
             waiter.future.complete(event);
         }
     }
 
     void completeExceptionally(PlayoutWait waiter, Throwable failure) {
-        if (waiter.done.compareAndSet(false, true)) {
+        if (!waiter.done) {
+            waiter.done = true;
             waiters.remove(waiter);
             waiter.future.completeExceptionally(failure);
         }
@@ -70,24 +66,27 @@ final class PlayoutWaitTracker {
     }
 
     void failAll(Throwable failure) {
-        for (PlayoutWait waiter : snapshot()) {
+        for (PlayoutWait waiter : List.copyOf(waiters)) {
             completeExceptionally(waiter, failure);
         }
         waiters.clear();
         cleared.clear();
     }
 
-    void clearCleared() {
-        cleared.clear();
+    /** One generation-scoped playout waiter mutated only by the output owner. */
+    static final class PlayoutWait {
+        final long requestedGeneration;
+        final CompletableFuture<PlaybackFinishedEvent> future;
+        boolean done;
+        boolean clearPending;
+        long targetSamples;
+
+        PlayoutWait(long requestedGeneration, CompletableFuture<PlaybackFinishedEvent> future) {
+            this.requestedGeneration = requestedGeneration;
+            this.future = future;
+        }
     }
 
-    private static final class ClearedPlayout {
-        private final PlayoutWait waiter;
-        private final long playedSamples;
-
-        private ClearedPlayout(PlayoutWait waiter, long playedSamples) {
-            this.waiter = waiter;
-            this.playedSamples = playedSamples;
-        }
+    private record ClearedPlayout(PlayoutWait waiter, long playedSamples) {
     }
 }

@@ -13,19 +13,19 @@ import io.github.kongweiguang.livekit.agents.internal.roomio.LiveKitWire;
 import io.github.kongweiguang.livekit.agents.internal.roomio.ParticipantAudioInput;
 import io.github.kongweiguang.livekit.agents.internal.roomio.ParticipantAudioOutput;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.AudioSourcePort;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.AudioStreamConfig;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.AudioStreamPort;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.ParticipantInfo;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.PublicationPort;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.ResamplerPort;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.RoomTransport;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.TextReaderPort;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.TextStreamConfig;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.TextStreamHandler;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.TextWriterPort;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.TrackInfo;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.TrackListener;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.AudioSourcePort;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.AudioStreamConfig;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.AudioStreamPort;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.ParticipantInfo;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.PublicationPort;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.ResamplerPort;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.TextReaderPort;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.TextStreamConfig;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.TextStreamHandler;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.TextWriterPort;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.TrackInfo;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.TrackListener;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
@@ -207,7 +207,9 @@ class RoomIoTest {
 
         transport.emitChat("other", "ignore");
         assertThat(hooks.replies).isEmpty();
+        CountDownLatch reply = hooks.expectReplies(1);
         transport.emitChat("user", "hello agent");
+        assertThat(reply.await(1, TimeUnit.SECONDS)).isTrue();
         assertThat(hooks.replies).containsExactly("hello agent");
         roomIO.close();
         assertThat(transport.handlers).doesNotContainKey(LiveKitWire.TOPIC_CHAT);
@@ -223,8 +225,10 @@ class RoomIoTest {
         RoomIO roomIO = new RoomIO(transport, RoomOptions.defaults(), hooks);
         hooks.closeAction = roomIO::close;
         startReady(roomIO);
+        CountDownLatch closed = hooks.expectClose(1);
 
         transport.emitParticipantDisconnected(user);
+        assertThat(closed.await(1, TimeUnit.SECONDS)).isTrue();
 
         assertThat(hooks.closeCalls).hasValue(1);
         assertThat(transport.roomClosed).isFalse();
@@ -250,10 +254,12 @@ class RoomIoTest {
 
         first.close();
         secondHooks.emit(new SessionEvent.AgentStateChanged(AgentState.THINKING));
+        CountDownLatch reply = secondHooks.expectReplies(1);
         secondTransport.emitChat("user", "still alive");
 
         assertThat(secondTransport.attributes).contains(
                 Map.of(LiveKitWire.ATTRIBUTE_AGENT_STATE, "thinking"));
+        assertThat(reply.await(1, TimeUnit.SECONDS)).isTrue();
         assertThat(secondHooks.replies).containsExactly("still alive");
         assertThat(secondTransport.roomClosed).isFalse();
         second.close();
@@ -383,6 +389,216 @@ class RoomIoTest {
         roomIO.close();
     }
 
+    @Test
+    void syncTranscriptionOptionControlsPlayheadReporting() {
+        RoomIO disabled = new RoomIO(
+                new FakeTransport(),
+                RoomOptions.builder().syncTranscription(false).build(),
+                new FakeHooks());
+        RoomIO enabled = new RoomIO(
+                new FakeTransport(), RoomOptions.defaults(), new FakeHooks());
+        assertThat(disabled.audioOutput().supportsPlayheadReporting()).isFalse();
+        assertThat(enabled.audioOutput().supportsPlayheadReporting()).isTrue();
+        disabled.close();
+        enabled.close();
+    }
+
+    @Test
+    void concurrentAgentStateUpdatesSerializeAttributeRpcCalls() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        FakeHooks hooks = new FakeHooks();
+        RoomOptions options = RoomOptions.builder()
+                .textInputEnabled(false)
+                .transcriptionEnabled(false)
+                .build();
+        RoomIO roomIO = new RoomIO(transport, options, hooks);
+        startReady(roomIO);
+        assertThat(transport.attributeCallQueue.poll(1, TimeUnit.SECONDS))
+                .containsEntry(LiveKitWire.ATTRIBUTE_AGENT_STATE, "listening");
+
+        CompletableFuture<Void> firstRpc = new CompletableFuture<>();
+        transport.attributeResults.add(firstRpc);
+        hooks.emit(new SessionEvent.AgentStateChanged(AgentState.SPEAKING));
+        assertThat(transport.attributeCallQueue.poll(1, TimeUnit.SECONDS))
+                .containsEntry(LiveKitWire.ATTRIBUTE_AGENT_STATE, "speaking");
+
+        hooks.emit(new SessionEvent.AgentStateChanged(AgentState.THINKING));
+        assertThat(transport.attributes).hasSize(2);
+        firstRpc.complete(null);
+
+        assertThat(transport.attributeCallQueue.poll(1, TimeUnit.SECONDS))
+                .containsEntry(LiveKitWire.ATTRIBUTE_AGENT_STATE, "thinking");
+        assertThat(transport.attributes).containsExactly(
+                Map.of(LiveKitWire.ATTRIBUTE_AGENT_STATE, "listening"),
+                Map.of(LiveKitWire.ATTRIBUTE_AGENT_STATE, "speaking"),
+                Map.of(LiveKitWire.ATTRIBUTE_AGENT_STATE, "thinking"));
+        roomIO.close();
+    }
+
+    @Test
+    void chatEnforcesParticipantKindsWhenNoParticipantIsLinked() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.participants.add(participant("agent-bot", ParticipantKind.AGENT));
+        transport.participants.add(participant("egress", ParticipantKind.EGRESS));
+        FakeHooks hooks = new FakeHooks();
+        RoomOptions options = RoomOptions.builder()
+                .transcriptionEnabled(false)
+                .closeOnDisconnect(false)
+                .build();
+        RoomIO roomIO = new RoomIO(transport, options, hooks);
+        startReady(roomIO);
+        assertThat(roomIO.linkedParticipant()).isEmpty();
+
+        transport.emitChat("agent-bot", "ignore");
+        transport.emitChat("egress", "ignore");
+
+        assertThat(hooks.replies).isEmpty();
+        assertThat(transport.createdReaders).hasSize(2)
+                .allMatch(reader -> reader.closed);
+        roomIO.close();
+    }
+
+    @Test
+    void chatCloseReleasesPendingReaderWithoutLeak() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.participants.add(participant("user", ParticipantKind.STANDARD));
+        FakeHooks hooks = new FakeHooks();
+        RoomOptions options = RoomOptions.builder()
+                .transcriptionEnabled(false)
+                .closeOnDisconnect(false)
+                .build();
+        RoomIO roomIO = new RoomIO(transport, options, hooks);
+        startReady(roomIO);
+        CompletableFuture<String> pending = new CompletableFuture<>();
+        transport.chatReadResult = pending;
+        transport.emitChat("user", "pending");
+        assertThat(transport.createdReaders).hasSize(1);
+        assertThat(transport.createdReaders.get(0).closed).isFalse();
+
+        roomIO.close();
+        assertThat(transport.createdReaders.get(0).closed).isTrue();
+        pending.complete("late");
+        assertThat(hooks.replies).isEmpty();
+    }
+
+    @Test
+    void rtcDisconnectCallbackDoesNotBlockOnSessionClose() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        ParticipantInfo user = participant("user", ParticipantKind.STANDARD);
+        transport.participants.add(user);
+        FakeHooks hooks = new FakeHooks();
+        RoomIO roomIO = new RoomIO(transport, RoomOptions.defaults(), hooks);
+        startReady(roomIO);
+        CountDownLatch closeEntered = new CountDownLatch(1);
+        CountDownLatch releaseClose = new CountDownLatch(1);
+        CountDownLatch closedLatch = hooks.expectClose(1);
+        hooks.closeAction = () -> {
+            closeEntered.countDown();
+            awaitLatch(releaseClose);
+        };
+
+        assertTimeoutPreemptively(Duration.ofSeconds(1),
+                () -> transport.emitParticipantDisconnected(user));
+        assertThat(closeEntered.await(1, TimeUnit.SECONDS)).isTrue();
+        releaseClose.countDown();
+        assertThat(closedLatch.await(1, TimeUnit.SECONDS)).isTrue();
+        roomIO.close();
+    }
+
+    @Test
+    void rtcChatCallbackDoesNotBlockOnReplyGeneration() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.participants.add(participant("user", ParticipantKind.STANDARD));
+        FakeHooks hooks = new FakeHooks();
+        RoomOptions options = RoomOptions.builder()
+                .transcriptionEnabled(false)
+                .closeOnDisconnect(false)
+                .build();
+        RoomIO roomIO = new RoomIO(transport, options, hooks);
+        startReady(roomIO);
+        CountDownLatch replyEntered = new CountDownLatch(1);
+        CountDownLatch releaseReply = new CountDownLatch(1);
+        CountDownLatch replyLatch = hooks.expectReplies(1);
+        hooks.replyAction = text -> {
+            replyEntered.countDown();
+            awaitLatch(releaseReply);
+        };
+
+        assertTimeoutPreemptively(Duration.ofSeconds(1),
+                () -> transport.emitChat("user", "blocking reply"));
+        assertThat(replyEntered.await(1, TimeUnit.SECONDS)).isTrue();
+        releaseReply.countDown();
+        assertThat(replyLatch.await(1, TimeUnit.SECONDS)).isTrue();
+        roomIO.close();
+    }
+
+    @Test
+    void localIdentityRefreshesAfterConstruction() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.localIdentity = "";
+        RoomIO roomIO = new RoomIO(transport, RoomOptions.defaults(), new FakeHooks());
+        transport.localIdentity = "late-agent";
+        startReady(roomIO);
+
+        roomIO.textOutput().sendText("hello").get(1, TimeUnit.SECONDS);
+
+        assertThat(transport.textConfigs).hasSize(1);
+        assertThat(transport.textConfigs.get(0).senderIdentity()).isEqualTo("late-agent");
+        roomIO.close();
+    }
+
+    @Test
+    void userTranscriptionClearsSenderAndTrackOnUnlink() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        ParticipantInfo user = participant("user", ParticipantKind.STANDARD);
+        transport.participants.add(user);
+        FakeHooks hooks = new FakeHooks();
+        RoomIO roomIO = new RoomIO(transport, RoomOptions.defaults(), hooks);
+        startReady(roomIO);
+        TrackInfo track = track("mic-1", "user");
+        transport.emitTrackSubscribed(track,
+                participant("user", ParticipantKind.STANDARD, track));
+
+        hooks.emit(new SessionEvent.UserInputTranscribed("first", true));
+        assertThat(transport.sentTexts).containsExactly("first");
+        TextStreamConfig firstConfig = transport.sentTextConfigs.get(0);
+        assertThat(firstConfig.senderIdentity()).isEqualTo("user");
+        assertThat(firstConfig.attributes())
+                .containsEntry(LiveKitWire.ATTRIBUTE_TRANSCRIPTION_TRACK_ID, "mic-1");
+
+        transport.emitParticipantDisconnected(user);
+        hooks.emit(new SessionEvent.UserInputTranscribed("second", true));
+        TextStreamConfig secondConfig = transport.sentTextConfigs.get(1);
+        assertThat(secondConfig.senderIdentity()).isNull();
+        assertThat(secondConfig.attributes())
+                .doesNotContainKey(LiveKitWire.ATTRIBUTE_TRANSCRIPTION_TRACK_ID);
+        roomIO.close();
+    }
+
+    @Test
+    void explicitParticipantIdentityOverridesKindFilter() {
+        FakeTransport transport = new FakeTransport();
+        transport.participants.add(participant("agent-bot", ParticipantKind.AGENT));
+        ParticipantAudioInput input = new ParticipantAudioInput(
+                transport,
+                RoomOptions.builder().participantIdentity("agent-bot").build());
+        input.start();
+        assertThat(input.linkedParticipant()).isPresent();
+        assertThat(input.linkedParticipant().orElseThrow().identity()).isEqualTo("agent-bot");
+        input.close();
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            if (!latch.await(2, TimeUnit.SECONDS)) {
+                throw new AssertionError("Timed out waiting for latch");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted while waiting for latch", interrupted);
+        }
+    }
+
     private static void startReady(RoomIO roomIO) throws Exception {
         roomIO.start().join();
         roomIO.audioOutput().subscribed().get(1, TimeUnit.SECONDS);
@@ -435,6 +651,20 @@ class RoomIoTest {
         private volatile AgentState state = AgentState.LISTENING;
         private volatile Runnable closeAction = () -> {
         };
+        private volatile Consumer<String> replyAction = text -> {
+        };
+        private volatile CountDownLatch replyLatch = new CountDownLatch(0);
+        private volatile CountDownLatch closeLatch = new CountDownLatch(0);
+
+        private CountDownLatch expectReplies(int count) {
+            replyLatch = new CountDownLatch(count);
+            return replyLatch;
+        }
+
+        private CountDownLatch expectClose(int count) {
+            closeLatch = new CountDownLatch(count);
+            return closeLatch;
+        }
 
         @Override
         public CancellationToken.Registration onEvent(Consumer<SessionEvent> listener) {
@@ -444,13 +674,19 @@ class RoomIoTest {
 
         @Override
         public void generateReply(String text) {
+            replyAction.accept(text);
             replies.add(text);
+            replyLatch.countDown();
         }
 
         @Override
         public void closeSession() {
             closeCalls.incrementAndGet();
-            closeAction.run();
+            try {
+                closeAction.run();
+            } finally {
+                closeLatch.countDown();
+            }
         }
 
         @Override
@@ -486,6 +722,15 @@ class RoomIoTest {
         private final List<TextStreamConfig> textConfigs = new CopyOnWriteArrayList<>();
         private final List<FakeTextWriter> textWriters = new CopyOnWriteArrayList<>();
         private final FakeSource source = new FakeSource();
+        private final Queue<CompletableFuture<Void>> attributeResults =
+                new ConcurrentLinkedQueue<>();
+        private final java.util.concurrent.BlockingQueue<Map<String, String>> attributeCallQueue =
+                new java.util.concurrent.LinkedBlockingQueue<>();
+        private final List<String> sentTexts = new CopyOnWriteArrayList<>();
+        private final List<TextStreamConfig> sentTextConfigs = new CopyOnWriteArrayList<>();
+        private final List<FakeReader> createdReaders = new CopyOnWriteArrayList<>();
+        private volatile String localIdentity = "agent";
+        private volatile CompletableFuture<String> chatReadResult;
         private volatile CompletableFuture<PublicationPort> publicationFuture;
         private volatile FakeResampler resampler;
         private volatile CompletableFuture<Void> subscription =
@@ -495,7 +740,7 @@ class RoomIoTest {
 
         @Override
         public String localIdentity() {
-            return "agent";
+            return localIdentity;
         }
 
         @Override
@@ -578,7 +823,18 @@ class RoomIoTest {
 
         @Override
         public CompletableFuture<Void> setAttributes(Map<String, String> updated) {
-            attributes.add(Map.copyOf(updated));
+            Map<String, String> snapshot = Map.copyOf(updated);
+            attributes.add(snapshot);
+            attributeCallQueue.add(snapshot);
+            CompletableFuture<Void> result = attributeResults.poll();
+            return result == null ? CompletableFuture.completedFuture(null) : result;
+        }
+
+        @Override
+        public CompletableFuture<Void> sendText(
+                String text, String topic, TextStreamConfig config) {
+            sentTexts.add(text);
+            sentTextConfigs.add(config);
             return CompletableFuture.completedFuture(null);
         }
 
@@ -612,8 +868,9 @@ class RoomIoTest {
         }
 
         private void emitChat(String identity, String text) {
-            handlers.get(LiveKitWire.TOPIC_CHAT).onTextStream(
-                    new FakeReader(text), identity);
+            FakeReader reader = new FakeReader(text, chatReadResult);
+            createdReaders.add(reader);
+            handlers.get(LiveKitWire.TOPIC_CHAT).onTextStream(reader, identity);
         }
     }
 
@@ -757,15 +1014,19 @@ class RoomIoTest {
 
     private static final class FakeReader implements TextReaderPort {
         private final String text;
+        private final CompletableFuture<String> pendingRead;
         private volatile boolean closed;
 
-        private FakeReader(String text) {
+        private FakeReader(String text, CompletableFuture<String> pendingRead) {
             this.text = text;
+            this.pendingRead = pendingRead;
         }
 
         @Override
         public CompletableFuture<String> readAll() {
-            return CompletableFuture.completedFuture(text);
+            return pendingRead != null
+                    ? pendingRead
+                    : CompletableFuture.completedFuture(text);
         }
 
         @Override

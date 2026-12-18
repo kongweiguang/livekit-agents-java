@@ -3,10 +3,10 @@
  */
 package io.github.kongweiguang.livekit.agents.internal.roomio;
 
+import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.TextStreamConfig;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.TextWriterPort;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.TextStreamConfig;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.TextWriterPort;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.RoomTransport;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -74,7 +74,8 @@ public final class TranscriptPublisher implements TextOutput {
 
     /**
      * Publishes mode-appropriate text: a delta in streaming mode, a whole snapshot in fallback
-     * mode. Finalization is fenced synchronously before any asynchronous native operation completes.
+     * mode. A new final transcription automatically rotates a finalized segment, while late
+     * non-final fragments stay suppressed until the next explicit segment.
      */
     @Override
     public CompletableFuture<Void> sendTranscription(String text, boolean finalTranscript) {
@@ -85,7 +86,10 @@ public final class TranscriptPublisher implements TextOutput {
                 return closedFuture();
             }
             if (currentSegment != null && currentSegment.finalized) {
-                return CompletableFuture.completedFuture(null);
+                if (!finalTranscript || text.isEmpty()) {
+                    return CompletableFuture.completedFuture(null);
+                }
+                currentSegment = null;
             }
             if (text.isEmpty()
                     && (currentSegment == null || !currentSegment.acceptedText)) {
@@ -203,13 +207,30 @@ public final class TranscriptPublisher implements TextOutput {
         String payload = text.isEmpty() ? segment.latestText : text;
         Segment acceptedSegment = segment;
         String acceptedPayload = payload;
-        CompletableFuture<Void> result = CompletableFuture.completedFuture(null);
+        CompletableFuture<Void> result;
         if (deltaStreaming) {
-            if (!text.isEmpty()) {
-                result = enqueueLocked(() -> writeDelta(acceptedSegment, text));
-            }
             if (finalTranscript) {
-                result = enqueueLocked(() -> closeDelta(acceptedSegment));
+                String delta = text;
+                result = enqueueLocked(() -> {
+                    CompletableFuture<Void> write = delta.isEmpty()
+                            ? CompletableFuture.completedFuture(null)
+                            : writeDelta(acceptedSegment, delta);
+                    return write.handle((ignored, writeFailure) -> writeFailure)
+                            .thenCompose(writeFailure -> closeDelta(acceptedSegment)
+                                    .handle((ignored, closeFailure) -> closeFailure)
+                                    .thenCompose(closeFailure -> {
+                                        Throwable failure = writeFailure != null
+                                                ? writeFailure : closeFailure;
+                                        return failure == null
+                                                ? CompletableFuture.completedFuture(null)
+                                                : CompletableFuture.failedFuture(
+                                                        Exceptions.unwrap(failure));
+                                    }));
+                });
+            } else if (!text.isEmpty()) {
+                result = enqueueLocked(() -> writeDelta(acceptedSegment, text));
+            } else {
+                result = CompletableFuture.completedFuture(null);
             }
         } else {
             result = enqueueLocked(() -> transport.sendText(
@@ -248,20 +269,46 @@ public final class TranscriptPublisher implements TextOutput {
     private CompletableFuture<Void> writeDelta(Segment segment, String delta) {
         TextWriterPort existing = segment.writer;
         if (existing != null) {
-            return existing.write(delta);
+            try {
+                return existing.write(delta);
+            } catch (Throwable failure) {
+                return CompletableFuture.failedFuture(failure);
+            }
         }
         try {
             return transport.streamText(
                     LiveKitWire.TOPIC_TRANSCRIPTION,
                     new TextStreamConfig(attributes(segment, false), segment.senderIdentity))
                     .thenCompose(opened -> {
-                        segment.writer = opened;
-                        openWriters.put(opened, segment);
-                        if (closed) {
-                            return opened.closeAsync("", attributes(segment, true));
+                        boolean closeNow;
+                        lock.lock();
+                        try {
+                            closeNow = closed;
+                            if (!closeNow) {
+                                segment.writer = opened;
+                                openWriters.put(opened, segment);
+                            }
+                        } finally {
+                            lock.unlock();
                         }
-                        return opened.write(delta);
+                        if (closeNow) {
+                            return closeWriterQuietly(opened, segment);
+                        }
+                        try {
+                            return opened.write(delta);
+                        } catch (Throwable failure) {
+                            return CompletableFuture.failedFuture(failure);
+                        }
                     });
+        } catch (Throwable failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+    }
+
+    /** Closes a writer that raced with publisher close without leaving it in openWriters. */
+    private CompletableFuture<Void> closeWriterQuietly(TextWriterPort writer, Segment segment) {
+        try {
+            return writer.closeAsync("", attributes(segment, true));
         } catch (Throwable failure) {
             return CompletableFuture.failedFuture(failure);
         }
@@ -303,7 +350,7 @@ public final class TranscriptPublisher implements TextOutput {
             if (failure == null) {
                 caller.complete(null);
             } else {
-                caller.completeExceptionally(unwrap(failure));
+                caller.completeExceptionally(Exceptions.unwrap(failure));
             }
         });
         return caller;
@@ -324,16 +371,6 @@ public final class TranscriptPublisher implements TextOutput {
     private static CompletableFuture<Void> closedFuture() {
         return CompletableFuture.failedFuture(
                 new CancellationException("Transcript publisher closed"));
-    }
-
-    private static Throwable unwrap(Throwable failure) {
-        Throwable current = failure;
-        while ((current instanceof java.util.concurrent.CompletionException
-                || current instanceof java.util.concurrent.ExecutionException)
-                && current.getCause() != null) {
-            current = current.getCause();
-        }
-        return current;
     }
 
     /** Mutable only inside the serial publication chain except for the synchronous final fence. */

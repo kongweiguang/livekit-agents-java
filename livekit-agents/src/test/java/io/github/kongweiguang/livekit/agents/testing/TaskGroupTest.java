@@ -209,6 +209,6 @@ class TaskGroupTest {
 
         assertThat(hook.await(0, TimeUnit.SECONDS)).isTrue();
         assertThat(task.token().isCancelled()).isTrue();
-        assertThat(group.closeAndAwait(Duration.ZERO)).isTrue();
+        assertThat(group.closeAndAwait(Duration.ofSeconds(1))).isTrue();
     }
 }

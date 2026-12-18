@@ -15,9 +15,9 @@ import io.github.kongweiguang.livekit.agents.SpeechHandle;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
-import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Llm;
 import io.github.kongweiguang.livekit.agents.model.SentenceTokenizer;
+import io.github.kongweiguang.livekit.agents.model.SpeculativeLlm;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.model.TurnDetector;
@@ -25,7 +25,11 @@ import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
+import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
+import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -50,13 +54,17 @@ class PublicApiContainmentTest {
                 Vad.class,
                 Stt.class,
                 Llm.class,
+                SpeculativeLlm.class,
                 Tts.class,
                 TurnDetector.class,
-                HeuristicTurnDetector.class,
                 SentenceTokenizer.class,
                 ChatContext.class,
                 ChatItem.class,
                 RoomOptions.class,
+                TurnHandlingOptions.class,
+                EndpointingOptions.class,
+                InterruptionOptions.class,
+                TurnMode.class,
                 AudioInput.class,
                 AudioOutput.class,
                 TextOutput.class));
@@ -89,9 +97,9 @@ class PublicApiContainmentTest {
                 Vad.class,
                 Stt.class,
                 Llm.class,
+                SpeculativeLlm.class,
                 Tts.class,
                 TurnDetector.class,
-                HeuristicTurnDetector.class,
                 SentenceTokenizer.class));
 
         for (Class<?> type : types) {

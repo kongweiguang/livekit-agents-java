@@ -162,7 +162,7 @@ public final class TurnController implements AutoCloseable {
                  * from dropping the next turn's final transcript.
                  */
                 releaseLateFinalFence();
-                if (turnOpen || mode != TurnMode.VAD && mode != TurnMode.EOU) {
+                if (turnOpen || mode != TurnMode.VAD && mode != TurnMode.EOT) {
                     startBoundaryReceived = true;
                 }
                 /*
@@ -170,18 +170,18 @@ public final class TurnController implements AutoCloseable {
                  * arriving after VAD END must not reopen the barge-in tracker and self-interrupt
                  * the reply that the just-finished user turn scheduled.
                  */
-                if (mode != TurnMode.VAD && mode != TurnMode.EOU
+                if (mode != TurnMode.VAD && mode != TurnMode.EOT
                         || bargeInTracker.isActive()) {
                     bargeInTracker.start(Duration.ZERO);
                 }
-                if (mode != TurnMode.VAD && mode != TurnMode.EOU) {
+                if (mode != TurnMode.VAD && mode != TurnMode.EOT) {
                     startSpeech();
                 }
                 bargeInTracker.evaluate();
             }
             case END_OF_SPEECH -> {
                 bargeInTracker.evaluate();
-                if (mode == TurnMode.EOU) {
+                if (mode == TurnMode.EOT) {
                     /*
                      * VAD owns active speech boundaries in EOU sessions; an early STT end event
                      * must not cut off open VAD speech or call endSpeech twice.
@@ -297,7 +297,7 @@ public final class TurnController implements AutoCloseable {
             return;
         }
         if (!turnOpen) {
-            if (mode == TurnMode.VAD || mode == TurnMode.EOU) {
+            if (mode == TurnMode.VAD || mode == TurnMode.EOT) {
                 return;
             }
             openTurn();
@@ -345,7 +345,7 @@ public final class TurnController implements AutoCloseable {
             openTurn();
         }
         buffer.appendFinal(cleaned);
-        if (mode == TurnMode.EOU
+        if (mode == TurnMode.EOT
                 && endpointPending
                 && eouAwaitingTranscript
                 && eouEvaluator != null) {
@@ -395,7 +395,7 @@ public final class TurnController implements AutoCloseable {
         minDelayElapsed = false;
         speechEndedAt = clock.instant();
         restartAwayTimer();
-        if (mode == TurnMode.EOU
+        if (mode == TurnMode.EOT
                 && eouEvaluator != null
                 && sttEnabled
                 && buffer.currentText() == null) {
@@ -405,7 +405,7 @@ public final class TurnController implements AutoCloseable {
                     endpointing.maxDelay(),
                     endpointing.maxDelay(),
                     endpointing.maxDelay());
-        } else if (mode == TurnMode.EOU) {
+        } else if (mode == TurnMode.EOT) {
             startEouAttempt(true);
         } else {
             startFixedEndpointing();
@@ -636,7 +636,7 @@ public final class TurnController implements AutoCloseable {
         if (endpointPending && !bargeInTracker.isActive()) {
             return false;
         }
-        return mode != TurnMode.VAD && mode != TurnMode.EOU
+        return mode != TurnMode.VAD && mode != TurnMode.EOT
                 || turnOpen
                 || bargeInTracker.isActive();
     }

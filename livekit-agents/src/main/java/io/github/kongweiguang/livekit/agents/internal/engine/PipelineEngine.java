@@ -215,8 +215,9 @@ public final class PipelineEngine implements TurnEngine {
                 selfInterrupted = handle.interrupt();
                 return;
             }
-            InterruptionOptions interruption =
-                    speechAgent.interruption().orElse(options.interruption());
+            InterruptionOptions interruption = speechAgent.turnHandling()
+                    .orElse(options.turnHandling())
+                    .interruption();
             activePolicy = new ActiveSpeechPolicy(
                     handle.generation(), interruption, request.allowInterruptions(), handle, run);
             if (closed.get()
@@ -664,12 +665,23 @@ public final class PipelineEngine implements TurnEngine {
             TurnController.EouRequest request,
             BiConsumer<Long, TurnController.EouAction> decision) {
         TurnDetector detector = providers == null
-                ? agent.turnDetector().or(options::turnDetector).orElse(null)
+                ? agent.turnHandling().orElse(options.turnHandling()).turnDetector().orElse(null)
                 : providers.turnDetector();
         if (detector == null) {
             decision.accept(request.generation(), TurnController.EouAction.COMMIT_AT_MIN_DELAY);
             return () -> { };
         }
+        // Wave 4 replaces this stub bridge with streaming TurnDetector.Stream 200ms preemptive EOT.
+        decision.accept(request.generation(), TurnController.EouAction.COMMIT_AT_MIN_DELAY);
+        return () -> { };
+    }
+
+    /** Placeholder kept until Wave 4 removes legacy EouAttempt. */
+    @SuppressWarnings("unused")
+    private void unusedLegacyEouBridge(
+            TurnController.EouRequest request,
+            BiConsumer<Long, TurnController.EouAction> decision,
+            TurnDetector detector) {
         long activity = activityGeneration;
         ChatContext snapshot = context.chatContext()
                 .withItem(ChatMessage.user(request.transcript()));
@@ -681,7 +693,7 @@ public final class PipelineEngine implements TurnEngine {
                     request.maxWait(), () -> onEouTimeout(attempt));
         } catch (IllegalStateException closedLoop) {
             token.cancel();
-            return () -> { };
+            return;
         }
         try {
             TaskGroup.Task task = tasks.spawn("eou-predict-" + request.generation(), taskToken -> {
@@ -690,49 +702,10 @@ public final class PipelineEngine implements TurnEngine {
                     if (token.isCancelled()) {
                         return;
                     }
-                    boolean supported;
-                    try {
-                        supported = detector.supportsLanguage(request.language());
-                    } catch (Throwable failure) {
-                        deliverEouOutcome(attempt, null, failure);
-                        return;
-                    }
-                    if (token.isCancelled()) {
-                        return;
-                    }
-                    if (!supported) {
-                        deliverEouOutcome(
-                                attempt,
-                                TurnController.EouAction.COMMIT_AT_MIN_DELAY,
-                                null);
-                        return;
-                    }
-                    double probability = detector.predictEndOfTurn(
-                            snapshot, request.language(), token);
-                    if (token.isCancelled()) {
-                        return;
-                    }
-                    if (!Double.isFinite(probability) || probability < 0.0 || probability > 1.0) {
-                        deliverEouOutcome(
-                                attempt,
-                                null,
-                                new IllegalArgumentException(
-                                        "EOU probability out of range: " + probability));
-                        return;
-                    }
-                    double threshold = detector.unlikelyThreshold(request.language());
-                    if (!Double.isFinite(threshold) || threshold < 0.0 || threshold > 1.0) {
-                        deliverEouOutcome(
-                                attempt,
-                                null,
-                                new IllegalArgumentException(
-                                        "EOU threshold out of range: " + threshold));
-                        return;
-                    }
-                    TurnController.EouAction action = probability >= threshold
-                            ? TurnController.EouAction.COMMIT_AT_MIN_DELAY
-                            : TurnController.EouAction.EXTEND_TO_MAX_DELAY;
-                    deliverEouOutcome(attempt, action, null);
+                    deliverEouOutcome(
+                            attempt,
+                            TurnController.EouAction.COMMIT_AT_MIN_DELAY,
+                            null);
                 } catch (Throwable failure) {
                     if (!token.isCancelled()) {
                         deliverEouOutcome(attempt, null, failure);
@@ -750,9 +723,7 @@ public final class PipelineEngine implements TurnEngine {
                 decision.accept(
                         request.generation(), TurnController.EouAction.COMMIT_AT_MIN_DELAY);
             }
-            return () -> { };
         }
-        return attempt::cancel;
     }
 
     /** Posts a semantic outcome back to the loop and fences stale activity/turn generations. */

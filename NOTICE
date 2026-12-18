@@ -20,9 +20,11 @@ Copyright 2023 LiveKit, Inc.
 - ONNX Runtime (`com.microsoft.onnxruntime:onnxruntime`) is licensed under the
   MIT License. Copyright (c) Microsoft Corporation.
 
-- `livekit-agents-eou-onnx` can download the LiveKit Turn Detector model
-  (`livekit/turn-detector`) at runtime on explicit user request; that model is
-  distributed under the LiveKit Model License.
+- `livekit-agents-eot-smart-turn` supports the Smart Turn v3 audio end-of-turn
+  model (`pipecat-ai/smart-turn-v3`, e.g. `smart-turn-v3.2-cpu.onnx`) from a
+  user-supplied local file or optional runtime download. Smart Turn v3 is
+  licensed under the BSD 2-Clause License.
+  Copyright (c) Daily / Pipecat contributors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.

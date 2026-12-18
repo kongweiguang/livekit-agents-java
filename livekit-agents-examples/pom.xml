@@ -32,7 +32,7 @@
     </dependency>
     <dependency>
       <groupId>io.github.kongweiguang</groupId>
-      <artifactId>livekit-agents-eou-onnx</artifactId>
+      <artifactId>livekit-agents-eot-smart-turn</artifactId>
     </dependency>
     <dependency>
       <groupId>com.squareup.okhttp3</groupId>

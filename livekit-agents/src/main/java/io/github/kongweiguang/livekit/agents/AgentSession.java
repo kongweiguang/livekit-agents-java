@@ -24,7 +24,9 @@ import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechScheduler;
 import io.github.kongweiguang.livekit.agents.internal.turn.SessionReplyScheduler;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
+import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.TurnDetector;
+import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
@@ -74,10 +76,11 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /** Internal deterministic-test seam; the timer type never enters the public API. */
-    AgentSession(SessionOptions options, TimerScheduler timers) {
+    public AgentSession(SessionOptions options, TimerScheduler timers) {
         this.options = Objects.requireNonNull(options, "options");
-        if (options.turnMode() == TurnMode.EOU && options.turnDetector().isEmpty()) {
-            throw new AgentConfigurationException("turnDetector is required for TurnMode.EOU");
+        if (options.turnHandling().turnMode() == TurnMode.EOT
+                && options.turnHandling().turnDetector().isEmpty()) {
+            throw new AgentConfigurationException("turnDetector is required for TurnMode.EOT");
         }
         String id = UUID.randomUUID().toString();
         String sessionName = "agent-session-" + id.substring(0, 8);
@@ -477,13 +480,17 @@ public final class AgentSession implements AutoCloseable {
         runtimeState.setAgentState(AgentState.CLOSED);
     }
 
-    /** Validates effective provider overrides and EOU requirements for the selected turn mode. */
+    /** Validates effective provider overrides and EOT requirements for the selected turn mode. */
     private void ensureStartedByConfiguration(Agent candidate) {
-        TurnMode mode = candidate.turnMode().orElse(options.turnMode());
-        TurnDetector detector = candidate.turnDetector().orElse(options.turnDetector().orElse(null));
-        if (mode == TurnMode.EOU && detector == null) {
+        var handling = candidate.turnHandling().orElse(options.turnHandling());
+        Vad effectiveVad = candidate.vad().or(options::vad).orElse(null);
+        Stt effectiveStt = candidate.stt().or(options::stt).orElse(null);
+        TurnDetector detector = handling.turnDetector().orElse(null);
+        TurnMode mode = io.github.kongweiguang.livekit.agents.internal.turn.ProviderSet.resolveTurnMode(
+                handling.turnMode(), detector, effectiveVad, effectiveStt);
+        if (mode == TurnMode.EOT && detector == null) {
             throw new AgentConfigurationException(
-                    "turnDetector is required when an agent selects TurnMode.EOU");
+                    "turnDetector is required when an agent selects TurnMode.EOT");
         }
         if (mode == TurnMode.MANUAL) {
             return;
@@ -498,7 +505,7 @@ public final class AgentSession implements AutoCloseable {
             requireProvider(candidate.llm(), options.llm(), "llm", mode);
         }
         requireProvider(candidate.tts(), options.tts(), "tts", mode);
-        if (mode == TurnMode.VAD || mode == TurnMode.EOU) {
+        if (mode == TurnMode.VAD || mode == TurnMode.EOT) {
             requireProvider(candidate.vad(), options.vad(), "vad", mode);
         }
     }

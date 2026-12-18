@@ -43,7 +43,7 @@
   <modules>
     <module>livekit-agents</module>
     <module>livekit-agents-vad-silero</module>
-    <module>livekit-agents-eou-onnx</module>
+    <module>livekit-agents-eot-smart-turn</module>
     <module>livekit-agents-examples</module>
   </modules>
 
@@ -83,7 +83,7 @@
       </dependency>
       <dependency>
         <groupId>io.github.kongweiguang</groupId>
-        <artifactId>livekit-agents-eou-onnx</artifactId>
+        <artifactId>livekit-agents-eot-smart-turn</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
@@ -223,7 +223,7 @@
           <doclint>none</doclint>
           <quiet>true</quiet>
           <!-- Internal implementation packages are excluded from the public Javadoc artifact. -->
-          <excludePackageNames>io.github.kongweiguang.livekit.agents.internal:io.github.kongweiguang.livekit.agents.internal.*:io.github.kongweiguang.livekit.agents.vad.silero.internal:io.github.kongweiguang.livekit.agents.vad.silero.internal.*:io.github.kongweiguang.livekit.agents.eou.onnx.internal:io.github.kongweiguang.livekit.agents.eou.onnx.internal.*</excludePackageNames>
+          <excludePackageNames>io.github.kongweiguang.livekit.agents.internal:io.github.kongweiguang.livekit.agents.internal.*:io.github.kongweiguang.livekit.agents.vad.silero.internal:io.github.kongweiguang.livekit.agents.vad.silero.internal.*:io.github.kongweiguang.livekit.agents.eot.smartturn.internal:io.github.kongweiguang.livekit.agents.eot.smartturn.internal.*</excludePackageNames>
         </configuration>
         <executions>
           <execution>

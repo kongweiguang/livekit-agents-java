@@ -100,8 +100,13 @@ public interface Stt {
             return new SpeechEvent(Type.END_OF_SPEECH);
         }
 
+        public static SpeechEvent preflight(String text) {
+            return new SpeechEvent(Type.PREFLIGHT_TRANSCRIPT, new SpeechData(text));
+        }
+
         public enum Type {
             START_OF_SPEECH,
+            PREFLIGHT_TRANSCRIPT,
             INTERIM_TRANSCRIPT,
             FINAL_TRANSCRIPT,
             END_OF_SPEECH

@@ -2,11 +2,18 @@
 
 # Changelog
 
-## v0.1.0 — Minimal Runtime / v0.2-grade Overhaul
+All notable changes to this project are documented in this file.
 
-This release streamlines `livekit-agents-java` into a minimal, vendor-neutral **Realtime Voice
-Workflow Runtime for Java 21**. The core owns the realtime voice path; external Agent frameworks
-such as AgentScope Java, Spring AI, and LangChain4j own models, tools, memory, and ReAct loops.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-18
+
+This initial public release provides a minimal, vendor-neutral **Realtime Voice Workflow Runtime
+for Java 21**. The core owns the realtime voice path; external Agent frameworks such as AgentScope
+Java, Spring AI, and LangChain4j own models, tools, memory, and ReAct loops.
 
 ### Positioning & Breaking Changes
 
@@ -103,13 +110,19 @@ such as AgentScope Java, Spring AI, and LangChain4j own models, tools, memory, a
 - Examples tests cover OkHttp SSE streaming, immediate `Call.cancel()` cancellation, Jackson
   control-character escaping, `LIVEKIT_ROOM` dev-token behavior, `EnergyVad` trailing-silence
   regression, the AgentScope streaming bridge end-to-end, and Silero VAD + heuristic EOU wiring.
+- **Three-OS CI/CD** — GitHub Actions runs the full suite on Linux, Windows, and macOS, including
+  real ONNX Runtime inference with the bundled `silero_vad.onnx`. Tagged releases verify the POM
+  version, run tests, deploy signed artifacts to Maven Central, and create a GitHub Release.
 - Maven main, sources, and Javadoc artifacts build for every module; Failsafe Room/voice ITs skip
   cleanly without a LiveKit URL.
 
 ### Dependencies
 
-- Core `livekit-agents`: `io.github.kongweiguang:livekit-rtc` 0.1.1 and
+- Core `livekit-agents`: `io.github.kongweiguang:livekit-rtc` 0.1.2 and
   `org.slf4j:slf4j-api` 2.0.16 only.
 - Optional `livekit-agents-vad-silero`: ONNX Runtime 1.20.0 plus the bundled MIT Silero VAD v5 model.
 - Optional `livekit-agents-eou-onnx`: ONNX Runtime 1.20.0, OkHttp 4.12.0, and Jackson 2.18.2.
 - `livekit-agents-examples` is a local sample module and is not deployed to Maven Central.
+
+[Unreleased]: https://github.com/kongweiguang/livekit-agents-java/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/kongweiguang/livekit-agents-java/releases/tag/v0.1.0

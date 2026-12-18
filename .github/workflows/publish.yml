@@ -1,0 +1,85 @@
+# @author kongweiguang
+name: Publish to Maven Central
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate the release version and tests without publishing to Maven Central or creating a GitHub Release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: maven-central-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 21 and Maven Central credentials
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          server-id: ossrh
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_TOKEN
+          gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          gpg-passphrase: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+
+      - name: Verify tag matches POM version
+        shell: bash
+        run: |
+          set -euo pipefail
+          pom_version="$(./mvnw --batch-mode --no-transfer-progress help:evaluate -Dexpression=project.version -q -DforceStdout)"
+          if [[ "${pom_version}" == *-SNAPSHOT ]]; then
+            echo "Refusing to release SNAPSHOT version: ${pom_version}" >&2
+            exit 1
+          fi
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [[ "${tag_version}" != "${pom_version}" ]]; then
+              echo "Tag version ${tag_version} does not match POM version ${pom_version}" >&2
+              exit 1
+            fi
+            echo "Release tag ${GITHUB_REF_NAME} matches POM version ${pom_version}"
+          elif [[ "${{ inputs.dry_run }}" != "true" ]]; then
+            echo "Manual publishing requires dispatching against a v* tag ref (or enable dry_run)." >&2
+            exit 1
+          fi
+
+      - name: Run unit tests and live ITs
+        shell: bash
+        run: ./mvnw --batch-mode --no-transfer-progress verify
+
+      - name: Publish signed artifacts to Maven Central
+        if: ${{ github.event_name == 'push' || inputs.dry_run != true }}
+        shell: bash
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: >-
+          ./mvnw --batch-mode --no-transfer-progress deploy
+          -Possrh
+          -DskipTests
+
+      - name: Create GitHub Release
+        if: ${{ github.ref_type == 'tag' && (github.event_name == 'push' || inputs.dry_run != true) }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag

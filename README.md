@@ -2,10 +2,11 @@
 
 # livekit-agents-java
 
+[![CI](https://github.com/kongweiguang/livekit-agents-java/actions/workflows/ci.yml/badge.svg)](https://github.com/kongweiguang/livekit-agents-java/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.kongweiguang/livekit-agents.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.kongweiguang/livekit-agents)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#requirements)
-[![livekit-rtc](https://img.shields.io/badge/livekit--rtc-0.1.1-blue.svg)](https://github.com/kongweiguang/livekit-java)
+[![livekit-rtc](https://img.shields.io/badge/livekit--rtc-0.1.2-blue.svg)](https://github.com/kongweiguang/livekit-java/releases/tag/v0.1.2)
 [![Core Runtime Deps](https://img.shields.io/badge/Core%20runtime%20deps-2-blue.svg)](#requirements)
 
 **A minimal, vendor-neutral Realtime Voice Workflow Runtime for Java 21.**
@@ -20,7 +21,7 @@ The `livekit-agents` core has **zero third-party runtime dependencies beyond `li
 `slf4j-api`**. Optional companion modules add a bundled Silero VAD v5 ONNX model and a Qwen2 ONNX
 end-of-turn detector when you want them.
 
-[Quick Start](#quick-start) · [Modules](#modules) · [Examples](#examples) · [SPI Recipes](#spi-integration-recipes) · [Wire Compatibility](#livekit-frontend-wire-compatibility) · [Runtime Invariants](#runtime--concurrency-invariants) · [Building & Testing](#building--testing)
+[Quick Start](#quick-start) · [Modules](#modules) · [Examples](#examples) · [SPI Recipes](#spi-integration-recipes) · [Wire Compatibility](#livekit-frontend-wire-compatibility) · [Runtime Invariants](#runtime--concurrency-invariants) · [Building & Testing](#building--testing) · [CI & Release](#continuous-integration--release)
 
 ---
 
@@ -121,11 +122,11 @@ flowchart TB
   <version>0.1.0</version>
 </dependency>
 
-<!-- Transitive livekit-rtc native bridge: choose exactly one platform classifier. -->
+<!-- Runtime native library: choose exactly one platform classifier. -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>livekit-rtc-natives</artifactId>
-  <version>0.1.1</version>
+  <version>0.1.2</version>
   <scope>runtime</scope>
   <classifier>windows-x86_64</classifier>
 </dependency>
@@ -139,7 +140,7 @@ dependencies {
     // Optional provider modules:
     // implementation("io.github.kongweiguang:livekit-agents-vad-silero:0.1.0")
     // implementation("io.github.kongweiguang:livekit-agents-eou-onnx:0.1.0")
-    runtimeOnly("io.github.kongweiguang:livekit-rtc-natives:0.1.1:windows-x86_64")
+    runtimeOnly("io.github.kongweiguang:livekit-rtc-natives:0.1.2:windows-x86_64")
 }
 ```
 
@@ -151,7 +152,7 @@ dependencies {
     // Optional provider modules:
     // implementation 'io.github.kongweiguang:livekit-agents-vad-silero:0.1.0'
     // implementation 'io.github.kongweiguang:livekit-agents-eou-onnx:0.1.0'
-    runtimeOnly 'io.github.kongweiguang:livekit-rtc-natives:0.1.1:windows-x86_64'
+    runtimeOnly 'io.github.kongweiguang:livekit-rtc-natives:0.1.2:windows-x86_64'
 }
 ```
 
@@ -159,10 +160,10 @@ Native classifiers match `livekit-rtc`: `windows-x86_64`, `linux-x86_64`, `linux
 `macos-arm64`, `macos-x86_64`. You can also point at a local library with
 `-Dlivekit.ffi.path=/absolute/path/to/livekit_ffi` or `LIVEKIT_LIB_PATH`.
 
-### Requirements
+## Requirements
 
 - **JDK 21+** — compiled with `--release 21`; **no `--enable-preview`** flags are required.
-- **Core runtime dependencies** — only `livekit-rtc` 0.1.1 and `slf4j-api` 2.0.16. Add your own
+- **Core runtime dependencies** — only `livekit-rtc` 0.1.2 and `slf4j-api` 2.0.16. Add your own
   SLF4J binding (for example `logback-classic`). The optional Silero/EOU modules bring ONNX
   Runtime, OkHttp, and Jackson only when you add them.
 - **An LLM bridge plus STT and TTS providers** per session — use your own SPI implementations, the
@@ -170,10 +171,11 @@ Native classifiers match `livekit-rtc`: `windows-x86_64`, `linux-x86_64`, `linux
 
 ## Quick Start
 
-### 1. Bridge AgentScope Java (or any external Agent) in about ten lines
+### 1. Bridge AgentScope Java with Silero VAD
 
 The external framework owns tools, memory, and the ReAct loop. The voice runtime only needs a
-stream of text deltas:
+stream of text deltas. This example combines that bridge with the bundled Silero VAD and the
+zero-dependency heuristic EOU detector:
 
 ```java
 import io.github.kongweiguang.livekit.agents.Agent;
@@ -190,9 +192,11 @@ import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 // Adapt this one call to AgentScope Java / Spring AI / LangChain4j.
 Llm agentBridge = Llm.of((chatContext, token) -> {
     AsyncStream.Channel<String> out = AsyncStream.channel(32);
+    var registration = token.onCancel(out::close);
     Thread.ofVirtual().name("agentscope-bridge").start(() -> {
         try (AsyncStream<String> tokens = myExternalAgent.stream(chatContext, token)) {
             for (String delta : tokens) {
+                token.throwIfCancelled();
                 out.send(delta, token);
             }
             out.complete();
@@ -202,6 +206,8 @@ Llm agentBridge = Llm.of((chatContext, token) -> {
             } else {
                 out.fail(failure);
             }
+        } finally {
+            registration.close();
         }
     });
     return out;
@@ -231,7 +237,7 @@ runnable version lives in
 [`AgentScopeBridgeExample.java`](livekit-agents-examples/src/main/java/io/github/kongweiguang/livekit/agents/examples/AgentScopeBridgeExample.java).
 
 Proactive announcements and tool progress can also stream directly into TTS, and external tools can
-control voice in-JVM:
+control voice in-JVM (`controls` is the attached `AgentScopeBridgeExample.VoiceControls`):
 
 ```java
 // Stream announcement/tool-progress tokens without buffering a full response.
@@ -253,12 +259,14 @@ controls.close();                    // session.close()
 > are owned and closed by a successfully started session. For clean process shutdown, close the
 > session, disconnect/close the `Room`, then call `LiveKitRtc.shutdown()` once at application exit.
 
-### 2. Use the Qwen2 ONNX turn detector
+### 2. Add Qwen2 ONNX end-of-turn detection (EOU)
 
-`TurnMode.EOU` requires a `TurnDetector`. Use the zero-dependency `HeuristicTurnDetector`, or load
-the on-device Qwen2 model from a local directory:
+`TurnMode.EOU` requires a `TurnDetector`. Keep the zero-dependency `HeuristicTurnDetector` from the
+previous step, or swap in the on-device Qwen2 model. Create and start the session inside either
+try-with-resources block so the detector stays open until the session closes:
 
 ```java
+import io.github.kongweiguang.livekit.agents.AgentSession;
 import io.github.kongweiguang.livekit.agents.SessionOptions;
 import io.github.kongweiguang.livekit.agents.eou.onnx.ModelType;
 import io.github.kongweiguang.livekit.agents.eou.onnx.OnnxTurnDetector;
@@ -266,15 +274,16 @@ import io.github.kongweiguang.livekit.agents.eou.onnx.TurnDetectorModelDownloade
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import java.nio.file.Path;
 
+// In a method that throws IOException.
 // Option A: model files already on disk (onnx/model_q8.onnx, tokenizer.json, languages.json).
-// In a method that throws IOException:
 try (OnnxTurnDetector detector =
-        OnnxTurnDetector.fromDirectory(Path.of("models/turn-detector"))) {
-    SessionOptions options = SessionOptions.builder()
+        OnnxTurnDetector.fromDirectory(Path.of("models/turn-detector"));
+     AgentSession session = new AgentSession(SessionOptions.builder()
             .turnMode(TurnMode.EOU)
             .turnDetector(detector)
             // .vad(...), .stt(...), .llm(...), .tts(...)
-            .build();
+            .build())) {
+    // session.start(agent, room).join();
 }
 
 // Option B: download once from HuggingFace (or a mirror) and load from the local cache.
@@ -283,8 +292,13 @@ TurnDetectorModelDownloader downloader = TurnDetectorModelDownloader.builder()
         .build();
 Path cacheDir = TurnDetectorModelDownloader.defaultCacheDirectory(ModelType.MULTILINGUAL);
 try (OnnxTurnDetector detector = OnnxTurnDetector.downloadAndLoad(
-        ModelType.MULTILINGUAL, cacheDir, downloader)) {
-    // Use detector as SessionOptions.turnDetector(detector).
+        ModelType.MULTILINGUAL, cacheDir, downloader);
+     AgentSession session = new AgentSession(SessionOptions.builder()
+            .turnMode(TurnMode.EOU)
+            .turnDetector(detector)
+            // .vad(...), .stt(...), .llm(...), .tts(...)
+            .build())) {
+    // session.start(agent, room).join();
 }
 ```
 
@@ -303,22 +317,33 @@ any HuggingFace-compatible mirror through `TurnDetectorModelDownloader.builder()
 | `DevAccessToken` | Pure-JDK HS256 JWT generator for local `livekit-server --dev` (`devkey` / `secret`) |
 
 ```powershell
-# Echo demo (default exec main class). Requires a local livekit-server --dev on ws://localhost:7880
-# and a reachable livekit-ffi native library (-Dlivekit.ffi.path or LIVEKIT_LIB_PATH).
+# All room examples require a reachable livekit-ffi native library
+# (-Dlivekit.ffi.path or LIVEKIT_LIB_PATH).
+# Echo demo (default exec main class) against a local livekit-server --dev.
 .\mvnw.cmd -pl livekit-agents-examples exec:java -Dexec.args="--dev --room voice-demo"
 
-# External Agent bridge example.
+# External Agent bridge example. LIVEKIT_URL is required; LIVEKIT_TOKEN is optional
+# for a local dev server (when omitted, a devkey/secret token is minted).
+$env:LIVEKIT_URL = "ws://localhost:7880"
+# $env:LIVEKIT_TOKEN = "..." # Uncomment for an existing deployment.
 .\mvnw.cmd -pl livekit-agents-examples exec:java `
   "-Dexec.mainClass=io.github.kongweiguang.livekit.agents.examples.AgentScopeBridgeExample"
 
-# OkHttp + Jackson custom HTTP provider example.
+# OkHttp + Jackson custom HTTP provider example; uses the same URL and optional token.
 .\mvnw.cmd -pl livekit-agents-examples exec:java `
   "-Dexec.mainClass=io.github.kongweiguang.livekit.agents.examples.CustomHttpAgentExample"
 ```
 
 ```bash
-# Local dev server
+# All room examples require a reachable livekit-ffi native library
+# (-Dlivekit.ffi.path or LIVEKIT_LIB_PATH).
+# Echo demo against a local dev server
 ./mvnw -pl livekit-agents-examples exec:java -Dexec.args="--dev --room voice-demo"
+
+# The bridge and custom HTTP examples require LIVEKIT_URL. LIVEKIT_TOKEN is optional
+# for a local dev server (when omitted, a devkey/secret token is minted).
+export LIVEKIT_URL=ws://localhost:7880
+# export LIVEKIT_TOKEN=... # Uncomment for an existing deployment.
 
 # External Agent bridge example
 ./mvnw -pl livekit-agents-examples exec:java \
@@ -334,10 +359,11 @@ any HuggingFace-compatible mirror through `TurnDetectorModelDownloader.builder()
 | `--dev` | Mint a `devkey`/`secret` token locally (default URL `ws://localhost:7880`) |
 | `--room <name>` | Room name for `EchoVoiceAgentDemo` (default: `voice-demo`) |
 | `--identity <id>` | Participant identity for `EchoVoiceAgentDemo` (default: `java-agent`) |
-| `--verbose` | Show diagnostic failures during shutdown/startup errors |
-| `LIVEKIT_URL` + `LIVEKIT_TOKEN` | Use an existing deployment; real credentials take precedence over local dev tokens |
-| `LIVEKIT_ROOM` | Room used when the examples mint a local dev token. When `LIVEKIT_TOKEN` is supplied, the room is encoded in that token; `LIVEKIT_ROOM` is only a display label. |
-| `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` / `LIVEKIT_IDENTITY` | Optional overrides for locally minted dev tokens (defaults `devkey` / `secret` / example identity) |
+| `--verbose` | Show diagnostic failures for `EchoVoiceAgentDemo` |
+| `LIVEKIT_URL` | WebSocket URL. Required by the bridge/custom HTTP examples; optional URL override for Echo `--dev`. |
+| `LIVEKIT_TOKEN` | Existing-deployment token. Required by Echo unless `--dev` is used; optional for bridge/custom HTTP examples, which mint a local dev token when it is absent. Real credentials take precedence over `--dev`. |
+| `LIVEKIT_ROOM` | Room used by the bridge/custom HTTP examples when minting a local dev token. When `LIVEKIT_TOKEN` is supplied, its room claim wins and this is only a display label. Echo uses `--room` instead. |
+| `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` / `LIVEKIT_IDENTITY` | Optional overrides for locally minted tokens in the bridge/custom HTTP examples (defaults `devkey` / `secret` / example identity) |
 | `ASR_ENDPOINT` / `LLM_ENDPOINT` / `TTS_ENDPOINT` | `CustomHttpAgentExample` HTTP provider endpoints |
 | `HTTP_AGENT_API_KEY` | Optional bearer token for `CustomHttpAgentExample` HTTP calls |
 | `EOU_MODEL_DIR` | Optional local Qwen2 ONNX model directory for `CustomHttpAgentExample`; unset selects `HeuristicTurnDetector` |
@@ -527,7 +553,9 @@ transcription UI, and text chat):
 
 ## Building & Testing
 
-JDK 21 and the Maven Wrapper are all that is needed for offline unit tests:
+JDK 21 and the Maven Wrapper are sufficient for unit tests; no LiveKit server or native FFI
+library is required. Maven must be able to resolve `livekit-rtc` 0.1.2 and the other declared
+dependencies:
 
 ```powershell
 .\mvnw.cmd clean verify
@@ -537,10 +565,11 @@ JDK 21 and the Maven Wrapper are all that is needed for offline unit tests:
 ./mvnw clean verify
 ```
 
-Offline `verify` runs all unit tests across all four modules (including
-`JfrVirtualThreadPinningTest`, `MultiSessionSoakTest`, `PublicApiContainmentTest`, Silero/EOU
-plugin tests, and the examples tests) and builds main, sources, and Javadoc JARs. Failsafe ITs
-(`RoomIoIT`, `VoicePipelineIT`) skip cleanly when `-Dlivekit.url` (or `LIVEKIT_URL`) is absent.
+Offline `verify` runs the full unit-test suite across all four modules (including
+`JfrVirtualThreadPinningTest`, `MultiSessionSoakTest`, `PublicApiContainmentTest`, real ONNX
+Runtime inference with the bundled `silero_vad.onnx`, EOU plugin tests, and the examples tests)
+and builds main, sources, and Javadoc JARs. Failsafe ITs (`RoomIoIT`, `VoicePipelineIT`) skip
+cleanly when `-Dlivekit.url` (or `LIVEKIT_URL`) is absent.
 
 ### WSL `livekit-server --dev` E2E
 
@@ -572,6 +601,16 @@ wsl -d Ubuntu-22.04 -- bash -lc "livekit-server --dev --bind 0.0.0.0"
 The live ITs verify two-client Direct Room mode: `lk.agent.state` transitions, `lk.chat` input,
 `lk.transcription` final trailer attributes and track attribution, and real `AudioSource` /
 `AudioStream` round-trip through the voice pipeline.
+
+## Continuous Integration & Release
+
+- **CI** (`.github/workflows/ci.yml`) runs `verify` on Ubuntu, Windows, and macOS with JDK 21. The
+  full unit suite includes real ONNX Runtime tests with the bundled Silero model; `RoomIoIT` and
+  `VoicePipelineIT` skip cleanly when `livekit.url` is not set.
+- **Release** (`.github/workflows/publish.yml`) runs for `v*` tags or manual dispatch (dry-run by
+  default). It verifies that the tag matches the POM version, refuses `-SNAPSHOT` versions, runs
+  `verify`, deploys signed artifacts with `-Possrh`, and creates a GitHub Release. Manual publishing
+  must be dispatched against the matching tag with dry-run disabled.
 
 ## License
 

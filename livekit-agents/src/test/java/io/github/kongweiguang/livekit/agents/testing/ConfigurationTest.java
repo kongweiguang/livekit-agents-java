@@ -10,6 +10,7 @@ import io.github.kongweiguang.livekit.agents.Agent;
 import io.github.kongweiguang.livekit.agents.AgentConfigurationException;
 import io.github.kongweiguang.livekit.agents.AgentSession;
 import io.github.kongweiguang.livekit.agents.AgentState;
+import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.SessionOptions;
 import io.github.kongweiguang.livekit.agents.UserState;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
@@ -44,10 +45,10 @@ class ConfigurationTest {
                 .clock(clock)
                 .build();
 
-        assertThat(options.vad()).isSameAs(vad);
-        assertThat(options.stt()).isSameAs(stt);
-        assertThat(options.llm()).isSameAs(llm);
-        assertThat(options.tts()).isSameAs(tts);
+        assertThat(options.vad()).contains(vad);
+        assertThat(options.stt()).contains(stt);
+        assertThat(options.llm()).contains(llm);
+        assertThat(options.tts()).contains(tts);
         assertThat(options.turnMode()).isEqualTo(TurnMode.VAD);
         assertThat(options.turnDetector()).isEmpty();
         assertThat(options.maxToolSteps()).isEqualTo(8);
@@ -58,17 +59,33 @@ class ConfigurationTest {
         assertThat(options.interruption()).isEqualTo(InterruptionOptions.defaults());
 
         SessionOptions copy = options.toBuilder().build();
-        assertThat(copy.vad()).isSameAs(vad);
+        assertThat(copy.vad()).contains(vad);
         assertThat(copy.clock()).isSameAs(clock);
         assertThat(copy.turnDetector()).isEmpty();
     }
 
     @Test
-    void sessionOptionsRequireProvidersAndEouDetector() {
+    void sessionOptionsAllowOptionalProvidersButValidateEouDetector() {
         FakeClock clock = new FakeClock();
-        assertThatThrownBy(() -> SessionOptions.builder().build())
-                .isInstanceOf(AgentConfigurationException.class)
-                .hasMessageContaining("required");
+        SessionOptions manual = SessionOptions.builder()
+                .turnMode(TurnMode.MANUAL)
+                .clock(clock)
+                .build();
+        assertThat(manual.vad()).isEmpty();
+        assertThat(manual.stt()).isEmpty();
+        assertThat(manual.llm()).isEmpty();
+        assertThat(manual.tts()).isEmpty();
+        assertThat(manual.toBuilder().vad(null).stt(null).llm(null).tts(null).build().vad())
+                .isEmpty();
+
+        SessionOptions sttWithoutVad = SessionOptions.builder()
+                .stt(new ScriptedStt(clock))
+                .llm(new ScriptedLlm(clock))
+                .tts(new ScriptedTts(clock))
+                .turnMode(TurnMode.STT)
+                .build();
+        assertThat(sttWithoutVad.vad()).isEmpty();
+        assertThat(sttWithoutVad.stt()).isPresent();
 
         SessionOptions.Builder eou = validOptionsBuilder(clock).turnMode(TurnMode.EOU);
         assertThatThrownBy(eou::build)
@@ -219,27 +236,30 @@ class ConfigurationTest {
     }
 
     @Test
-    void agentSessionPhaseZeroFacadeHasExplicitRuntimeBoundary() {
+    void agentSessionRejectsRuntimeBeforeStartAndClosesIdempotently() {
         FakeClock clock = new FakeClock();
         AgentSession session = new AgentSession(validOptionsBuilder(clock).build());
 
         assertThat(session.state()).isEqualTo(AgentState.INITIALIZING);
         assertThat(session.userState()).isEqualTo(UserState.AWAY);
         assertThat(session.chatContext().items()).isEmpty();
+        assertThat(session.userdata()).isEmpty();
         assertThat(session.closed().isDone()).isFalse();
         assertThatThrownBy(() -> session.say("hello"))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessage("Implemented in Phase 1");
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("not started");
         assertThatThrownBy(session::generateReply)
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessage("Implemented in Phase 1");
-        assertThatThrownBy(() -> session.onEvent(event -> { }))
-                .isInstanceOf(UnsupportedOperationException.class);
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("not started");
         assertThatThrownBy(() -> session.updateAgent(Agent.builder().build()))
-                .isInstanceOf(UnsupportedOperationException.class);
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("not started");
+        CancellationToken.Registration registration = session.onEvent(event -> { });
+        registration.close();
 
         session.close();
         session.close();
+        assertThat(session.state()).isEqualTo(AgentState.CLOSED);
         assertThat(session.closed().isDone()).isTrue();
         assertThat(session.closed().join()).isNull();
         assertThatThrownBy(() -> session.say("hello"))
@@ -251,12 +271,45 @@ class ConfigurationTest {
     void agentEouOverrideStillRequiresDetector() {
         FakeClock clock = new FakeClock();
         AgentSession session = new AgentSession(validOptionsBuilder(clock).build());
+        session.start(Agent.builder().build(), null, null, null).join();
         Agent eouAgent = Agent.builder().turnMode(TurnMode.EOU).build();
 
         assertThatThrownBy(() -> session.updateAgent(eouAgent))
                 .isInstanceOf(AgentConfigurationException.class)
                 .hasMessageContaining("turnDetector");
         session.close();
+    }
+
+    @Test
+    void effectiveConfigurationAllowsSttWithoutVadAndAgentProviderOverrides() {
+        FakeClock clock = new FakeClock();
+        SessionOptions sttOptions = SessionOptions.builder()
+                .stt(new ScriptedStt(clock))
+                .llm(new ScriptedLlm(clock))
+                .tts(new ScriptedTts(clock))
+                .turnMode(TurnMode.STT)
+                .build();
+        AgentSession sttSession = new AgentSession(sttOptions);
+        sttSession.start(Agent.builder().build(), null, null, null).join();
+        sttSession.close();
+
+        SessionOptions emptySttOptions = SessionOptions.builder()
+                .turnMode(TurnMode.STT)
+                .build();
+        Agent overrides = Agent.builder()
+                .stt(new ScriptedStt(clock))
+                .llm(new ScriptedLlm(clock))
+                .tts(new ScriptedTts(clock))
+                .build();
+        AgentSession overrideSession = new AgentSession(emptySttOptions);
+        overrideSession.start(overrides, null, null, null).join();
+        overrideSession.close();
+
+        AgentSession invalid = new AgentSession(emptySttOptions);
+        assertThatThrownBy(() -> invalid.start(Agent.builder().build(), null, null, null))
+                .isInstanceOf(AgentConfigurationException.class)
+                .hasMessageContaining("stt");
+        invalid.close();
     }
 
     private static SessionOptions.Builder validOptionsBuilder(FakeClock clock) {

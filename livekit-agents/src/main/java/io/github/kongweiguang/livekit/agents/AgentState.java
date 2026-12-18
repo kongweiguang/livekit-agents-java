@@ -9,5 +9,7 @@ public enum AgentState {
     IDLE,
     LISTENING,
     THINKING,
-    SPEAKING
+    SPEAKING,
+    /** Terminal session state; no further speech or agent handoff is accepted. */
+    CLOSED
 }

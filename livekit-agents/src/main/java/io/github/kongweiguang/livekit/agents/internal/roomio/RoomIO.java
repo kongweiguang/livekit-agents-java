@@ -16,14 +16,17 @@ import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import io.github.kongweiguang.livekit.rtc.Room;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 /**
@@ -47,6 +50,9 @@ public final class RoomIO implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final ReentrantLock readersLock = new ReentrantLock();
     private final Set<TextReaderPort> pendingReaders = new HashSet<>();
+    private final ReentrantLock chatLock = new ReentrantLock();
+    private final Map<String, ParticipantChatQueue> chatQueues = new HashMap<>();
+    private final AtomicLong participantEpoch = new AtomicLong();
     private final ReentrantLock stateLock = new ReentrantLock();
     private volatile AutoCloseable disconnectRegistration;
     private volatile CancellationToken.Registration eventRegistration;
@@ -96,6 +102,7 @@ public final class RoomIO implements AutoCloseable {
         this.input.onTrackChanged(this::onInputTrackChanged);
         this.input.onParticipantLinked(this::onParticipantLinked);
         this.input.onParticipantDisconnected(this::onLinkedParticipantDisconnected);
+        this.input.onError(hooks::reportError);
     }
     /** Starts listeners and output publication without waiting for a remote subscriber. */
     public CompletableFuture<Void> start() {
@@ -132,6 +139,7 @@ public final class RoomIO implements AutoCloseable {
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) return;
+        participantEpoch.incrementAndGet();
         closeQuietly(eventRegistration); eventRegistration = null;
         closeQuietly(disconnectRegistration); disconnectRegistration = null;
         if (chatRegistered) {
@@ -144,6 +152,9 @@ public final class RoomIO implements AutoCloseable {
         try { readers = new ArrayList<>(pendingReaders); pendingReaders.clear(); }
         finally { readersLock.unlock(); }
         for (TextReaderPort reader : readers) closeQuietly(reader);
+        chatLock.lock();
+        try { chatQueues.clear(); }
+        finally { chatLock.unlock(); }
         closeQuietly(input); closeQuietly(agentTranscription);
         closeQuietly(userTranscription); closeQuietly(output);
     }
@@ -196,6 +207,7 @@ public final class RoomIO implements AutoCloseable {
         } finally { stateLock.unlock(); }
     }
     private void onParticipantLinked(ParticipantInfo participant) {
+        participantEpoch.incrementAndGet();
         if (userTranscription != null) {
             userTranscription.setSenderIdentity(participant.identity());
             userTranscription.startSegment();
@@ -210,6 +222,7 @@ public final class RoomIO implements AutoCloseable {
         }
     }
     private void onLinkedParticipantDisconnected(ParticipantInfo participant) {
+        participantEpoch.incrementAndGet();
         if (userTranscription != null) {
             userTranscription.startSegment();
             userTranscription.setTrackId(null);
@@ -232,8 +245,12 @@ public final class RoomIO implements AutoCloseable {
             }
         });
     }
-    /** Reads one chat stream off the room callback lane and folds it into the session reply path. */
+    /**
+     * Reads one chat stream off the room callback lane, assigns a per-participant monotonic
+     * sequence, and serializes session submission after re-verifying participant epoch.
+     */
     private void onChatText(TextReaderPort reader, String participantIdentity) {
+        long expectedEpoch = participantEpoch.get();
         if (closed.get() || !isAllowedChatSender(participantIdentity)) {
             closeQuietly(reader);
             return;
@@ -252,6 +269,17 @@ public final class RoomIO implements AutoCloseable {
             closeQuietly(reader);
             return;
         }
+        ParticipantChatQueue queue;
+        ChatEntry entry;
+        chatLock.lock();
+        try {
+            queue = chatQueues.computeIfAbsent(participantIdentity, ignored -> new ParticipantChatQueue());
+            long seq = queue.nextSequence++;
+            entry = new ChatEntry(seq, expectedEpoch, participantIdentity);
+            queue.entries.put(seq, entry);
+        } finally {
+            chatLock.unlock();
+        }
         try {
             CompletableFuture<String> read = Objects.requireNonNull(
                     reader.readAll(), "chat readAll future");
@@ -263,28 +291,112 @@ public final class RoomIO implements AutoCloseable {
                     readersLock.unlock();
                 }
                 closeQuietly(reader);
-                if (failure != null) {
-                    if (!closed.get()) {
-                        hooks.reportError(Exceptions.unwrap(failure));
+                boolean startDrain = false;
+                chatLock.lock();
+                try {
+                    entry.completed = true;
+                    entry.text = text;
+                    entry.failure = failure;
+                    if (!closed.get() && !queue.dispatching) {
+                        ChatEntry head = queue.entries.get(queue.nextExpectedSeq);
+                        if (head != null && head.completed) {
+                            queue.dispatching = true;
+                            startDrain = true;
+                        }
                     }
-                } else if (!closed.get() && text != null && !text.isBlank()) {
-                    Thread.ofVirtual().name("roomio-chat-reply").start(() -> {
-                        if (closed.get()) {
-                            return;
-                        }
-                        try {
-                            hooks.generateReply(text);
-                        } catch (Throwable replyFailure) {
-                            hooks.reportError(replyFailure);
-                        }
-                    });
+                } finally {
+                    chatLock.unlock();
+                }
+                if (startDrain) {
+                    Thread.ofVirtual()
+                            .name("roomio-chat-reply-" + participantIdentity)
+                            .start(() -> drainParticipantChat(queue));
                 }
             });
         } catch (Throwable failure) {
             readersLock.lock();
             try { pendingReaders.remove(reader); } finally { readersLock.unlock(); }
             closeQuietly(reader);
-            if (!closed.get()) hooks.reportError(failure);
+            boolean startDrain = false;
+            chatLock.lock();
+            try {
+                entry.completed = true;
+                entry.failure = failure;
+                if (!closed.get() && !queue.dispatching) {
+                    ChatEntry head = queue.entries.get(queue.nextExpectedSeq);
+                    if (head != null && head.completed) {
+                        queue.dispatching = true;
+                        startDrain = true;
+                    }
+                }
+            } finally {
+                chatLock.unlock();
+            }
+            if (startDrain) {
+                Thread.ofVirtual()
+                        .name("roomio-chat-reply-" + participantIdentity)
+                        .start(() -> drainParticipantChat(queue));
+            }
+        }
+    }
+
+    private void drainParticipantChat(ParticipantChatQueue queue) {
+        while (true) {
+            ChatEntry entry;
+            chatLock.lock();
+            try {
+                if (closed.get()) {
+                    queue.dispatching = false;
+                    return;
+                }
+                entry = queue.entries.get(queue.nextExpectedSeq);
+                if (entry == null || !entry.completed) {
+                    queue.dispatching = false;
+                    return;
+                }
+                queue.entries.remove(queue.nextExpectedSeq);
+                queue.nextExpectedSeq++;
+            } finally {
+                chatLock.unlock();
+            }
+            if (closed.get()) {
+                return;
+            }
+            boolean stillValid = participantEpoch.get() == entry.epoch
+                    && isAllowedChatSender(entry.participantIdentity);
+            if (entry.failure != null) {
+                if (stillValid) {
+                    hooks.reportError(Exceptions.unwrap(entry.failure));
+                }
+            } else if (stillValid && entry.text != null && !entry.text.isBlank()) {
+                try {
+                    hooks.generateReply(entry.text);
+                } catch (Throwable replyFailure) {
+                    hooks.reportError(replyFailure);
+                }
+            }
+        }
+    }
+
+    private static final class ParticipantChatQueue {
+        private final TreeMap<Long, ChatEntry> entries = new TreeMap<>();
+        private long nextSequence;
+        private long nextExpectedSeq;
+        private boolean dispatching;
+    }
+
+    private static final class ChatEntry {
+        private final long sequence;
+        private final long epoch;
+        private final String participantIdentity;
+        private boolean completed;
+        private String text;
+        private Throwable failure;
+
+        private ChatEntry(long sequence, long epoch, String participantIdentity) {
+            this.sequence = sequence;
+            this.epoch = epoch;
+            this.participantIdentity = participantIdentity;
         }
     }
     /** Explicit identity overrides kind filtering; otherwise kind and linked identity apply. */

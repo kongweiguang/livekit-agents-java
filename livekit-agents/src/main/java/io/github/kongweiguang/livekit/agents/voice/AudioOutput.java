@@ -50,6 +50,31 @@ public interface AudioOutput extends AutoCloseable {
     /** Waits for the current submission generation and returns its playout cursor. */
     CompletableFuture<PlaybackFinishedEvent> waitForPlayout();
 
+    /**
+     * Marks the start of a new logical speech segment so playhead and segment sample accounting
+     * reset to zero. Outputs without explicit segment tracking can retain this no-op default.
+     */
+    default void beginSegment() {
+    }
+
+    /** Returns whether this output supports non-destructive pause and zero-duplicate resume. */
+    default boolean supportsPauseResume() {
+        return false;
+    }
+
+    /**
+     * Pauses playout non-destructively and returns the playhead reached before pausing. Outputs
+     * without pause/resume support fall back to {@link #clearBufferAndWait()}.
+     */
+    default CompletableFuture<PlaybackFinishedEvent> pausePlayout() {
+        return clearBufferAndWait();
+    }
+
+    /** Resumes playout from the paused sample offset when {@link #supportsPauseResume()} is true. */
+    default CompletableFuture<Void> resumePlayout() {
+        return CompletableFuture.completedFuture(null);
+    }
+
     /** Returns whether this output can report monotonic playhead progress during streaming. */
     default boolean supportsPlayheadReporting() {
         return true;

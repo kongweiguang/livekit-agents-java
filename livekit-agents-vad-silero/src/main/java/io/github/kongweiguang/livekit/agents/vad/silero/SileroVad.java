@@ -101,7 +101,7 @@ public final class SileroVad implements Vad, AutoCloseable {
 
     @Override
     public Capabilities capabilities() {
-        return new Capabilities(true, true);
+        return new Capabilities(true, true, true);
     }
 
     /**

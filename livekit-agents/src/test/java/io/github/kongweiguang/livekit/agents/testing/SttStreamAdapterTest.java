@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.kongweiguang.livekit.agents.CancellationToken;
+import io.github.kongweiguang.livekit.agents.internal.model.SttStreamAdapter;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Stt.SpeechData;
@@ -23,6 +24,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -191,6 +193,232 @@ class SttStreamAdapterTest {
             assertThatThrownBy(() -> stream.pushFrame(frame(2)))
                     .isInstanceOf(java.util.concurrent.CancellationException.class);
         }
+    }
+
+    @Test
+    void hourLongIdleSilenceBoundsMemoryToPreRollOnly() throws Exception {
+        ScriptedVad vad = new ScriptedVad(new FakeClock());
+        RecordingBatchStt batch = new RecordingBatchStt();
+        // 1 hour of 16kHz silence pushed as 1s chunks (3600 frames = 57,600,000 samples)
+        AudioFrame oneSecondSilence = AudioFrame.create(16_000, 1, 16_000);
+
+        try (SttStream stream = Stt.adaptWithVad(batch, vad).openStream(
+                SttOptions.defaults(), CancellationToken.none())) {
+            ScriptedVad.ScriptedVadStream vadStream = vad.latestStream();
+            for (int second = 0; second < 3600; second++) {
+                stream.pushFrame(oneSecondSilence);
+            }
+            awaitCondition(() -> vadStream.frames().size() == 3600);
+
+            // Push 100ms speech after 1h silence -> only 2s pre-roll + 100ms speech retained
+            short[] speech = new short[1600];
+            for (int i = 0; i < speech.length; i++) {
+                speech[i] = 777;
+            }
+            stream.pushFrame(AudioFrame.fromPcm16(speech, 16_000, 1));
+            awaitCondition(() -> vadStream.frames().size() == 3601);
+
+            long totalSamples = 3600L * 16_000L + 1600L;
+            vadStream.emit(vadEvent(VadEvent.Type.START_OF_SPEECH, totalSamples, 100));
+            vadStream.emit(vadEvent(VadEvent.Type.END_OF_SPEECH, totalSamples, 100));
+
+            RecordingBatchStt.Call call = batch.awaitCall();
+            assertThat(call.audio.samplesPerChannel()).isLessThanOrEqualTo(2 * 16_000 + 1600);
+            assertThat(call.audio.pcm16()[call.audio.samplesPerChannel() - 1]).isEqualTo((short) 777);
+            call.future.complete(new SpeechData("after-silence"));
+
+            stream.endInput();
+            awaitCondition(vadStream::inputEnded);
+            vadStream.complete();
+            drain(stream);
+        }
+    }
+
+    @Test
+    void slowBatchAsrNeverSwallowsNextUtteranceFrames() throws Exception {
+        ScriptedVad vad = new ScriptedVad(new FakeClock());
+        RecordingBatchStt batch = new RecordingBatchStt();
+
+        try (SttStream stream = Stt.adaptWithVad(batch, vad).openStream(
+                SttOptions.defaults(), CancellationToken.none())) {
+            ScriptedVad.ScriptedVadStream vadStream = vad.latestStream();
+
+            // Utterance 1: samples [0, 3) with values [1, 2, 3]
+            stream.pushFrame(frame(1, 2, 3));
+            awaitCondition(() -> vadStream.frames().size() == 1);
+            vadStream.emit(vadEvent(VadEvent.Type.START_OF_SPEECH, 3L, 0));
+            vadStream.emit(vadEvent(VadEvent.Type.END_OF_SPEECH, 3L, 0));
+
+            RecordingBatchStt.Call first = batch.awaitCall();
+            assertThat(first.audio.pcm16()).containsExactly((short) 1, (short) 2, (short) 3);
+
+            // While Utterance 1 ASR is still blocked, forward thread pushes Utterance 2 [4, 5, 6]
+            stream.pushFrame(frame(4, 5, 6));
+            awaitCondition(() -> vadStream.frames().size() == 2);
+            vadStream.emit(vadEvent(VadEvent.Type.START_OF_SPEECH, 6L, 0));
+            vadStream.emit(vadEvent(VadEvent.Type.END_OF_SPEECH, 6L, 0));
+
+            // Complete Utterance 1 late; Utterance 2 must still receive strictly [4, 5, 6]
+            first.future.complete(new SpeechData("one"));
+            RecordingBatchStt.Call second = batch.awaitCall();
+            assertThat(second.audio.pcm16()).containsExactly((short) 4, (short) 5, (short) 6);
+            second.future.complete(new SpeechData("two"));
+
+            stream.endInput();
+            awaitCondition(vadStream::inputEnded);
+            vadStream.complete();
+
+            List<SpeechEvent> events = drain(stream);
+            assertThat(events)
+                    .filteredOn(e -> e.type() == SpeechEvent.Type.FINAL_TRANSCRIPT)
+                    .extracting(e -> e.data().text())
+                    .containsExactly("one", "two");
+        }
+    }
+
+    @Test
+    void blockedVadPushDoesNotDeadlockRecognitionLock() throws Exception {
+        CountDownLatch pushEntered = new CountDownLatch(1);
+        CountDownLatch releasePush = new CountDownLatch(1);
+        ScriptedVad backing = new ScriptedVad(new FakeClock());
+        Vad blockingOnSecondPush = new Vad() {
+            private int pushCount;
+
+            @Override
+            public VadStream openStream(CancellationToken cancellationToken) {
+                ScriptedVad.ScriptedVadStream delegate = backing.openStream(cancellationToken);
+                return new VadStream() {
+                    @Override
+                    public void pushFrame(AudioFrame frame) {
+                        delegate.pushFrame(frame);
+                        if (++pushCount == 2) {
+                            pushEntered.countDown();
+                            try {
+                                releasePush.await(2, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void flush() {
+                        delegate.flush();
+                    }
+
+                    @Override
+                    public void endInput() {
+                        delegate.endInput();
+                    }
+
+                    @Override
+                    public AsyncStream<VadEvent> events() {
+                        return delegate.events();
+                    }
+
+                    @Override
+                    public void close() {
+                        delegate.close();
+                    }
+                };
+            }
+        };
+        RecordingBatchStt batch = new RecordingBatchStt();
+
+        try (SttStream stream = Stt.adaptWithVad(batch, blockingOnSecondPush).openStream(
+                SttOptions.defaults(), CancellationToken.none())) {
+            ScriptedVad.ScriptedVadStream vadStream = backing.latestStream();
+            stream.pushFrame(frame(10, 20));
+            awaitCondition(() -> vadStream.frames().size() == 1);
+
+            // Second frame blocks inside vadStream.pushFrame; audioLock must NOT be held across it
+            stream.pushFrame(frame(30, 40));
+            assertThat(pushEntered.await(1, TimeUnit.SECONDS)).isTrue();
+
+            vadStream.emit(vadEvent(VadEvent.Type.START_OF_SPEECH, 2L, 0));
+            vadStream.emit(vadEvent(VadEvent.Type.END_OF_SPEECH, 2L, 0));
+
+            RecordingBatchStt.Call call = batch.awaitCall();
+            assertThat(call.audio.pcm16()).containsExactly((short) 10, (short) 20);
+            call.future.complete(new SpeechData("non-blocking"));
+
+            releasePush.countDown();
+            stream.endInput();
+            awaitCondition(vadStream::inputEnded);
+            vadStream.complete();
+            drain(stream);
+        }
+    }
+
+    @Test
+    void endInputClosesActiveUtteranceWithoutEndOfSpeechEvent() throws Exception {
+        ScriptedVad vad = new ScriptedVad(new FakeClock());
+        RecordingBatchStt batch = new RecordingBatchStt();
+
+        try (SttStream stream = Stt.adaptWithVad(batch, vad).openStream(
+                SttOptions.defaults(), CancellationToken.none())) {
+            ScriptedVad.ScriptedVadStream vadStream = vad.latestStream();
+            stream.pushFrame(frame(7, 8, 9));
+            awaitCondition(() -> vadStream.frames().size() == 1);
+            vadStream.emit(vadEvent(VadEvent.Type.START_OF_SPEECH, 3L, 0));
+
+            stream.endInput();
+            awaitCondition(vadStream::inputEnded);
+            vadStream.complete();
+
+            RecordingBatchStt.Call call = batch.awaitCall();
+            assertThat(call.audio.pcm16()).containsExactly((short) 7, (short) 8, (short) 9);
+            call.future.complete(new SpeechData("eof-tail"));
+
+            List<SpeechEvent> events = drain(stream);
+            assertThat(events).extracting(SpeechEvent::type)
+                    .containsExactly(
+                            SpeechEvent.Type.START_OF_SPEECH,
+                            SpeechEvent.Type.END_OF_SPEECH,
+                            SpeechEvent.Type.FINAL_TRANSCRIPT);
+        }
+    }
+
+    @Test
+    void sharedVadModeReusesUpstreamVadEventsWithoutOpeningPrivateVadStream() throws Exception {
+        ScriptedVad vad = new ScriptedVad(new FakeClock());
+        RecordingBatchStt batch = new RecordingBatchStt();
+        SttStreamAdapter adapter = new SttStreamAdapter(batch, vad);
+
+        try (SttStreamAdapter.SharedVadStream stream = adapter.openSharedStream(
+                SttOptions.defaults(), CancellationToken.none())) {
+            assertThat(vad.streams()).isEmpty();
+            stream.pushFrame(frame(11, 12, 13));
+            stream.onVadEvent(vadEvent(VadEvent.Type.START_OF_SPEECH, 3L, 0));
+            stream.onVadEvent(vadEvent(VadEvent.Type.END_OF_SPEECH, 3L, 0));
+
+            RecordingBatchStt.Call call = batch.awaitCall();
+            assertThat(call.audio.pcm16()).containsExactly((short) 11, (short) 12, (short) 13);
+            call.future.complete(new SpeechData("shared"));
+
+            stream.endInput();
+            stream.completeVadEvents();
+            List<SpeechEvent> events = drain(stream);
+            assertThat(events)
+                    .filteredOn(e -> e.type() == SpeechEvent.Type.FINAL_TRANSCRIPT)
+                    .extracting(e -> e.data().text())
+                    .containsExactly("shared");
+            assertThat(vad.streams()).isEmpty();
+        }
+    }
+
+    private static VadEvent vadEvent(VadEvent.Type type, long sampleIndex, long speechMillis) {
+        return new VadEvent(
+                type,
+                sampleIndex,
+                Duration.ZERO,
+                1.0,
+                type != VadEvent.Type.END_OF_SPEECH,
+                Duration.ofMillis(speechMillis),
+                Duration.ZERO,
+                Duration.ofMillis(speechMillis),
+                Duration.ZERO,
+                Duration.ZERO);
     }
 
     private static AudioFrame frame(int... samples) {

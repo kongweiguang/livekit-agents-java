@@ -5,12 +5,12 @@ package io.github.kongweiguang.livekit.agents.internal.roomio;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.AudioStreamConfig;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.AudioStreamPort;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.ParticipantInfo;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.TrackInfo;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.TrackListener;
+import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import io.github.kongweiguang.livekit.rtc.participant.ParticipantKind;
 import io.github.kongweiguang.livekit.rtc.track.TrackKind;
@@ -19,20 +19,26 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/** Regression tests for ParticipantAudioInput drain lifecycle and track-change ordering. */
+/**
+ * Regression tests for ParticipantAudioInput drain lifecycle, track-epoch filtering, and bounded
+ * stream recovery.
+ */
 @Timeout(5)
 class ParticipantAudioInputTest {
     @Test
@@ -41,34 +47,25 @@ class ParticipantAudioInputTest {
         transport.participants.add(participant("user"));
         ParticipantAudioInput input = new ParticipantAudioInput(
                 transport, RoomOptions.defaults());
-        java.lang.reflect.Field framesField =
-                ParticipantAudioInput.class.getDeclaredField("frames");
-        framesField.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel<AudioFrame>
-                channel = (io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel<AudioFrame>)
-                        framesField.get(input);
-        for (int index = 0; index < 100; index++) {
-            assertThat(channel.trySend(monoFrame())).isTrue();
-        }
         input.start();
         TrackInfo track = track("mic-1", "user");
-        CountDownLatch firstPoll = new CountDownLatch(1);
+        CountDownLatch blockedPoll = new CountDownLatch(1);
         AtomicInteger polls = new AtomicInteger();
-        java.util.concurrent.atomic.AtomicReference<Thread> drainThread =
-                new java.util.concurrent.atomic.AtomicReference<>();
+        AtomicReference<Thread> drainThread = new AtomicReference<>();
         ControlledStream stream = new ControlledStream();
         stream.poller = () -> {
             drainThread.set(Thread.currentThread());
-            polls.incrementAndGet();
-            firstPoll.countDown();
-            return Optional.of(monoFrame());
+            int count = polls.incrementAndGet();
+            if (count == 101) {
+                blockedPoll.countDown();
+            }
+            return Optional.of(monoFrame(count));
         };
         stream.ended = () -> false;
         transport.streams.put("mic-1", stream);
         transport.emitTrackSubscribed(track, participant("user", track));
 
-        assertThat(firstPoll.await(1, TimeUnit.SECONDS)).isTrue();
+        assertThat(blockedPoll.await(2, TimeUnit.SECONDS)).isTrue();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
         while (drainThread.get().getState() != Thread.State.WAITING
                 && System.nanoTime() < deadline) {
@@ -77,7 +74,166 @@ class ParticipantAudioInputTest {
         assertThat(drainThread.get().getState()).isEqualTo(Thread.State.WAITING);
         input.close();
         assertThat(stream.closed).isTrue();
-        assertThat(polls).hasValue(1);
+        assertThat(polls).hasValue(101);
+    }
+
+    /** B20: frames already queued by an old track are discarded once a new track epoch attaches. */
+    @Test
+    void hotSwapDiscardsQueuedFramesFromSupersededTrackEpoch() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        ParticipantInfo user = participant("user");
+        transport.participants.add(user);
+        ParticipantAudioInput input = new ParticipantAudioInput(
+                transport, RoomOptions.defaults());
+        input.start();
+
+        CountDownLatch firstQueued = new CountDownLatch(3);
+        ControlledStream first = new ControlledStream();
+        AtomicInteger firstEmits = new AtomicInteger();
+        first.poller = () -> {
+            int n = firstEmits.incrementAndGet();
+            if (n <= 3) {
+                firstQueued.countDown();
+                return Optional.of(monoFrame(100 + n));
+            }
+            return Optional.empty();
+        };
+        first.ended = () -> false;
+        TrackInfo track1 = track("mic-1", "user");
+        transport.streams.put("mic-1", first);
+        transport.emitTrackSubscribed(track1, participant("user", track1));
+        assertThat(firstQueued.await(1, TimeUnit.SECONDS)).isTrue();
+
+        /* Swap to mic-2 before the consumer reads any of mic-1's buffered frames. */
+        ControlledStream second = new ControlledStream();
+        AtomicInteger secondEmits = new AtomicInteger();
+        second.poller = () -> secondEmits.incrementAndGet() == 1
+                ? Optional.of(monoFrame(201))
+                : Optional.empty();
+        second.ended = () -> false;
+        TrackInfo track2 = track("mic-2", "user");
+        transport.streams.put("mic-2", second);
+        transport.emitTrackSubscribed(track2, participant("user", track1, track2));
+
+        Optional<AudioFrame> frame = input.frames().poll(Duration.ofSeconds(1));
+        assertThat(frame).isPresent();
+        assertThat(frame.orElseThrow().pcm16()).containsExactly(201);
+        assertThat(first.closed).isTrue();
+        input.close();
+    }
+
+    /** B20: unsubscribing the active track invalidates its already-queued frames. */
+    @Test
+    void unsubscribeDiscardsStaleQueuedFrames() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        ParticipantInfo user = participant("user");
+        transport.participants.add(user);
+        ParticipantAudioInput input = new ParticipantAudioInput(
+                transport, RoomOptions.defaults());
+        input.start();
+
+        CountDownLatch queued = new CountDownLatch(1);
+        ControlledStream first = new ControlledStream();
+        AtomicInteger emits = new AtomicInteger();
+        first.poller = () -> {
+            if (emits.incrementAndGet() == 1) {
+                queued.countDown();
+                return Optional.of(monoFrame(77));
+            }
+            return Optional.empty();
+        };
+        first.ended = () -> false;
+        TrackInfo track1 = track("mic-1", "user");
+        transport.streams.put("mic-1", first);
+        transport.emitTrackSubscribed(track1, participant("user", track1));
+        assertThat(queued.await(1, TimeUnit.SECONDS)).isTrue();
+
+        transport.emitTrackUnsubscribed(track1, participant("user"));
+        assertThat(input.frames().poll(Duration.ofMillis(60))).isEmpty();
+        input.close();
+    }
+
+    /**
+     * B21: poll exceptions while the track remains valid trigger bounded resubscription and
+     * report the error without silently dropping audio input.
+     */
+    @Test
+    void pollFailureResubscribesWhileTrackValidAndReportsError() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.participants.add(participant("user"));
+        ParticipantAudioInput input = new ParticipantAudioInput(
+                transport, RoomOptions.defaults());
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        input.onError(errors::add);
+        input.start();
+
+        ControlledStream failingStream = new ControlledStream();
+        AtomicInteger firstPolls = new AtomicInteger();
+        failingStream.poller = () -> {
+            if (firstPolls.incrementAndGet() == 1) {
+                return Optional.of(monoFrame(1));
+            }
+            throw new IllegalStateException("poll failed");
+        };
+        failingStream.ended = () -> false;
+
+        ControlledStream recoveredStream = new ControlledStream();
+        AtomicInteger secondPolls = new AtomicInteger();
+        recoveredStream.poller = () -> secondPolls.incrementAndGet() == 1
+                ? Optional.of(monoFrame(2))
+                : Optional.empty();
+        recoveredStream.ended = () -> false;
+
+        transport.streamQueue.put("mic-1", new ConcurrentLinkedQueue<>(
+                List.of(failingStream, recoveredStream)));
+        TrackInfo track = track("mic-1", "user");
+        transport.emitTrackSubscribed(track, participant("user", track));
+
+        assertThat(input.frames().poll(Duration.ofSeconds(1))).isPresent()
+                .get().satisfies(f -> assertThat(f.pcm16()).containsExactly(1));
+        assertThat(input.frames().poll(Duration.ofSeconds(1))).isPresent()
+                .get().satisfies(f -> assertThat(f.pcm16()).containsExactly(2));
+        assertThat(failingStream.closed).isTrue();
+        assertThat(errors).singleElement().satisfies(error ->
+                assertThat(error).isInstanceOf(IllegalStateException.class).hasMessage("poll failed"));
+        assertThat(transport.openCalls.get()).isEqualTo(2);
+        input.close();
+    }
+
+    /** B21: persistent poll failures exhaust bounded resubscription and detach cleanly. */
+    @Test
+    void persistentPollFailuresStopAfterBoundedRetries() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.participants.add(participant("user"));
+        ParticipantAudioInput input = new ParticipantAudioInput(
+                transport, RoomOptions.defaults());
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        CountDownLatch detached = new CountDownLatch(1);
+        input.onError(errors::add);
+        input.onTrackChanged(t -> {
+            if (t == null) {
+                detached.countDown();
+            }
+        });
+        input.start();
+
+        Queue<ControlledStream> broken = new ConcurrentLinkedQueue<>();
+        for (int i = 0; i < 5; i++) {
+            ControlledStream s = new ControlledStream();
+            s.poller = () -> {
+                throw new IllegalStateException("persistent poll failure");
+            };
+            s.ended = () -> false;
+            broken.add(s);
+        }
+        transport.streamQueue.put("mic-1", broken);
+        TrackInfo track = track("mic-1", "user");
+        transport.emitTrackSubscribed(track, participant("user", track));
+
+        assertThat(detached.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(transport.openCalls.get()).isEqualTo(3);
+        assertThat(errors).hasSize(3);
+        input.close();
     }
 
     @Test
@@ -176,8 +332,16 @@ class ParticipantAudioInputTest {
         return new TrackInfo(id, identity, TrackKind.AUDIO, TrackSource.MICROPHONE);
     }
 
+    private static AudioFrame monoFrame(int... samples) {
+        short[] pcm = new short[samples.length];
+        for (int i = 0; i < samples.length; i++) {
+            pcm[i] = (short) samples[i];
+        }
+        return AudioFrame.fromPcm16(pcm, 48_000, 1);
+    }
+
     private static AudioFrame monoFrame() {
-        return AudioFrame.fromPcm16(new short[] {1, 2, 3}, 48_000, 1);
+        return monoFrame(1, 2, 3);
     }
 
     private static final class ControlledStream implements AudioStreamPort {
@@ -213,6 +377,8 @@ class ParticipantAudioInputTest {
         private final List<TrackListener> subscribedListeners = new CopyOnWriteArrayList<>();
         private final List<TrackListener> unsubscribedListeners = new CopyOnWriteArrayList<>();
         private final Map<String, ControlledStream> streams = new ConcurrentHashMap<>();
+        private final Map<String, Queue<ControlledStream>> streamQueue = new ConcurrentHashMap<>();
+        private final AtomicInteger openCalls = new AtomicInteger();
 
         @Override
         public List<ParticipantInfo> remoteParticipants() {
@@ -245,11 +411,22 @@ class ParticipantAudioInputTest {
 
         @Override
         public AudioStreamPort openAudioStream(TrackInfo track, AudioStreamConfig config) {
+            openCalls.incrementAndGet();
+            Queue<ControlledStream> queued = streamQueue.get(track.trackId());
+            if (queued != null && !queued.isEmpty()) {
+                return queued.poll();
+            }
             return streams.computeIfAbsent(track.trackId(), ignored -> new ControlledStream());
         }
 
         private void emitTrackSubscribed(TrackInfo track, ParticipantInfo participant) {
             for (TrackListener listener : subscribedListeners) {
+                listener.onTrack(track, participant);
+            }
+        }
+
+        private void emitTrackUnsubscribed(TrackInfo track, ParticipantInfo participant) {
+            for (TrackListener listener : unsubscribedListeners) {
                 listener.onTrack(track, participant);
             }
         }

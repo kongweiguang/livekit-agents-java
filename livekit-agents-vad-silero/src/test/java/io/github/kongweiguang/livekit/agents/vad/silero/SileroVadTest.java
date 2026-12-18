@@ -90,10 +90,11 @@ class SileroVadTest {
         try (SileroVad vad = SileroVad.load()) {
             assertThat(vad.capabilities().streaming()).isTrue();
             assertThat(vad.capabilities().inferenceDoneEvents()).isTrue();
+            assertThat(vad.capabilities().rawSilenceTracking()).isTrue();
             SileroVadOptions options = vad.options();
             assertThat(options.sampleRate()).isEqualTo(16000);
             assertThat(options.minSpeechDuration()).isEqualTo(Duration.ofMillis(50));
-            assertThat(options.minSilenceDuration()).isEqualTo(Duration.ofMillis(550));
+            assertThat(options.minSilenceDuration()).isEqualTo(Duration.ofMillis(250));
             assertThat(options.prefixPaddingDuration()).isEqualTo(Duration.ofMillis(500));
             assertThat(options.maxBufferedSpeech()).isEqualTo(Duration.ofSeconds(60));
             assertThat(options.activationThreshold()).isEqualTo(0.5f);
@@ -198,7 +199,7 @@ class SileroVadTest {
     }
 
     @Test
-    void flushResetsModelStateContextFilterTimestampAndBuffers() {
+    void flushPreservesStateWhileResetClearsModelStateContextFilterAndCounters() {
         SileroVadOptions options = SileroVadOptions.builder()
                 .minSpeechDuration(Duration.ofMillis(64))
                 .minSilenceDuration(Duration.ofSeconds(1))
@@ -214,23 +215,120 @@ class SileroVadTest {
             VadEvent first = stream.events().poll(Duration.ofSeconds(1)).orElseThrow();
             assertThat(first.probability()).isCloseTo(0.9, within(1e-6));
             assertThat(first.timestamp()).isEqualTo(Duration.ofMillis(32));
+            assertThat(first.sampleIndex()).isEqualTo(512L);
 
+            // flush() must keep stream active and preserve RNN state/counters
+            stream.flush();
             stream.pushFrame(signalFrame(16000, 1, 512, (short) 1000));
             VadEvent second = stream.events().poll(Duration.ofSeconds(1)).orElseThrow();
             assertThat(second.probability()).isCloseTo(0.38, within(1e-6));
             assertThat(second.timestamp()).isEqualTo(Duration.ofMillis(64));
+            assertThat(second.sampleIndex()).isEqualTo(1024L);
 
-            stream.flush();
+            // reset() must clear RNN state, exp filter, and sample counters
+            stream.reset();
             stream.pushFrame(signalFrame(16000, 1, 512, (short) 1000));
-            VadEvent afterFlush = stream.events().poll(Duration.ofSeconds(1)).orElseThrow();
-            assertThat(afterFlush.probability())
-                    .as("exp filter and RNN state must be reset by flush")
+            VadEvent afterReset = stream.events().poll(Duration.ofSeconds(1)).orElseThrow();
+            assertThat(afterReset.probability())
+                    .as("exp filter and RNN state must be cleared by reset")
                     .isCloseTo(0.9, within(1e-6));
-            assertThat(afterFlush.timestamp()).isEqualTo(Duration.ofMillis(32));
-            assertThat(afterFlush.speechDuration()).isEqualTo(Duration.ZERO);
-            assertThat(afterFlush.type()).isEqualTo(Type.INFERENCE_DONE);
+            assertThat(afterReset.timestamp()).isEqualTo(Duration.ofMillis(32));
+            assertThat(afterReset.sampleIndex()).isEqualTo(512L);
+            assertThat(afterReset.speechDuration()).isEqualTo(Duration.ZERO);
+            assertThat(afterReset.type()).isEqualTo(Type.INFERENCE_DONE);
             stream.endInput();
             stream.close();
+        }
+    }
+
+    @Test
+    void rawSilenceAndSpeechCountersAndSampleIndexAreExposedForSpeculativeEot() {
+        SileroVadOptions options = SileroVadOptions.builder()
+                .minSpeechDuration(Duration.ofMillis(32))
+                .minSilenceDuration(Duration.ofMillis(250))
+                .build();
+        SileroProbabilityModel amplitudeModel = state -> {
+            float[] input = state.inputBuffer();
+            for (int i = state.contextSize(); i < input.length; i++) {
+                if (Math.abs(input[i]) > 0.01f) {
+                    return 0.95f;
+                }
+            }
+            return 0.0f;
+        };
+        try (SileroVad vad = SileroVad.withProbabilityModel(options, amplitudeModel)) {
+            VadStream stream = vad.openStream(CancellationToken.none());
+            // 2 speech windows (64ms) + 8 silence windows (256ms >= 250ms)
+            stream.pushFrame(signalFrame(16000, 1, 1024, (short) 1000));
+            stream.pushFrame(AudioFrame.create(16000, 1, 512 * 8));
+            stream.endInput();
+
+            List<VadEvent> events = drain(stream);
+            List<VadEvent> inferences = eventsOfType(events, Type.INFERENCE_DONE);
+            assertThat(inferences).hasSize(10);
+            // Window 7 silence (index 8 overall) = 224ms >= 200ms preemptive EOT trigger before EOS
+            VadEvent seventhSilence = inferences.get(8);
+            assertThat(seventhSilence.speaking()).isTrue();
+            assertThat(seventhSilence.rawAccumulatedSilence()).isEqualTo(Duration.ofMillis(224));
+            assertThat(seventhSilence.rawAccumulatedSpeech()).isEqualTo(Duration.ZERO);
+            assertThat(seventhSilence.sampleIndex()).isEqualTo(9 * 512L);
+            assertThat(seventhSilence.inferenceDuration()).isGreaterThanOrEqualTo(Duration.ZERO);
+
+            VadEvent end = eventsOfType(events, Type.END_OF_SPEECH).getFirst();
+            assertThat(end.speaking()).isFalse();
+            assertThat(end.sampleIndex()).isEqualTo(10 * 512L);
+            assertThat(end.silenceDuration()).isEqualTo(Duration.ofMillis(256));
+            assertThat(end.rawAccumulatedSilence()).isEqualTo(Duration.ofMillis(256));
+            assertThat(end.speechDuration()).isEqualTo(Duration.ofMillis(64));
+        }
+    }
+
+    @Test
+    void sampleRateSwitching48kTo16kTo48kRecoversWithoutDroppingFrames() {
+        try (SileroVad vad = SileroVad.withProbabilityModel(
+                SileroVadOptions.defaults(), state -> 0.0f)) {
+            VadStream stream = vad.openStream(CancellationToken.none());
+            // 10 x 20ms at 48kHz = 200ms, 10 x 20ms at 16kHz = 200ms, 10 x 20ms at 48kHz = 200ms -> 600ms total (~18 windows)
+            for (int i = 0; i < 10; i++) {
+                stream.pushFrame(AudioFrame.create(48_000, 2, 960));
+            }
+            for (int i = 0; i < 10; i++) {
+                stream.pushFrame(AudioFrame.create(16_000, 1, 320));
+            }
+            for (int i = 0; i < 10; i++) {
+                stream.pushFrame(AudioFrame.create(48_000, 1, 960));
+            }
+            stream.endInput();
+
+            List<VadEvent> inferences = eventsOfType(drain(stream), Type.INFERENCE_DONE);
+            assertThat(inferences).hasSize(18);
+            assertThat(inferences.getLast().sampleIndex()).isEqualTo(18 * 512L);
+            assertThat(inferences.getLast().timestamp()).isEqualTo(Duration.ofMillis(18 * 32L));
+        }
+    }
+
+    @Test
+    void endInputEmitsClosingEndOfSpeechWhenSpeakingAtEof() {
+        SileroVadOptions options = SileroVadOptions.builder()
+                .minSpeechDuration(Duration.ofMillis(32))
+                .minSilenceDuration(Duration.ofMillis(250))
+                .build();
+        try (SileroVad vad = SileroVad.withProbabilityModel(options, state -> 0.95f)) {
+            VadStream stream = vad.openStream(CancellationToken.none());
+            stream.pushFrame(signalFrame(16_000, 1, 1024, (short) 1000));
+            stream.endInput();
+
+            List<VadEvent> events = drain(stream);
+            assertThat(events).extracting(VadEvent::type)
+                    .containsExactly(
+                            Type.INFERENCE_DONE,
+                            Type.START_OF_SPEECH,
+                            Type.INFERENCE_DONE,
+                            Type.END_OF_SPEECH);
+            VadEvent end = events.getLast();
+            assertThat(end.speaking()).isFalse();
+            assertThat(end.sampleIndex()).isEqualTo(1024L);
+            assertThat(end.speechDuration()).isEqualTo(Duration.ofMillis(64));
         }
     }
 

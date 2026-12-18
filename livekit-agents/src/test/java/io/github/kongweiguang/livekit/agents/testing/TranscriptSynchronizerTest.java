@@ -4,10 +4,10 @@
 package io.github.kongweiguang.livekit.agents.testing;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer;
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer.SynchronizationResult;
+import io.github.kongweiguang.livekit.agents.internal.speech.PlaybackResult;
 import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import java.time.Duration;
@@ -15,11 +15,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.Test;
 
 class TranscriptSynchronizerTest {
@@ -399,25 +401,120 @@ class TranscriptSynchronizerTest {
         assertThat(result.committedText()).isEqualTo("one two ");
     }
 
+    /** B18: caption failures are isolated and cleared on reuse without dropping committed results. */
     @Test
-    void reusingSynchronizerClearsPriorOutputTailFailure() {
+    void reusingSynchronizerClearsPriorOutputTailFailureWithoutDroppingResult() {
         FlakyTextOutput output = new FlakyTextOutput();
-        TranscriptSynchronizer synchronizer = new TranscriptSynchronizer(output);
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        TranscriptSynchronizer synchronizer = new TranscriptSynchronizer(output, errors::add);
         synchronizer.beginSegment();
         output.fail = true;
         synchronizer.pushText("first");
-        synchronizer.finish(Duration.ZERO, false);
-        assertThatThrownBy(synchronizer::awaitOutput)
-                .isInstanceOf(IllegalStateException.class);
+        PlaybackResult first = synchronizer.finishPlayback(Duration.ofSeconds(1), 48_000L, false);
+        assertThat(first.committedText()).isEqualTo("first");
+        assertThat(first.normalCompletion()).isTrue();
+        assertThat(synchronizer.lastOutputError()).isPresent();
+        assertThat(errors).hasSize(1);
 
         synchronizer.beginSegment();
+        assertThat(synchronizer.lastOutputError()).isEmpty();
         output.fail = false;
         synchronizer.pushText("second");
         SynchronizationResult second = synchronizer.finish(Duration.ZERO, false);
         synchronizer.awaitOutput();
 
         assertThat(second.committedText()).isEqualTo("second");
+        assertThat(synchronizer.lastOutputError()).isEmpty();
         assertThat(output.emittedText()).isEqualTo("second");
+    }
+
+    /** B18: hung TextOutput times out boundedly and preserves authoritative PlaybackResult. */
+    @Test
+    void outputTimeoutIsBoundedAndPreservesCommittedPlaybackResult() {
+        TextOutput hangingOutput = new TextOutput() {
+            @Override
+            public CompletableFuture<Void> sendText(String text) {
+                return new CompletableFuture<>();
+            }
+
+            @Override
+            public CompletableFuture<Void> sendTranscription(String text, boolean finalTranscript) {
+                return new CompletableFuture<>();
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        TranscriptSynchronizer synchronizer = new TranscriptSynchronizer(
+                hangingOutput, Duration.ofMillis(50), errors::add);
+        synchronizer.beginSegment();
+        synchronizer.pushText("authoritative reply");
+
+        PlaybackResult result = synchronizer.finishPlayback(
+                Duration.ofSeconds(2), 96_000L, false);
+
+        assertThat(result.committedText()).isEqualTo("authoritative reply");
+        assertThat(result.normalCompletion()).isTrue();
+        assertThat(result.playedSamples()).isEqualTo(96_000L);
+        assertThat(synchronizer.lastOutputError()).containsInstanceOf(TimeoutException.class);
+        assertThat(errors).singleElement().isInstanceOf(TimeoutException.class);
+    }
+
+    /**
+     * B19: an unmapped/skipped span in the middle only uses local gap estimation and never jumps
+     * past a subsequent known {@link Tts.TimedText}'s start offset or timestamp.
+     */
+    @Test
+    void localUnmappedSpanNeverCrossesFutureKnownTimedSpanBoundary() {
+        Fixture fixture = fixture();
+        fixture.synchronizer().pushText("alpha beta gamma delta");
+        fixture.synchronizer().pushTimedText(timed("alpha ", 0, 1_000));
+        fixture.synchronizer().pushTimedText(timed("unmapped-token ", 1_000, 2_000));
+        fixture.synchronizer().pushTimedText(timed("delta", 6_000, 7_000));
+        fixture.synchronizer().endText();
+        fixture.synchronizer().pushAudioDuration(Duration.ofSeconds(7));
+        fixture.synchronizer().endAudio();
+
+        /* At 3.5s, fallback must stay within "beta gamma " and never emit "delta" (starts at 6s). */
+        fixture.synchronizer().advancePlayhead(Duration.ofMillis(3_500));
+        assertThat(fixture.output().emittedText()).startsWith("alpha ");
+        assertThat(fixture.output().emittedText()).doesNotContain("delta");
+
+        /* At 6.0s (start of "delta"), the full gap before "delta" is released, still excluding "delta". */
+        fixture.synchronizer().advancePlayhead(Duration.ofSeconds(6));
+        assertThat(fixture.output().emittedText()).isEqualTo("alpha beta gamma ");
+
+        /* At 7.0s (end of "delta"), "delta" is released cleanly. */
+        fixture.synchronizer().advancePlayhead(Duration.ofSeconds(7));
+        assertThat(fixture.output().emittedText()).isEqualTo("alpha beta gamma delta");
+    }
+
+    /** B19: monotonic span cursor scales cleanly across hundreds of word-level timed spans. */
+    @Test
+    void monotonicSpanCursorAdvancesAccuratelyAcrossManyWordSpans() {
+        Fixture fixture = fixture();
+        StringBuilder full = new StringBuilder();
+        for (int i = 0; i < 400; i++) {
+            String word = "w" + i + " ";
+            full.append(word);
+        }
+        fixture.synchronizer().pushText(full.toString());
+        for (int i = 0; i < 400; i++) {
+            fixture.synchronizer().pushTimedText(
+                    timed("w" + i + " ", i * 100L, (i + 1) * 100L));
+        }
+        fixture.synchronizer().endText();
+        fixture.synchronizer().endAudio();
+
+        fixture.synchronizer().advancePlayhead(Duration.ofMillis(20_000));
+        SynchronizationResult result = fixture.synchronizer()
+                .finish(Duration.ofMillis(20_000), true);
+
+        assertThat(result.committedText()).endsWith("w199 ");
+        assertThat(result.committedText()).doesNotContain("w200 ");
+        assertThat(fixture.output().emittedText()).isEqualTo(result.committedText());
     }
 
     @Test

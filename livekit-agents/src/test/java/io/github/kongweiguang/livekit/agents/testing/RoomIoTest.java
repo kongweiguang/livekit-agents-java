@@ -389,15 +389,16 @@ class RoomIoTest {
         roomIO.close();
     }
 
+    /** B30: playhead reporting remains enabled even when remote transcription sync is disabled. */
     @Test
-    void syncTranscriptionOptionControlsPlayheadReporting() {
+    void syncTranscriptionOptionDoesNotDisablePlayheadReporting() {
         RoomIO disabled = new RoomIO(
                 new FakeTransport(),
                 RoomOptions.builder().syncTranscription(false).build(),
                 new FakeHooks());
         RoomIO enabled = new RoomIO(
                 new FakeTransport(), RoomOptions.defaults(), new FakeHooks());
-        assertThat(disabled.audioOutput().supportsPlayheadReporting()).isFalse();
+        assertThat(disabled.audioOutput().supportsPlayheadReporting()).isTrue();
         assertThat(enabled.audioOutput().supportsPlayheadReporting()).isTrue();
         disabled.close();
         enabled.close();
@@ -586,6 +587,75 @@ class RoomIoTest {
         assertThat(input.linkedParticipant()).isPresent();
         assertThat(input.linkedParticipant().orElseThrow().identity()).isEqualTo("agent-bot");
         input.close();
+    }
+
+    /** B22: per-participant chat replies remain strictly ordered even if readAll finishes out of order. */
+    @Test
+    void chatMessagesPreserveArrivalOrderWhenReadAllCompletesOutOfOrder() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.participants.add(participant("user", ParticipantKind.STANDARD));
+        FakeHooks hooks = new FakeHooks();
+        RoomOptions options = RoomOptions.builder()
+                .transcriptionEnabled(false)
+                .closeOnDisconnect(false)
+                .build();
+        RoomIO roomIO = new RoomIO(transport, options, hooks);
+        startReady(roomIO);
+
+        CountDownLatch twoReplies = hooks.expectReplies(2);
+        CompletableFuture<String> firstRead = new CompletableFuture<>();
+        transport.chatReadResult = firstRead;
+        transport.emitChat("user", "first");
+
+        CompletableFuture<String> secondRead = CompletableFuture.completedFuture("second");
+        transport.chatReadResult = secondRead;
+        transport.emitChat("user", "second");
+
+        /* Give any background tasks a chance to run if improperly unserialized. */
+        assertThat(twoReplies.await(40, TimeUnit.MILLISECONDS)).isFalse();
+        assertThat(hooks.replies).isEmpty();
+
+        firstRead.complete("first");
+        assertThat(twoReplies.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(hooks.replies).containsExactly("first", "second");
+        roomIO.close();
+    }
+
+    /** B23: chat stream completed after participant unlink/switch is discarded before reply. */
+    @Test
+    void chatMessageDiscardedWhenParticipantChangesBeforeReadAllCompletes() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        ParticipantInfo user1 = participant("user-1", ParticipantKind.STANDARD);
+        ParticipantInfo user2 = participant("user-2", ParticipantKind.STANDARD);
+        transport.participants.add(user1);
+        FakeHooks hooks = new FakeHooks();
+        RoomOptions options = RoomOptions.builder()
+                .transcriptionEnabled(false)
+                .closeOnDisconnect(false)
+                .build();
+        RoomIO roomIO = new RoomIO(transport, options, hooks);
+        startReady(roomIO);
+
+        CompletableFuture<String> slowRead = new CompletableFuture<>();
+        transport.chatReadResult = slowRead;
+        transport.emitChat("user-1", "stale");
+
+        /* Switch linked participant before user-1's readAll settles. */
+        transport.participants.add(user2);
+        transport.emitParticipantDisconnected(user1);
+        assertThat(roomIO.linkedParticipant())
+                .isPresent()
+                .get()
+                .extracting(ParticipantInfo::identity)
+                .isEqualTo("user-2");
+
+        slowRead.complete("stale message from user-1");
+        CountDownLatch user2Reply = hooks.expectReplies(1);
+        transport.chatReadResult = null;
+        transport.emitChat("user-2", "fresh from user-2");
+        assertThat(user2Reply.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(hooks.replies).containsExactly("fresh from user-2");
+        roomIO.close();
     }
 
     private static void awaitLatch(CountDownLatch latch) {

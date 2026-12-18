@@ -5,6 +5,7 @@ package io.github.kongweiguang.livekit.agents.internal.roomio;
 
 import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel;
+import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.AudioStreamConfig;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.AudioStreamPort;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.ParticipantInfo;
@@ -31,16 +32,24 @@ import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Links one remote participant and seamlessly moves its audio tracks into one bounded channel. */
+/**
+ * Links one remote participant and seamlessly moves its audio tracks into one bounded channel.
+ *
+ * <p>Every queued frame is tagged with a monotonic {@code trackEpoch} so hot-swaps or unsubscribes
+ * immediately invalidate stale frames on the consumer side, and transient stream poll failures
+ * trigger bounded resubscription while reporting errors upstream.
+ */
 public final class ParticipantAudioInput implements AudioInput {
     private static final Logger LOGGER = LoggerFactory.getLogger(ParticipantAudioInput.class);
     private static final Duration POLL_TIMEOUT = Duration.ofMillis(20);
     private static final Duration CLOSE_DRAIN_TIMEOUT = Duration.ofSeconds(2);
     private static final int CHANNEL_CAPACITY = 100;
+    private static final int MAX_STREAM_RECOVERY_ATTEMPTS = 3;
 
     private final RoomTransport transport;
     private final RoomOptions options;
-    private final AsyncChannel<AudioFrame> frames = new AsyncChannel<>(CHANNEL_CAPACITY);
+    private final AsyncChannel<EpochFrame> rawFrames = new AsyncChannel<>(CHANNEL_CAPACITY);
+    private final EpochFilteredStream frames = new EpochFilteredStream();
     private final CancellationToken.Source cancellation = CancellationToken.source();
     private final ReentrantLock stateLock = new ReentrantLock();
     private final ReentrantLock attachLock = new ReentrantLock();
@@ -52,13 +61,17 @@ public final class ParticipantAudioInput implements AudioInput {
             new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<Consumer<ParticipantInfo>> linkListeners =
             new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Consumer<Throwable>> errorListeners =
+            new CopyOnWriteArrayList<>();
     private final List<DrainHandle> drains = new ArrayList<>();
 
     private volatile boolean started;
     private volatile boolean closed;
+    private volatile long trackEpoch;
     private ParticipantInfo linkedParticipant;
     private TrackInfo currentTrack;
     private AudioStreamPort currentStream;
+    private CancellationToken.Source currentStreamCancellation;
     private long streamGeneration;
 
     /** Creates an unstarted input; no native stream is opened until a matching track arrives. */
@@ -133,6 +146,11 @@ public final class ParticipantAudioInput implements AudioInput {
         linkListeners.add(Objects.requireNonNull(listener, "listener"));
     }
 
+    /** Observes non-fatal stream poll failures and exhausted resubscription errors. */
+    public void onError(Consumer<Throwable> listener) {
+        errorListeners.add(Objects.requireNonNull(listener, "listener"));
+    }
+
     /**
      * Stops production and joins every drain thread (bounded) before returning so no poll remains
      * in flight during RTC shutdown.
@@ -143,14 +161,18 @@ public final class ParticipantAudioInput implements AudioInput {
         attachLock.lock();
         try {
             AudioStreamPort oldStream;
+            CancellationToken.Source oldCancel;
             stateLock.lock();
             try {
                 alreadyClosed = closed;
                 oldStream = currentStream;
+                oldCancel = currentStreamCancellation;
                 if (!alreadyClosed) {
                     closed = true;
+                    trackEpoch++;
                     streamGeneration++;
                     currentStream = null;
+                    currentStreamCancellation = null;
                     currentTrack = null;
                     linkedParticipant = null;
                 }
@@ -158,6 +180,9 @@ public final class ParticipantAudioInput implements AudioInput {
                 stateLock.unlock();
             }
             if (!alreadyClosed) {
+                if (oldCancel != null) {
+                    oldCancel.cancel();
+                }
                 closeQuietly(oldStream);
                 notifyTrackChanged(null);
             }
@@ -173,7 +198,7 @@ public final class ParticipantAudioInput implements AudioInput {
             closeQuietly(registration);
         }
         registrations.clear();
-        frames.complete();
+        rawFrames.complete();
         awaitDrains();
     }
 
@@ -203,6 +228,7 @@ public final class ParticipantAudioInput implements AudioInput {
 
     private void onTrackUnsubscribed(TrackInfo track, ParticipantInfo participant) {
         AudioStreamPort oldStream;
+        CancellationToken.Source oldCancel;
         attachLock.lock();
         try {
             stateLock.lock();
@@ -212,12 +238,18 @@ public final class ParticipantAudioInput implements AudioInput {
                         || !currentTrack.participantIdentity().equals(participant.identity())) {
                     return;
                 }
+                trackEpoch++;
                 streamGeneration++;
                 oldStream = currentStream;
+                oldCancel = currentStreamCancellation;
                 currentStream = null;
+                currentStreamCancellation = null;
                 currentTrack = null;
             } finally {
                 stateLock.unlock();
+            }
+            if (oldCancel != null) {
+                oldCancel.cancel();
             }
             closeQuietly(oldStream);
             notifyTrackChanged(null);
@@ -229,6 +261,7 @@ public final class ParticipantAudioInput implements AudioInput {
 
     private void onParticipantDisconnected(ParticipantInfo participant) {
         AudioStreamPort oldStream;
+        CancellationToken.Source oldCancel;
         attachLock.lock();
         try {
             stateLock.lock();
@@ -237,13 +270,19 @@ public final class ParticipantAudioInput implements AudioInput {
                         || !linkedParticipant.identity().equals(participant.identity())) {
                     return;
                 }
+                trackEpoch++;
                 streamGeneration++;
                 oldStream = currentStream;
+                oldCancel = currentStreamCancellation;
                 currentStream = null;
+                currentStreamCancellation = null;
                 currentTrack = null;
                 linkedParticipant = null;
             } finally {
                 stateLock.unlock();
+            }
+            if (oldCancel != null) {
+                oldCancel.cancel();
             }
             closeQuietly(oldStream);
             notifyTrackChanged(null);
@@ -344,6 +383,7 @@ public final class ParticipantAudioInput implements AudioInput {
         attachLock.lock();
         try {
             AudioStreamPort oldStream;
+            CancellationToken.Source oldCancel;
             stateLock.lock();
             try {
                 if (closed || linkedParticipant == null
@@ -356,19 +396,18 @@ public final class ParticipantAudioInput implements AudioInput {
             } finally {
                 stateLock.unlock();
             }
-            AudioStreamConfig config = new AudioStreamConfig(
-                    options.inputSampleRate(),
-                    options.inputChannels(),
-                    options.inputFrameSizeMs(),
-                    options.noiseCancellation());
+            AudioStreamConfig config = streamConfig();
             AudioStreamPort newStream;
             try {
                 newStream = transport.openAudioStream(track, config);
             } catch (Throwable failure) {
                 LOGGER.warn("Failed to open audio track {}", track.trackId(), failure);
+                notifyError(Exceptions.unwrap(failure));
                 return;
             }
+            long epoch;
             long generation;
+            CancellationToken.Source streamCancel = CancellationToken.source();
             stateLock.lock();
             try {
                 if (closed || linkedParticipant == null
@@ -377,11 +416,17 @@ public final class ParticipantAudioInput implements AudioInput {
                     return;
                 }
                 oldStream = currentStream;
+                oldCancel = currentStreamCancellation;
                 currentStream = newStream;
+                currentStreamCancellation = streamCancel;
                 currentTrack = track;
+                epoch = ++trackEpoch;
                 generation = ++streamGeneration;
             } finally {
                 stateLock.unlock();
+            }
+            if (oldCancel != null) {
+                oldCancel.cancel();
             }
             closeQuietly(oldStream);
             notifyTrackChanged(track);
@@ -391,7 +436,7 @@ public final class ParticipantAudioInput implements AudioInput {
                             + "-" + track.trackId())
                     .unstarted(() -> {
                         try {
-                            drain(newStream, generation);
+                            drain(newStream, track, epoch, generation, streamCancel);
                         } finally {
                             removeDrain();
                             done.complete(null);
@@ -404,37 +449,66 @@ public final class ParticipantAudioInput implements AudioInput {
         }
     }
 
+    private AudioStreamConfig streamConfig() {
+        return new AudioStreamConfig(
+                options.inputSampleRate(),
+                options.inputChannels(),
+                options.inputFrameSizeMs(),
+                options.noiseCancellation());
+    }
+
     /**
-     * Drains one native stream into the shared channel.
-     *
-     * <p>Red-line invariant: every iteration polls first. Only an empty poll followed by
-     * {@code isEnded()==true} terminates EOS processing, so buffered tail phonemes are emitted
-     * before the stream is released. A generation check fences frames from a replaced track but
-     * does not terminate or replace the shared channel.
+     * Drains one active track into the shared channel, recovering from transient poll faults via
+     * bounded resubscription while preserving the red-line EOS tail-drain invariant.
      */
-    private void drain(AudioStreamPort stream, long generation) {
+    private void drain(
+            AudioStreamPort initialStream,
+            TrackInfo track,
+            long epoch,
+            long initialGeneration,
+            CancellationToken.Source streamCancel) {
+        AudioStreamPort stream = initialStream;
+        long generation = initialGeneration;
+        int consecutiveFailures = 0;
+        CancellationToken.Registration parentReg = cancellation.onCancel(streamCancel::cancel);
         try {
-            while (!closed) {
+            while (!closed && !streamCancel.isCancelled()) {
                 Optional<AudioFrame> polled;
                 try {
                     polled = stream.pollFrame(POLL_TIMEOUT);
                 } catch (CancellationException stopped) {
                     break;
                 } catch (Throwable failure) {
-                    if (!closed) {
-                        LOGGER.warn("Audio stream polling failed", failure);
+                    if (closed || streamCancel.isCancelled() || !isCurrent(stream, epoch, generation)) {
+                        break;
                     }
-                    break;
+                    Throwable cause = Exceptions.unwrap(failure);
+                    LOGGER.warn("Audio stream polling failed for track {}", track.trackId(), cause);
+                    notifyError(cause);
+                    consecutiveFailures++;
+                    if (consecutiveFailures >= MAX_STREAM_RECOVERY_ATTEMPTS) {
+                        LOGGER.warn("Exceeded max resubscribe attempts ({}) for track {}",
+                                MAX_STREAM_RECOVERY_ATTEMPTS, track.trackId());
+                        break;
+                    }
+                    ReopenedStream reopened = reopenStream(stream, track, epoch, generation);
+                    if (reopened == null) {
+                        break;
+                    }
+                    stream = reopened.stream;
+                    generation = reopened.generation;
+                    continue;
                 }
                 if (polled.isPresent()) {
-                    if (!isCurrent(stream, generation)) {
+                    consecutiveFailures = 0;
+                    if (!isCurrent(stream, epoch, generation)) {
                         continue;
                     }
                     AudioFrame frame = downmixIfRequired(polled.get());
                     try {
-                        frames.send(frame, cancellation);
+                        rawFrames.send(new EpochFrame(frame, epoch), streamCancel);
                     } catch (CancellationException cancelled) {
-                        if (!closed) {
+                        if (!closed && !streamCancel.isCancelled()) {
                             LOGGER.debug("Audio input cancelled during track drain", cancelled);
                         }
                         break;
@@ -451,6 +525,7 @@ public final class ParticipantAudioInput implements AudioInput {
                 }
             }
         } finally {
+            parentReg.close();
             boolean notify = false;
             attachLock.lock();
             try {
@@ -458,6 +533,7 @@ public final class ParticipantAudioInput implements AudioInput {
                 try {
                     if (currentStream == stream) {
                         currentStream = null;
+                        currentStreamCancellation = null;
                         currentTrack = null;
                         streamGeneration++;
                         notify = true;
@@ -475,10 +551,64 @@ public final class ParticipantAudioInput implements AudioInput {
         }
     }
 
-    private boolean isCurrent(AudioStreamPort stream, long generation) {
+    private ReopenedStream reopenStream(
+            AudioStreamPort failedStream, TrackInfo track, long epoch, long expectedGeneration) {
+        attachLock.lock();
+        try {
+            stateLock.lock();
+            try {
+                if (!isCurrentTrackLocked(failedStream, track, epoch, expectedGeneration)) {
+                    return null;
+                }
+            } finally {
+                stateLock.unlock();
+            }
+            closeQuietly(failedStream);
+            AudioStreamPort replacement;
+            try {
+                replacement = transport.openAudioStream(track, streamConfig());
+            } catch (Throwable openFailure) {
+                Throwable unwrapped = Exceptions.unwrap(openFailure);
+                LOGGER.warn("Failed to resubscribe audio track {}", track.trackId(), unwrapped);
+                notifyError(unwrapped);
+                return null;
+            }
+            stateLock.lock();
+            try {
+                if (!isCurrentTrackLocked(failedStream, track, epoch, expectedGeneration)) {
+                    closeQuietly(replacement);
+                    return null;
+                }
+                currentStream = replacement;
+                long newGeneration = ++streamGeneration;
+                return new ReopenedStream(replacement, newGeneration);
+            } finally {
+                stateLock.unlock();
+            }
+        } finally {
+            attachLock.unlock();
+        }
+    }
+
+    private boolean isCurrentTrackLocked(
+            AudioStreamPort stream, TrackInfo track, long epoch, long expectedGeneration) {
+        return !closed
+                && currentStream == stream
+                && trackEpoch == epoch
+                && streamGeneration == expectedGeneration
+                && currentTrack != null
+                && currentTrack.trackId().equals(track.trackId())
+                && linkedParticipant != null
+                && linkedParticipant.identity().equals(track.participantIdentity());
+    }
+
+    private boolean isCurrent(AudioStreamPort stream, long epoch, long generation) {
         stateLock.lock();
         try {
-            return !closed && currentStream == stream && streamGeneration == generation;
+            return !closed
+                    && currentStream == stream
+                    && trackEpoch == epoch
+                    && streamGeneration == generation;
         } finally {
             stateLock.unlock();
         }
@@ -497,6 +627,16 @@ public final class ParticipantAudioInput implements AudioInput {
                 listener.accept(track);
             } catch (Throwable failure) {
                 LOGGER.warn("Audio track listener failed", failure);
+            }
+        }
+    }
+
+    private void notifyError(Throwable error) {
+        for (Consumer<Throwable> listener : errorListeners) {
+            try {
+                listener.accept(error);
+            } catch (Throwable failure) {
+                LOGGER.warn("Audio error listener failed", failure);
             }
         }
     }
@@ -560,6 +700,57 @@ public final class ParticipantAudioInput implements AudioInput {
         } catch (Throwable failure) {
             LOGGER.debug("Failed to close audio input resource", failure);
         }
+    }
+
+    /** Consumer view that drops buffered frames belonging to superseded track epochs. */
+    private final class EpochFilteredStream implements AsyncStream<AudioFrame> {
+        @Override
+        public Optional<AudioFrame> next() {
+            while (true) {
+                Optional<EpochFrame> item = rawFrames.next();
+                if (item.isEmpty()) {
+                    return Optional.empty();
+                }
+                if (item.get().trackEpoch() == trackEpoch) {
+                    return Optional.of(item.get().frame());
+                }
+            }
+        }
+
+        @Override
+        public Optional<AudioFrame> poll(Duration timeout) {
+            Objects.requireNonNull(timeout, "timeout");
+            if (timeout.isNegative()) {
+                throw new IllegalArgumentException("timeout must not be negative");
+            }
+            long deadline = System.nanoTime() + timeout.toNanos();
+            while (true) {
+                long remaining = Math.max(0L, deadline - System.nanoTime());
+                Optional<EpochFrame> item = rawFrames.poll(Duration.ofNanos(remaining));
+                if (item.isEmpty()) {
+                    return Optional.empty();
+                }
+                if (item.get().trackEpoch() == trackEpoch) {
+                    return Optional.of(item.get().frame());
+                }
+            }
+        }
+
+        @Override
+        public boolean isEnded() {
+            return rawFrames.isEnded();
+        }
+
+        @Override
+        public void close() {
+            rawFrames.close();
+        }
+    }
+
+    private record EpochFrame(AudioFrame frame, long trackEpoch) {
+    }
+
+    private record ReopenedStream(AudioStreamPort stream, long generation) {
     }
 
     private record DrainHandle(Thread thread, CompletableFuture<Void> done) {

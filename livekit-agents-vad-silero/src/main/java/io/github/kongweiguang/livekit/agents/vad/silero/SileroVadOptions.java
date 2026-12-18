@@ -11,11 +11,10 @@ import java.util.Objects;
 /**
  * Immutable configuration for {@link SileroVad}.
  *
- * <p>Defaults mirror the official Python {@code livekit-plugins-silero} plugin: 16 kHz model
- * inference, 50 ms minimum speech, 550 ms minimum silence, 500 ms prefix padding, 60 s buffered
- * speech, 0.5 activation threshold, and a {@code max(activation - 0.15, 0.01)} deactivation
- * threshold. Validation lives in the compact constructor so every construction path shares the
- * same invariants.
+ * <p>Defaults align with streaming EOT inference: 16 kHz model inference, 50 ms minimum speech,
+ * 250 ms minimum silence, 500 ms prefix padding, 60 s buffered speech, 0.5 activation threshold,
+ * and a {@code max(activation - 0.15, 0.01)} deactivation threshold. Validation lives in the
+ * compact constructor so every construction path shares the same invariants.
  */
 public record SileroVadOptions(
         int sampleRate,
@@ -32,7 +31,7 @@ public record SileroVadOptions(
     public static final int SUPPORTED_SAMPLE_RATE_16K = 16000;
     public static final int DEFAULT_SAMPLE_RATE = SUPPORTED_SAMPLE_RATE_16K;
     public static final long DEFAULT_MIN_SPEECH_MILLIS = 50L;
-    public static final long DEFAULT_MIN_SILENCE_MILLIS = 550L;
+    public static final long DEFAULT_MIN_SILENCE_MILLIS = 250L;
     public static final long DEFAULT_PREFIX_PADDING_MILLIS = 500L;
     public static final long DEFAULT_MAX_BUFFERED_SPEECH_SECONDS = 60L;
     public static final float DEFAULT_ACTIVATION_THRESHOLD = 0.5f;

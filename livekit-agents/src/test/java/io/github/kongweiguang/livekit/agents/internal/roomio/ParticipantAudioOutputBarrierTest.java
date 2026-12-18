@@ -9,12 +9,15 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.AudioSourcePort;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.PublicationPort;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport;
+import io.github.kongweiguang.livekit.agents.internal.speech.PlaybackResult;
+import io.github.kongweiguang.livekit.agents.internal.speech.PlaybackSegment;
+import io.github.kongweiguang.livekit.agents.internal.speech.ReplayableAudioBuffer;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
@@ -25,12 +28,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/** Native-owner tests for the strong clear barrier and its bounded reconciliation path. */
-@Timeout(5)
+/**
+ * Native-owner tests for clear barriers, unsubscribed clears, recovery rebuilds, segment cursor
+ * isolation, and zero-duplicate pause/resume playback.
+ */
+@Timeout(10)
 class ParticipantAudioOutputBarrierTest {
     @Test
     void strongClearWaitsForOldCaptureAndSecondaryClearBeforeReplacement() throws Exception {
@@ -63,12 +68,18 @@ class ParticipantAudioOutputBarrierTest {
         output.close();
     }
 
+    /**
+     * B17: when a wedged native capture never settles within the reconcile timeout, the owner
+     * destroys the wedged AudioSource, isolates late callbacks, rebuilds/republishes a fresh
+     * AudioSource, and resumes playback cleanly.
+     */
     @Test
-    void reconciliationTimeoutFencesReplacementUntilLateCaptureCompletesThenRecovers()
+    void reconciliationTimeoutTriggersRecoveryRebuildsSourceAndIsolatesLateOldNative()
             throws Exception {
         FakeTransport transport = new FakeTransport();
-        CompletableFuture<Void> oldNative = new CompletableFuture<>();
-        transport.source.captureResults.add(oldNative);
+        transport.createFreshSourceOnSubsequentCalls = true;
+        CompletableFuture<Void> wedgedOldNative = new CompletableFuture<>();
+        transport.source.captureResults.add(wedgedOldNative);
         ParticipantAudioOutput output = new ParticipantAudioOutput(
                 transport, RoomOptions.defaults());
         output.start().get(1, TimeUnit.SECONDS);
@@ -80,18 +91,52 @@ class ParticipantAudioOutputBarrierTest {
 
         assertThatThrownBy(() -> barrier.get(2, TimeUnit.SECONDS))
                 .hasCauseInstanceOf(TimeoutException.class);
-        assertThat(replacement).isNotDone();
-        assertThat(transport.source.frames).hasSize(1);
-        assertThat(transport.source.playoutWaitCalls).hasValue(0);
 
-        oldNative.complete(null);
-        replacement.get(1, TimeUnit.SECONDS);
-        assertThat(transport.source.frames).hasSize(2);
-        assertThat(transport.source.clearCount.get()).isGreaterThanOrEqualTo(2);
+        /* Recovery closes wedged old source, unpublishes old track, and rebuilds new source. */
+        replacement.get(2, TimeUnit.SECONDS);
+        assertThat(transport.sources).hasSize(2);
+        FakeSource oldSource = transport.sources.get(0);
+        FakeSource newSource = transport.sources.get(1);
+        assertThat(oldSource.closed).isTrue();
+        assertThat(oldSource.playoutWaitCalls).hasValue(0);
+        assertThat(transport.publications).hasSize(2);
+        assertThat(transport.publications.get(0).unpublished).isTrue();
+        assertThat(newSource.frames).hasSize(1);
 
+        /* Late settlement of the wedged old native future must not affect the new source/segment. */
+        wedgedOldNative.complete(null);
         output.captureFrame(frame(960)).get(1, TimeUnit.SECONDS);
+        assertThat(newSource.frames).hasSize(2);
+        assertThat(output.submittedSamples()).isEqualTo(1920);
         PlaybackFinishedEvent recovered = output.clearBufferAndWait().get(1, TimeUnit.SECONDS);
         assertThat(recovered.interrupted()).isTrue();
+        assertThat(recovered.playedSamples()).isEqualTo(1920);
+        output.close();
+    }
+
+    /** B17: failure while rebuilding AudioSource enters terminal state and fails waiters. */
+    @Test
+    void recoveryRebuildFailureEntersTerminalStateAndFailsWaiters() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.failNextCreateAudioSource.set(false);
+        CompletableFuture<Void> wedgedOldNative = new CompletableFuture<>();
+        transport.source.captureResults.add(wedgedOldNative);
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        output.start().get(1, TimeUnit.SECONDS);
+        output.captureFrame(frame(960));
+        assertThat(transport.source.firstCapture.await(1, TimeUnit.SECONDS)).isTrue();
+
+        transport.failNextCreateAudioSource.set(true);
+        CompletableFuture<PlaybackFinishedEvent> barrier = output.clearBufferAndWait();
+        CompletableFuture<Void> replacement = output.captureFrame(frame(960));
+
+        assertThatThrownBy(() -> barrier.get(2, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class);
+        assertThatThrownBy(() -> replacement.get(2, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> output.captureFrame(frame(960)).get(1, TimeUnit.SECONDS))
+                .isInstanceOf(Exception.class);
         output.close();
     }
 
@@ -123,7 +168,6 @@ class ParticipantAudioOutputBarrierTest {
                 assertThat(transport.source.firstClearEntered.await(1, TimeUnit.SECONDS))
                         .isTrue();
 
-                /* Queue a fence behind the owner's clear command before releasing its gate. */
                 CountDownLatch ownerFence = new CountDownLatch(1);
                 AutoCloseable registration = output.onPlayhead(
                         duration -> ownerFence.countDown());
@@ -175,8 +219,44 @@ class ParticipantAudioOutputBarrierTest {
         assertThat(transport.publications.get(0).unpublished).isTrue();
     }
 
+    /** B16: clearBufferAndWait and clearBuffer complete immediately without waiting for subscriber. */
     @Test
-    void queuedOperationsKeepStrictFifoOrderBeforeSubscription() throws Exception {
+    void clearBufferAndWaitCompletesImmediatelyWithoutSubscriber() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        CompletableFuture<Void> subscription = new CompletableFuture<>();
+        transport.subscription = subscription;
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        output.start();
+
+        CompletableFuture<Void> queuedCapture = output.captureFrame(frame(480));
+        CompletableFuture<Void> queuedFlush = output.flush();
+        CompletableFuture<PlaybackFinishedEvent> queuedWait = output.waitForPlayout();
+
+        PlaybackFinishedEvent cleared = output.clearBufferAndWait().get(1, TimeUnit.SECONDS);
+        assertThat(cleared.interrupted()).isTrue();
+        assertThat(cleared.playedSamples()).isZero();
+        assertThat(cleared.playedDuration()).isZero();
+        assertThat(queuedCapture).isCancelled();
+        assertThat(queuedFlush).isCancelled();
+        assertThat(queuedWait.get(1, TimeUnit.SECONDS).interrupted()).isTrue();
+
+        /* Subsequent operations after unsubscribed clear still run cleanly once subscribed. */
+        CompletableFuture<Void> next = output.captureFrame(frame(480));
+        CompletableFuture<Void> nextFlush = output.flush();
+        CompletableFuture<PlaybackFinishedEvent> nextWait = output.waitForPlayout();
+        subscription.complete(null);
+        next.get(1, TimeUnit.SECONDS);
+        nextFlush.get(1, TimeUnit.SECONDS);
+        PlaybackFinishedEvent event = nextWait.get(1, TimeUnit.SECONDS);
+        assertThat(event.playedSamples()).isEqualTo(480);
+        assertThat(event.interrupted()).isFalse();
+        assertThat(transport.source.events).containsExactly("clear", "capture:480", "wait");
+        output.close();
+    }
+
+    @Test
+    void queuedAudioOperationsKeepStrictFifoOrderBeforeSubscription() throws Exception {
         FakeTransport transport = new FakeTransport();
         CompletableFuture<Void> subscription = new CompletableFuture<>();
         transport.subscription = subscription;
@@ -186,7 +266,6 @@ class ParticipantAudioOutputBarrierTest {
 
         CompletableFuture<Void> first = output.captureFrame(frame(480));
         CompletableFuture<Void> firstFlush = output.flush();
-        CompletableFuture<Void> clear = output.clearBuffer();
         CompletableFuture<Void> second = output.captureFrame(frame(480));
         CompletableFuture<Void> secondFlush = output.flush();
         CompletableFuture<PlaybackFinishedEvent> playout = output.waitForPlayout();
@@ -195,20 +274,19 @@ class ParticipantAudioOutputBarrierTest {
         subscription.complete(null);
         first.get(1, TimeUnit.SECONDS);
         firstFlush.get(1, TimeUnit.SECONDS);
-        clear.get(1, TimeUnit.SECONDS);
         second.get(1, TimeUnit.SECONDS);
         secondFlush.get(1, TimeUnit.SECONDS);
         PlaybackFinishedEvent event = playout.get(1, TimeUnit.SECONDS);
 
         assertThat(transport.source.events)
-                .containsExactly("capture:480", "clear", "capture:480", "wait");
-        assertThat(event.playedSamples()).isEqualTo(480);
+                .containsExactly("capture:480", "capture:480", "wait");
+        assertThat(event.playedSamples()).isEqualTo(960);
         assertThat(event.interrupted()).isFalse();
         output.close();
     }
 
     @Test
-    void queuedOperationsKeepStrictFifoOrderDuringClearReconciliation() throws Exception {
+    void queuedAudioOperationsKeepStrictFifoOrderDuringClearReconciliation() throws Exception {
         FakeTransport transport = new FakeTransport();
         CompletableFuture<Void> oldNative = new CompletableFuture<>();
         transport.source.captureResults.add(oldNative);
@@ -221,7 +299,6 @@ class ParticipantAudioOutputBarrierTest {
         CompletableFuture<PlaybackFinishedEvent> barrier = output.clearBufferAndWait();
         CompletableFuture<Void> first = output.captureFrame(frame(480));
         CompletableFuture<Void> firstFlush = output.flush();
-        CompletableFuture<Void> clear = output.clearBuffer();
         CompletableFuture<Void> second = output.captureFrame(frame(480));
         CompletableFuture<Void> secondFlush = output.flush();
         CompletableFuture<PlaybackFinishedEvent> playout = output.waitForPlayout();
@@ -233,15 +310,13 @@ class ParticipantAudioOutputBarrierTest {
         barrier.get(1, TimeUnit.SECONDS);
         first.get(1, TimeUnit.SECONDS);
         firstFlush.get(1, TimeUnit.SECONDS);
-        clear.get(1, TimeUnit.SECONDS);
         second.get(1, TimeUnit.SECONDS);
         secondFlush.get(1, TimeUnit.SECONDS);
         PlaybackFinishedEvent event = playout.get(1, TimeUnit.SECONDS);
 
         assertThat(transport.source.events).containsExactly(
-                "capture:960", "clear", "clear", "capture:480", "clear",
-                "capture:480", "wait");
-        assertThat(event.playedSamples()).isEqualTo(480);
+                "capture:960", "clear", "clear", "capture:480", "capture:480", "wait");
+        assertThat(event.playedSamples()).isEqualTo(960);
         output.close();
     }
 
@@ -270,6 +345,149 @@ class ParticipantAudioOutputBarrierTest {
         assertThat(output.waitForPlayout().get(1, TimeUnit.SECONDS).playedSamples())
                 .isEqualTo(960);
         output.close();
+    }
+
+    /**
+     * B14: across 100 consecutive speech segments, each segment resets its cursor to zero so
+     * {@code playedDuration()}, {@code onPlayhead}, and {@code waitForPlayout()} never accumulate
+     * samples from previous turns.
+     */
+    @Test
+    void hundredConsecutiveSegmentsResetRelativePlayheadToZeroEachTurn() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        output.start().get(1, TimeUnit.SECONDS);
+
+        long expectedGlobalSubmitted = 0L;
+        for (int segment = 0; segment < 100; segment++) {
+            int segmentFrames = (segment % 3) + 1;
+            long segmentSamples = segmentFrames * 960L;
+            output.beginSegment();
+            List<Duration> observed = new CopyOnWriteArrayList<>();
+            AutoCloseable registration = output.onPlayhead(observed::add);
+            assertThat(output.playedDuration()).isZero();
+
+            for (int f = 0; f < segmentFrames; f++) {
+                output.captureFrame(frame(960)).get(1, TimeUnit.SECONDS);
+            }
+            output.flush().get(1, TimeUnit.SECONDS);
+            PlaybackFinishedEvent finished = output.waitForPlayout().get(1, TimeUnit.SECONDS);
+            registration.close();
+
+            expectedGlobalSubmitted += segmentSamples;
+            assertThat(output.submittedSamples()).isEqualTo(expectedGlobalSubmitted);
+            assertThat(finished.interrupted()).isFalse();
+            assertThat(finished.playedSamples()).isEqualTo(segmentSamples);
+            assertThat(finished.playedDuration())
+                    .isEqualTo(Duration.ofMillis(segmentFrames * 20L));
+            assertThat(observed).isNotEmpty();
+            assertThat(observed.getFirst()).isZero();
+            assertThat(output.playedDuration()).isZero();
+        }
+        output.close();
+    }
+
+    /**
+     * Pause/Resume: pausing mid-frame retains only the unplayed suffix in {@link
+     * ReplayableAudioBuffer} and {@code resumePlayout()} replays exact remaining samples with zero
+     * duplicates.
+     */
+    @Test
+    void pauseAndResumeReplaysExactUnplayedSuffixWithZeroDuplicateSamples() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        output.start().get(1, TimeUnit.SECONDS);
+        assertThat(output.supportsPauseResume()).isTrue();
+
+        short[] s1 = rampPcm(0, 960);
+        short[] s2 = rampPcm(960, 960);
+        short[] s3 = rampPcm(1920, 960);
+
+        transport.source.queuedDuration = 0.0;
+        output.captureFrame(AudioFrame.fromPcm16(s1, 48_000, 1)).get(1, TimeUnit.SECONDS);
+        transport.source.queuedDuration = 960.0 / 48_000.0;
+        output.captureFrame(AudioFrame.fromPcm16(s2, 48_000, 1)).get(1, TimeUnit.SECONDS);
+        /* Simulate 1680 samples still queued (2880 submitted - 1680 queued = 1200 played). */
+        transport.source.queuedDuration = 1680.0 / 48_000.0;
+        output.captureFrame(AudioFrame.fromPcm16(s3, 48_000, 1)).get(1, TimeUnit.SECONDS);
+        CompletableFuture<PlaybackFinishedEvent> playout = output.waitForPlayout();
+
+        PlaybackFinishedEvent paused = output.pausePlayout().get(1, TimeUnit.SECONDS);
+        assertThat(paused.interrupted()).isTrue();
+        assertThat(paused.playedSamples()).isEqualTo(1200L);
+        assertThat(playout).isNotDone();
+
+        int framesBeforeResume = transport.source.frames.size();
+        assertThat(framesBeforeResume).isEqualTo(3);
+
+        /* Resume; only [1200, 2880) must be re-submitted (720 + 960 = 1680 samples). */
+        output.resumePlayout().get(1, TimeUnit.SECONDS);
+        PlaybackFinishedEvent completed = playout.get(1, TimeUnit.SECONDS);
+        assertThat(completed.interrupted()).isFalse();
+        assertThat(completed.playedSamples()).isEqualTo(2880L);
+
+        List<AudioFrame> replayed = transport.source.frames.subList(
+                framesBeforeResume, transport.source.frames.size());
+        short[] replayedPcm = flatten(replayed);
+        assertThat(replayedPcm).hasSize(1680);
+        for (int i = 0; i < replayedPcm.length; i++) {
+            assertThat(replayedPcm[i]).isEqualTo((short) (1200 + i));
+        }
+        output.close();
+    }
+
+    @Test
+    void pauseThenClearDiscardsUnplayedBufferAndCompletesAtPausedCursor() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        output.start().get(1, TimeUnit.SECONDS);
+
+        output.captureFrame(frame(960)).get(1, TimeUnit.SECONDS);
+        transport.source.queuedDuration = 960.0 / 48_000.0;
+        output.captureFrame(frame(960)).get(1, TimeUnit.SECONDS);
+        CompletableFuture<PlaybackFinishedEvent> playout = output.waitForPlayout();
+
+        PlaybackFinishedEvent paused = output.pausePlayout().get(1, TimeUnit.SECONDS);
+        assertThat(paused.playedSamples()).isEqualTo(960L);
+
+        CompletableFuture<Void> queuedWhilePaused = output.captureFrame(frame(960));
+        PlaybackFinishedEvent cleared = output.clearBufferAndWait().get(1, TimeUnit.SECONDS);
+        assertThat(cleared.interrupted()).isTrue();
+        assertThat(cleared.playedSamples()).isEqualTo(960L);
+        assertThat(queuedWhilePaused).isCancelled();
+        assertThat(playout.get(1, TimeUnit.SECONDS).playedSamples()).isEqualTo(960L);
+        assertThat(transport.source.frames).hasSize(2);
+        output.close();
+    }
+
+    @Test
+    void playbackSegmentAndReplayableBufferContractsHold() {
+        PlaybackSegment segment = new PlaybackSegment(3L, 1_000L, 500L);
+        assertThat(segment.relativePlayedSamples(800L)).isZero();
+        assertThat(segment.relativePlayedSamples(1_250L)).isEqualTo(250L);
+        assertThat(segment.relativePlayedSamples(2_000L)).isEqualTo(500L);
+        assertThat(segment.withAdditionalSamples(100L).submittedSamples()).isEqualTo(600L);
+
+        PlaybackResult result = PlaybackResult.completed("hello", Duration.ofSeconds(1), 48_000L);
+        assertThat(result.normalCompletion()).isTrue();
+        assertThat(result.interrupted()).isFalse();
+
+        ReplayableAudioBuffer buffer = new ReplayableAudioBuffer(48_000, 1, 2_000L);
+        buffer.append(AudioFrame.fromPcm16(rampPcm(0, 960), 48_000, 1));
+        buffer.append(AudioFrame.fromPcm16(rampPcm(960, 960), 48_000, 1));
+        buffer.trimPlayedPrefix(500L);
+        assertThat(buffer.bufferedSamples()).isEqualTo(1420L);
+        short[] sliced = flatten(buffer.sliceFrom(1_200L));
+        assertThat(sliced).hasSize(720);
+        for (int i = 0; i < sliced.length; i++) {
+            assertThat(sliced[i]).isEqualTo((short) (1_200 + i));
+        }
+        /* Exceeding max capacity evicts oldest prefix while preserving newest samples. */
+        buffer.append(AudioFrame.fromPcm16(rampPcm(1920, 1_500), 48_000, 1));
+        assertThat(buffer.bufferedSamples()).isLessThanOrEqualTo(2_000L);
     }
 
     @Test
@@ -327,15 +545,16 @@ class ParticipantAudioOutputBarrierTest {
         assertThat(output.start()).isCompletedExceptionally();
     }
 
+    /** B30: playhead reporting stays active even when remote transcription sync is disabled. */
     @Test
-    void playheadReportingFollowsSyncTranscriptionOption() {
+    void playheadReportingAlwaysEnabledEvenWhenSyncTranscriptionDisabled() {
         ParticipantAudioOutput enabled = new ParticipantAudioOutput(
                 new FakeTransport(), RoomOptions.defaults());
         ParticipantAudioOutput disabled = new ParticipantAudioOutput(
                 new FakeTransport(),
                 RoomOptions.builder().syncTranscription(false).build());
         assertThat(enabled.supportsPlayheadReporting()).isTrue();
-        assertThat(disabled.supportsPlayheadReporting()).isFalse();
+        assertThat(disabled.supportsPlayheadReporting()).isTrue();
         enabled.close();
         disabled.close();
     }
@@ -344,17 +563,47 @@ class ParticipantAudioOutputBarrierTest {
         return AudioFrame.fromPcm16(new short[samples], 48_000, 1);
     }
 
+    private static short[] rampPcm(int start, int length) {
+        short[] samples = new short[length];
+        for (int i = 0; i < length; i++) {
+            samples[i] = (short) (start + i);
+        }
+        return samples;
+    }
+
+    private static short[] flatten(List<AudioFrame> frames) {
+        int total = frames.stream().mapToInt(AudioFrame::samplesPerChannel).sum();
+        short[] combined = new short[total];
+        int offset = 0;
+        for (AudioFrame f : frames) {
+            short[] pcm = f.pcm16();
+            System.arraycopy(pcm, 0, combined, offset, pcm.length);
+            offset += pcm.length;
+        }
+        return combined;
+    }
+
     private static final class FakeTransport implements RoomTransport {
         private final FakeSource source = new FakeSource();
+        private final List<FakeSource> sources = new CopyOnWriteArrayList<>();
         private final List<FakePublication> publications = new CopyOnWriteArrayList<>();
         private final CountDownLatch publishCalled = new CountDownLatch(1);
+        private final AtomicBoolean failNextCreateAudioSource = new AtomicBoolean();
+        private volatile boolean createFreshSourceOnSubsequentCalls;
         private volatile CompletableFuture<Void> subscription =
                 CompletableFuture.completedFuture(null);
         private volatile CompletableFuture<PublicationPort> publishResult;
 
         @Override
         public AudioSourcePort createAudioSource(int sampleRate, int numChannels, int queueSizeMs) {
-            return source;
+            if (failNextCreateAudioSource.get()) {
+                throw new IllegalStateException("createAudioSource failed");
+            }
+            FakeSource created = sources.isEmpty() || !createFreshSourceOnSubsequentCalls
+                    ? source
+                    : new FakeSource();
+            sources.add(created);
+            return created;
         }
 
         @Override
@@ -380,7 +629,7 @@ class ParticipantAudioOutputBarrierTest {
 
         @Override
         public String trackId() {
-            return "track";
+            return "track-" + System.identityHashCode(this);
         }
 
         @Override

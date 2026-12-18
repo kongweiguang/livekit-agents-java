@@ -14,25 +14,21 @@ import io.github.kongweiguang.livekit.agents.vad.silero.internal.LinearResampler
 import io.github.kongweiguang.livekit.agents.vad.silero.internal.SileroModelState;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
- * Push-based per-stream Silero VAD state machine mirroring the official Python stream.
+ * Push-based per-stream Silero VAD state machine.
  *
- * <p>Frame processing is synchronous on the pushing virtual thread so flush/endInput ordering is
- * deterministic and no extra threads are required. Backpressure is bounded by the output event
- * channel; cancellation or close aborts that channel so blocked producers and consumers wake
- * immediately. All mutable buffers are stream-local, allowing one {@link SileroVad} session to be
- * shared concurrently.
+ * <p>Frame processing runs synchronously on the pushing virtual thread so {@link #flush()}, {@link
+ * #endInput()}, and {@link #reset()} ordering is deterministic without extra worker threads. Raw
+ * speech/silence accumulation, sample indices, and inference timings are emitted on every event,
+ * while audio caching is delegated to the shared core ring buffer. Input sample-rate changes
+ * rebuild the internal linear resampler seamlessly without dropping frames.
  */
 final class SileroVadStream implements Vad.VadStream {
-    private static final Logger LOGGER = LoggerFactory.getLogger(SileroVadStream.class);
     private static final int EVENT_CHANNEL_CAPACITY = 512;
     private static final double EXP_FILTER_ALPHA = 0.35;
 
@@ -45,31 +41,22 @@ final class SileroVadStream implements Vad.VadStream {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean inputEnded = new AtomicBoolean();
     private final ExpFilter expFilter = new ExpFilter(EXP_FILTER_ALPHA);
-    private final FloatQueue pendingInput = new FloatQueue();
     private final FloatQueue inferenceSamples = new FloatQueue();
     private final float[] window;
 
     private final double minSpeechSeconds;
     private final double minSilenceSeconds;
-    private final double prefixPaddingSeconds;
-    private final double maxBufferedSpeechSeconds;
     private final double activationThreshold;
     private final double deactivationThreshold;
     private final double windowDuration;
 
     private volatile CancellationToken.Registration cancellationRegistration;
     private int inputSampleRate;
-    private int prefixPaddingSamples;
-    private short[] speechBuffer;
-    private int speechBufferIndex;
-    private boolean speechBufferMaxReached;
     private LinearResampler resampler;
-    private double inputCopyRemainingFract;
 
     private boolean pubSpeaking;
     private double pubSpeechDuration;
     private double pubSilenceDuration;
-    private double pubTimestamp;
     private long pubCurrentSample;
     private double speechThresholdDuration;
     private double silenceThresholdDuration;
@@ -87,8 +74,6 @@ final class SileroVadStream implements Vad.VadStream {
         this.window = new float[modelState.windowSize()];
         this.minSpeechSeconds = toSeconds(options.minSpeechDuration());
         this.minSilenceSeconds = toSeconds(options.minSilenceDuration());
-        this.prefixPaddingSeconds = toSeconds(options.prefixPaddingDuration());
-        this.maxBufferedSpeechSeconds = toSeconds(options.maxBufferedSpeech());
         this.activationThreshold = options.activationThreshold();
         this.deactivationThreshold = options.deactivationThreshold();
         this.windowDuration = modelState.windowSize() / (double) options.sampleRate();
@@ -106,38 +91,40 @@ final class SileroVadStream implements Vad.VadStream {
                 return;
             }
             int frameRate = frame.sampleRate();
-            if (inputSampleRate == 0) {
-                initializeInput(frameRate);
-            } else if (inputSampleRate != frameRate) {
-                LOGGER.error(
-                        "A frame with sample rate {} was pushed to a Silero VAD stream already using {}",
-                        frameRate,
-                        inputSampleRate);
-                return;
-            }
+            configureInputRate(frameRate);
             float[] mono = AudioDownmixer.toMonoNormalized(frame);
-            pendingInput.add(mono, 0, mono.length);
             if (resampler == null) {
                 inferenceSamples.add(mono, 0, mono.length);
             } else {
                 resampler.process(mono, mono.length, inferenceSamples);
             }
-            while (inferenceSamples.size() >= modelState.windowSize()) {
-                cancellationToken.throwIfCancelled();
-                if (closed.get()) {
-                    throw new CancellationException("Silero VAD stream is closed");
-                }
-                inferenceSamples.pollInto(window, modelState.windowSize());
-                processWindow();
-            }
+            drainReadyWindows();
         } finally {
             stateLock.unlock();
         }
     }
 
-    /** Resets RNN state, context, filter, buffers, and published counters per Python sentinel. */
+    /**
+     * Drains all complete pending inference windows while keeping the stream active and preserving
+     * RNN state, filters, and speech/silence counters.
+     */
     @Override
     public void flush() {
+        cancellationToken.throwIfCancelled();
+        stateLock.lock();
+        try {
+            ensureActive();
+            drainReadyWindows();
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    /**
+     * Resets RNN state, context, smoothing filter, resampler, and counters for clean stream reuse.
+     */
+    @Override
+    public void reset() {
         cancellationToken.throwIfCancelled();
         stateLock.lock();
         try {
@@ -148,6 +135,10 @@ final class SileroVadStream implements Vad.VadStream {
         }
     }
 
+    /**
+     * Drains any complete tail windows and emits a closing {@code END_OF_SPEECH} if speech was
+     * still active at EOF before completing the output stream.
+     */
     @Override
     public void endInput() {
         if (closed.get() || inputEnded.get()) {
@@ -159,6 +150,25 @@ final class SileroVadStream implements Vad.VadStream {
                 return;
             }
             inputEnded.set(true);
+            drainReadyWindows();
+            if (pubSpeaking && !closed.get() && !cancellationToken.isCancelled()) {
+                double finalSpeech = Math.max(0.0, pubSpeechDuration - silenceThresholdDuration);
+                pubSpeaking = false;
+                pubSilenceDuration = silenceThresholdDuration;
+                pubSpeechDuration = 0.0;
+                speechThresholdDuration = 0.0;
+                send(new VadEvent(
+                        VadEvent.Type.END_OF_SPEECH,
+                        pubCurrentSample,
+                        samplesToDuration(pubCurrentSample, options.sampleRate()),
+                        0.0,
+                        false,
+                        toDuration(finalSpeech),
+                        toDuration(pubSilenceDuration),
+                        Duration.ZERO,
+                        toDuration(silenceThresholdDuration),
+                        Duration.ZERO));
+            }
             output.complete();
             closeRegistration();
         } finally {
@@ -202,26 +212,41 @@ final class SileroVadStream implements Vad.VadStream {
         }
     }
 
-    /** Allocates buffers at the first input geometry, matching Python's lazy frame setup. */
-    private void initializeInput(int sampleRate) {
-        inputSampleRate = sampleRate;
-        long prefix = (long) (prefixPaddingSeconds * sampleRate);
-        long total = (long) (maxBufferedSpeechSeconds * sampleRate) + prefix;
-        if (prefix < 0 || total <= 0 || total > Integer.MAX_VALUE - 8) {
-            throw new IllegalArgumentException(
-                    "Speech buffer size is out of range for sample rate " + sampleRate);
+    /**
+     * Initializes or rebuilds the resampler when input sample rate changes so mid-stream rate
+     * switches never drop frames.
+     */
+    private void configureInputRate(int frameRate) {
+        if (inputSampleRate == frameRate) {
+            return;
         }
-        prefixPaddingSamples = (int) prefix;
-        speechBuffer = new short[(int) total];
-        resampler = sampleRate == options.sampleRate()
+        if (resampler != null) {
+            resampler.reset();
+        }
+        inputSampleRate = frameRate;
+        resampler = frameRate == options.sampleRate()
                 ? null
-                : new LinearResampler(sampleRate, options.sampleRate());
+                : new LinearResampler(frameRate, options.sampleRate());
     }
 
-    /** Executes one Silero window with exact Python hysteresis and trailing-silence accounting. */
+    private void drainReadyWindows() {
+        while (inferenceSamples.size() >= modelState.windowSize()) {
+            cancellationToken.throwIfCancelled();
+            if (closed.get()) {
+                throw new CancellationException("Silero VAD stream is closed");
+            }
+            inferenceSamples.pollInto(window, modelState.windowSize());
+            processWindow();
+        }
+    }
+
+    /** Executes one Silero window with hysteresis, raw silence/speech tracking, and timings. */
     private void processWindow() {
         modelState.prepareInput(window);
+        long inferStartNanos = System.nanoTime();
         float raw = vad.score(modelState);
+        Duration inferenceDuration =
+                Duration.ofNanos(Math.max(0L, System.nanoTime() - inferStartNanos));
         modelState.commitContext();
 
         double probability = expFilter.apply(raw);
@@ -232,8 +257,7 @@ final class SileroVadStream implements Vad.VadStream {
         double eventProbability = clamp(probability);
 
         pubCurrentSample += modelState.windowSize();
-        pubTimestamp += windowDuration;
-        advanceSpeechBuffer();
+        Duration timestamp = samplesToDuration(pubCurrentSample, options.sampleRate());
 
         boolean isSpeech = probability >= activationThreshold
                 || (pubSpeaking && probability > deactivationThreshold);
@@ -250,11 +274,20 @@ final class SileroVadStream implements Vad.VadStream {
                 isSpeech ? 0.0 : silenceThresholdDuration + windowDuration;
         double reportedSpeechDuration =
                 Math.max(0.0, pubSpeechDuration - trailingSilence);
+        double currentRawSpeech = isSpeech ? speechThresholdDuration + windowDuration : 0.0;
+        double currentRawSilence = isSpeech ? 0.0 : silenceThresholdDuration + windowDuration;
+
         send(new VadEvent(
                 VadEvent.Type.INFERENCE_DONE,
-                toDuration(pubTimestamp),
+                pubCurrentSample,
+                timestamp,
                 eventProbability,
-                toDuration(reportedSpeechDuration)));
+                pubSpeaking,
+                toDuration(reportedSpeechDuration),
+                toDuration(pubSilenceDuration),
+                toDuration(currentRawSpeech),
+                toDuration(currentRawSilence),
+                inferenceDuration));
 
         if (isSpeech) {
             speechThresholdDuration += windowDuration;
@@ -265,96 +298,49 @@ final class SileroVadStream implements Vad.VadStream {
                 pubSpeechDuration = speechThresholdDuration;
                 send(new VadEvent(
                         VadEvent.Type.START_OF_SPEECH,
-                        toDuration(pubTimestamp),
-                        toDuration(pubSpeechDuration)));
+                        pubCurrentSample,
+                        timestamp,
+                        eventProbability,
+                        true,
+                        toDuration(pubSpeechDuration),
+                        Duration.ZERO,
+                        toDuration(speechThresholdDuration),
+                        Duration.ZERO,
+                        inferenceDuration));
             }
         } else {
             silenceThresholdDuration += windowDuration;
             speechThresholdDuration = 0.0;
-            if (!pubSpeaking) {
-                resetWriteCursor();
-            }
             if (pubSpeaking && silenceThresholdDuration >= minSilenceSeconds) {
                 pubSpeaking = false;
                 pubSilenceDuration = silenceThresholdDuration;
+                double finalSpeech = Math.max(0.0, pubSpeechDuration - silenceThresholdDuration);
                 send(new VadEvent(
                         VadEvent.Type.END_OF_SPEECH,
-                        toDuration(pubTimestamp),
-                        toDuration(Math.max(0.0, pubSpeechDuration - silenceThresholdDuration))));
+                        pubCurrentSample,
+                        timestamp,
+                        eventProbability,
+                        false,
+                        toDuration(finalSpeech),
+                        toDuration(pubSilenceDuration),
+                        Duration.ZERO,
+                        toDuration(silenceThresholdDuration),
+                        inferenceDuration));
                 pubSpeechDuration = 0.0;
-                resetWriteCursor();
             }
         }
-    }
-
-    /**
-     * Copies input samples corresponding to the inference window into the speech buffer using the
-     * same fractional drift compensation as the Python plugin.
-     */
-    private void advanceSpeechBuffer() {
-        if (speechBuffer == null) {
-            return;
-        }
-        double resamplingRatio = inputSampleRate / (double) options.sampleRate();
-        double toCopy = modelState.windowSize() * resamplingRatio + inputCopyRemainingFract;
-        int toCopyInt = (int) toCopy;
-        inputCopyRemainingFract = toCopy - toCopyInt;
-
-        int availableSpace = speechBuffer.length - speechBufferIndex;
-        int toCopyBuffer = Math.min(toCopyInt, availableSpace);
-        if (toCopyBuffer > 0) {
-            int copied = pendingInput.copyAndDrop(
-                    toCopyBuffer, speechBuffer, speechBufferIndex);
-            speechBufferIndex += copied;
-            int remaining = toCopyInt - copied;
-            if (remaining > 0) {
-                pendingInput.drop(Math.min(remaining, pendingInput.size()));
-            }
-        } else {
-            pendingInput.drop(Math.min(toCopyInt, pendingInput.size()));
-            if (!speechBufferMaxReached) {
-                speechBufferMaxReached = true;
-                LOGGER.warn(
-                        "max_buffered_speech reached, ignoring further data for the current speech input");
-            }
-        }
-    }
-
-    /** Retains only the prefix-padding tail and resets the write cursor after speech ends. */
-    private void resetWriteCursor() {
-        if (speechBuffer == null || speechBufferIndex <= prefixPaddingSamples) {
-            return;
-        }
-        if (prefixPaddingSamples > 0) {
-            System.arraycopy(
-                    speechBuffer,
-                    speechBufferIndex - prefixPaddingSamples,
-                    speechBuffer,
-                    0,
-                    prefixPaddingSamples);
-        }
-        speechBufferMaxReached = false;
-        speechBufferIndex = prefixPaddingSamples;
     }
 
     private void resetState() {
         modelState.reset();
         expFilter.reset();
-        speechBufferIndex = 0;
-        speechBufferMaxReached = false;
-        if (speechBuffer != null) {
-            Arrays.fill(speechBuffer, (short) 0);
-        }
         pubSpeaking = false;
         pubSpeechDuration = 0.0;
         pubSilenceDuration = 0.0;
-        pubTimestamp = 0.0;
         pubCurrentSample = 0L;
         speechThresholdDuration = 0.0;
         silenceThresholdDuration = 0.0;
-        pendingInput.clear();
         inferenceSamples.clear();
-        inputCopyRemainingFract = 0.0;
         if (inputSampleRate != 0 && inputSampleRate != options.sampleRate()) {
             resampler = new LinearResampler(inputSampleRate, options.sampleRate());
         } else {
@@ -386,5 +372,15 @@ final class SileroVadStream implements Vad.VadStream {
         }
         long nanos = Math.round(seconds * 1_000_000_000.0);
         return Duration.ofNanos(Math.max(0L, nanos));
+    }
+
+    private static Duration samplesToDuration(long samples, int sampleRate) {
+        if (samples <= 0) {
+            return Duration.ZERO;
+        }
+        long seconds = samples / sampleRate;
+        long remainder = samples % sampleRate;
+        long nanos = (remainder * 1_000_000_000L) / sampleRate;
+        return Duration.ofSeconds(seconds, nanos);
     }
 }

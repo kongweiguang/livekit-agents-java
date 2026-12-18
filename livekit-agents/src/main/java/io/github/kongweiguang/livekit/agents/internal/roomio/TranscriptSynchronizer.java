@@ -3,6 +3,7 @@
  */
 package io.github.kongweiguang.livekit.agents.internal.roomio;
 
+import io.github.kongweiguang.livekit.agents.internal.speech.PlaybackResult;
 import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import java.time.Duration;
@@ -10,8 +11,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 /**
  * Maps a deterministic audio playhead to captions and the committed prefix of one speech segment.
@@ -38,6 +41,9 @@ public final class TranscriptSynchronizer {
     private int emittedLength;
     private int mappingCursor;
     private int nextUnmappedSpan;
+    private int settledSpanCursor;
+    private int settledTarget;
+    private Duration settledEndTime = Duration.ZERO;
     private boolean textEnded;
     private boolean audioEnded;
     private boolean segmentActive;
@@ -51,7 +57,21 @@ public final class TranscriptSynchronizer {
 
     /** Creates a synchronizer; a {@code null} output still maintains authoritative committed text. */
     public TranscriptSynchronizer(TextOutput textOutput) {
-        this.outputTail = new TranscriptOutputTail(textOutput);
+        this(textOutput, TranscriptOutputTail.DEFAULT_AWAIT_TIMEOUT, null);
+    }
+
+    /** Creates a synchronizer with an explicit non-fatal caption error handler. */
+    public TranscriptSynchronizer(TextOutput textOutput, Consumer<Throwable> outputErrorHandler) {
+        this(textOutput, TranscriptOutputTail.DEFAULT_AWAIT_TIMEOUT, outputErrorHandler);
+    }
+
+    /** Creates a synchronizer with bounded caption flush waiting and non-fatal error isolation. */
+    public TranscriptSynchronizer(
+            TextOutput textOutput,
+            Duration outputAwaitTimeout,
+            Consumer<Throwable> outputErrorHandler) {
+        this.outputTail = new TranscriptOutputTail(
+                textOutput, outputAwaitTimeout, outputErrorHandler);
     }
 
     /** Starts empty; rotating early is rejected rather than abandoning text without a final result. */
@@ -69,6 +89,9 @@ public final class TranscriptSynchronizer {
             emittedLength = 0;
             mappingCursor = 0;
             nextUnmappedSpan = 0;
+            settledSpanCursor = 0;
+            settledTarget = 0;
+            settledEndTime = Duration.ZERO;
             textEnded = false;
             audioEnded = false;
             finished = false;
@@ -294,38 +317,144 @@ public final class TranscriptSynchronizer {
     }
 
     /**
-     * Releases mapped annotated ranges and interpolates only the active range. Any unmapped or
-     * skipped span falls back to duration/rate pacing so malformed provider annotations never
-     * freeze captions at zero.
+     * Releases mapped annotated ranges using a monotonic span cursor and interpolates only the
+     * active range. Any unmapped or skipped span falls back strictly within its local unmapped
+     * interval and never crosses the next known mapped {@link TimedSpan}'s start offset or time.
      */
     private int timedTargetLocked(Duration position) {
-        int target = 0;
-        boolean useFallback = false;
-        for (TimedSpan span : timedSpans) {
-            if (span.skipped) {
-                useFallback = true;
-                continue;
-            }
-            if (!span.mapped()) {
-                useFallback = true;
+        while (settledSpanCursor < timedSpans.size()) {
+            TimedSpan span = timedSpans.get(settledSpanCursor);
+            if (span.mapped()) {
+                if (position.compareTo(span.timing.endTime()) >= 0) {
+                    settledTarget = Math.max(settledTarget, span.end);
+                    if (span.timing.endTime().compareTo(settledEndTime) > 0) {
+                        settledEndTime = span.timing.endTime();
+                    }
+                    settledSpanCursor++;
+                    continue;
+                }
                 break;
             }
-            Tts.TimedText timing = span.timing;
-            if (position.compareTo(timing.endTime()) >= 0) {
-                target = Math.max(target, span.end);
-            } else if (position.compareTo(timing.startTime()) > 0) {
-                double fraction = seconds(position.minus(timing.startTime()))
-                        / seconds(timing.endTime().minus(timing.startTime()));
-                int localLength = interpolatedPrefix(timing.text(), fraction);
-                if (localLength > 0) {
-                    target = Math.max(target, span.generatedOffsetForPrefix(localLength));
+            if (span.skipped) {
+                int nextMappedIndex = findNextMappedSpanIndexLocked(settledSpanCursor + 1);
+                if (nextMappedIndex >= 0
+                        && position.compareTo(
+                                        timedSpans.get(nextMappedIndex).timing.endTime())
+                                >= 0) {
+                    settledSpanCursor++;
+                    continue;
                 }
             }
+            break;
         }
-        if (useFallback) {
-            target = Math.max(target, fallbackTargetLocked(position));
+
+        int target = settledTarget;
+        int cursorOffset = settledTarget;
+        Duration cursorTime = settledEndTime;
+        int index = settledSpanCursor;
+        while (index < timedSpans.size()) {
+            TimedSpan span = timedSpans.get(index);
+            if (span.mapped()) {
+                Tts.TimedText timing = span.timing;
+                if (position.compareTo(timing.endTime()) >= 0) {
+                    target = Math.max(target, span.end);
+                    cursorOffset = Math.max(cursorOffset, span.end);
+                    if (timing.endTime().compareTo(cursorTime) > 0) {
+                        cursorTime = timing.endTime();
+                    }
+                    index++;
+                    continue;
+                }
+                if (position.compareTo(timing.startTime()) > 0) {
+                    double spanSeconds = seconds(timing.endTime().minus(timing.startTime()));
+                    if (spanSeconds > 0.0) {
+                        double fraction = seconds(position.minus(timing.startTime())) / spanSeconds;
+                        int localLength = interpolatedPrefix(timing.text(), fraction);
+                        if (localLength > 0) {
+                            target = Math.max(target, span.generatedOffsetForPrefix(localLength));
+                        }
+                    }
+                }
+                break;
+            }
+            int nextMappedIndex = findNextMappedSpanIndexLocked(index + 1);
+            if (nextMappedIndex >= 0) {
+                TimedSpan nextMapped = timedSpans.get(nextMappedIndex);
+                Duration upperTime = nextMapped.timing.startTime();
+                int upperOffset = nextMapped.start;
+                if (position.compareTo(upperTime) >= 0) {
+                    target = Math.max(target, upperOffset);
+                    cursorOffset = Math.max(cursorOffset, upperOffset);
+                    if (upperTime.compareTo(cursorTime) > 0) {
+                        cursorTime = upperTime;
+                    }
+                    index = nextMappedIndex;
+                    continue;
+                }
+                target = Math.max(
+                        target,
+                        boundedGapTargetLocked(
+                                cursorOffset, upperOffset, cursorTime, upperTime, position));
+                break;
+            }
+            target = Math.max(
+                    target, tailFallbackTargetLocked(cursorOffset, cursorTime, position));
+            break;
         }
         return Math.min(target, generatedText.length());
+    }
+
+    private int findNextMappedSpanIndexLocked(int fromIndex) {
+        for (int index = fromIndex; index < timedSpans.size(); index++) {
+            if (timedSpans.get(index).mapped()) {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+    private int boundedGapTargetLocked(
+            int startOffset,
+            int endOffset,
+            Duration startTime,
+            Duration endTime,
+            Duration position) {
+        if (endOffset <= startOffset || position.compareTo(startTime) <= 0) {
+            return startOffset;
+        }
+        Duration gapDuration = endTime.minus(startTime);
+        if (!gapDuration.isPositive()) {
+            return startOffset;
+        }
+        double fraction = Math.min(
+                1.0, seconds(position.minus(startTime)) / seconds(gapDuration));
+        CharSequence gapText = generatedText.subSequence(startOffset, endOffset);
+        return Math.min(endOffset, startOffset + interpolatedPrefix(gapText, fraction));
+    }
+
+    private int tailFallbackTargetLocked(int startOffset, Duration startTime, Duration position) {
+        if (startOffset == 0 && !startTime.isPositive()) {
+            return fallbackTargetLocked(position);
+        }
+        if (startOffset >= generatedText.length() || position.compareTo(startTime) <= 0) {
+            return startOffset;
+        }
+        CharSequence tailText = generatedText.subSequence(startOffset, generatedText.length());
+        if (audioEnded) {
+            if (audioDuration.compareTo(startTime) <= 0) {
+                return startOffset;
+            }
+            if (position.compareTo(audioDuration) >= 0) {
+                return generatedText.length();
+            }
+            double fraction = seconds(position.minus(startTime))
+                    / seconds(audioDuration.minus(startTime));
+            long totalUnits = spokenUnits(tailText);
+            return startOffset
+                    + snapToBoundary(tailText, prefixForUnits(tailText, totalUnits * fraction));
+        }
+        double budgetUnits = seconds(position.minus(startTime)) * STREAMING_UNITS_PER_SECOND;
+        return startOffset + snapToBoundary(tailText, prefixForUnits(tailText, budgetUnits));
     }
 
     /** Uses duration ratio after audio ends and speaking-rate budgeting while audio streams. */
@@ -347,7 +476,7 @@ public final class TranscriptSynchronizer {
     }
 
     /** Interpolates by spoken code-point weight, then moves Latin cuts back to a clean boundary. */
-    private static int interpolatedPrefix(String text, double fraction) {
+    private static int interpolatedPrefix(CharSequence text, double fraction) {
         if (fraction <= 0.0 || text.isEmpty()) {
             return 0;
         }
@@ -574,10 +703,34 @@ public final class TranscriptSynchronizer {
         }
     }
 
-    /** Waits for every accepted caption write and the terminal flush before history commit. */
+    /**
+     * Finalizes the segment into an authoritative {@link PlaybackResult} before flushing bounded
+     * caption output, guaranteeing caption errors never lose committed assistant text.
+     */
+    public PlaybackResult finishPlayback(
+            Duration finalPlayedPosition, long playedSamples, boolean interrupted) {
+        SynchronizationResult finalized = finish(finalPlayedPosition, interrupted);
+        PlaybackResult playbackResult = interrupted
+                ? PlaybackResult.interrupted(
+                        finalized.committedText(), finalized.playedPosition(), playedSamples)
+                : PlaybackResult.completed(
+                        finalized.committedText(), finalized.playedPosition(), playedSamples);
+        awaitOutput();
+        return playbackResult;
+    }
+
+    /**
+     * Waits bounded for every accepted caption write and the terminal flush; caption failures or
+     * timeouts are isolated via the configured error callback and never abort history commits.
+     */
     public void awaitOutput() {
         dispatchOutbound();
         outputTail.await();
+    }
+
+    /** Returns the first non-fatal caption error observed during the active segment, if any. */
+    public Optional<Throwable> lastOutputError() {
+        return outputTail.lastError();
     }
 
     /** Rejects use before the first beginSegment while allowing all late calls after finish. */

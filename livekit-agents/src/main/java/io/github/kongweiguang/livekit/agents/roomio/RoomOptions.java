@@ -1,0 +1,175 @@
+/*
+ * @author kongweiguang
+ */
+package io.github.kongweiguang.livekit.agents.roomio;
+
+import io.github.kongweiguang.livekit.rtc.participant.ParticipantKind;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.Objects;
+import java.util.Set;
+
+/** Immutable Direct Room audio, participant-filter, text, and disconnect configuration. */
+public record RoomOptions(
+        String participantIdentity,
+        Set<ParticipantKind> participantKinds,
+        int inputSampleRate,
+        int inputChannels,
+        int inputFrameSizeMs,
+        int outputSampleRate,
+        int outputChannels,
+        boolean noiseCancellation,
+        boolean textInputEnabled,
+        boolean transcriptionEnabled,
+        boolean syncTranscription,
+        boolean closeOnDisconnect) {
+
+    public RoomOptions {
+        Objects.requireNonNull(participantIdentity, "participantIdentity");
+        if (participantIdentity.isBlank()) {
+            throw new IllegalArgumentException("participantIdentity must not be blank");
+        }
+        Objects.requireNonNull(participantKinds, "participantKinds");
+        if (participantKinds.isEmpty()) {
+            throw new IllegalArgumentException("participantKinds must not be empty");
+        }
+        participantKinds = Collections.unmodifiableSet(EnumSet.copyOf(participantKinds));
+        requirePositive(inputSampleRate, "inputSampleRate");
+        requirePositive(inputChannels, "inputChannels");
+        requirePositive(inputFrameSizeMs, "inputFrameSizeMs");
+        requirePositive(outputSampleRate, "outputSampleRate");
+        requirePositive(outputChannels, "outputChannels");
+    }
+
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    public static RoomOptions defaults() {
+        return builder().build();
+    }
+
+    public Builder toBuilder() {
+        return new Builder()
+                .participantIdentity(participantIdentity)
+                .participantKinds(participantKinds)
+                .inputSampleRate(inputSampleRate)
+                .inputChannels(inputChannels)
+                .inputFrameSizeMs(inputFrameSizeMs)
+                .outputSampleRate(outputSampleRate)
+                .outputChannels(outputChannels)
+                .noiseCancellation(noiseCancellation)
+                .textInputEnabled(textInputEnabled)
+                .transcriptionEnabled(transcriptionEnabled)
+                .syncTranscription(syncTranscription)
+                .closeOnDisconnect(closeOnDisconnect);
+    }
+
+    private static void requirePositive(int value, String name) {
+        if (value <= 0) {
+            throw new IllegalArgumentException(name + " must be positive");
+        }
+    }
+
+    public static final class Builder {
+        private String participantIdentity = "agent";
+        private Set<ParticipantKind> participantKinds = EnumSet.allOf(ParticipantKind.class);
+        private int inputSampleRate = 48_000;
+        private int inputChannels = 1;
+        private int inputFrameSizeMs = 20;
+        private int outputSampleRate = 48_000;
+        private int outputChannels = 1;
+        private boolean noiseCancellation;
+        private boolean textInputEnabled = true;
+        private boolean transcriptionEnabled = true;
+        private boolean syncTranscription = true;
+        private boolean closeOnDisconnect = true;
+
+        private Builder() {
+        }
+
+        public Builder participantIdentity(String participantIdentity) {
+            this.participantIdentity = Objects.requireNonNull(
+                    participantIdentity, "participantIdentity");
+            return this;
+        }
+
+        public Builder participantKinds(Set<ParticipantKind> participantKinds) {
+            this.participantKinds = Objects.requireNonNull(participantKinds, "participantKinds");
+            return this;
+        }
+
+        public Builder participantKinds(ParticipantKind... participantKinds) {
+            Objects.requireNonNull(participantKinds, "participantKinds");
+            this.participantKinds = Set.copyOf(Arrays.asList(participantKinds));
+            return this;
+        }
+
+        public Builder inputSampleRate(int inputSampleRate) {
+            this.inputSampleRate = inputSampleRate;
+            return this;
+        }
+
+        public Builder inputChannels(int inputChannels) {
+            this.inputChannels = inputChannels;
+            return this;
+        }
+
+        public Builder inputFrameSizeMs(int inputFrameSizeMs) {
+            this.inputFrameSizeMs = inputFrameSizeMs;
+            return this;
+        }
+
+        public Builder outputSampleRate(int outputSampleRate) {
+            this.outputSampleRate = outputSampleRate;
+            return this;
+        }
+
+        public Builder outputChannels(int outputChannels) {
+            this.outputChannels = outputChannels;
+            return this;
+        }
+
+        public Builder noiseCancellation(boolean noiseCancellation) {
+            this.noiseCancellation = noiseCancellation;
+            return this;
+        }
+
+        public Builder textInputEnabled(boolean textInputEnabled) {
+            this.textInputEnabled = textInputEnabled;
+            return this;
+        }
+
+        public Builder transcriptionEnabled(boolean transcriptionEnabled) {
+            this.transcriptionEnabled = transcriptionEnabled;
+            return this;
+        }
+
+        public Builder syncTranscription(boolean syncTranscription) {
+            this.syncTranscription = syncTranscription;
+            return this;
+        }
+
+        public Builder closeOnDisconnect(boolean closeOnDisconnect) {
+            this.closeOnDisconnect = closeOnDisconnect;
+            return this;
+        }
+
+        public RoomOptions build() {
+            return new RoomOptions(
+                    participantIdentity,
+                    participantKinds,
+                    inputSampleRate,
+                    inputChannels,
+                    inputFrameSizeMs,
+                    outputSampleRate,
+                    outputChannels,
+                    noiseCancellation,
+                    textInputEnabled,
+                    transcriptionEnabled,
+                    syncTranscription,
+                    closeOnDisconnect);
+        }
+    }
+}

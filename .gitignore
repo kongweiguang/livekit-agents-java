@@ -1,0 +1,25 @@
+# @author kongweiguang
+# Build output
+target/
+out/
+*.class
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.settings/
+.project
+.classpath
+
+# Logs, temporary files and local secrets
+*.log
+logs/
+*.tmp
+*.temp
+*.swp
+*~
+.env
+.env.*
+.DS_Store
+Thumbs.db

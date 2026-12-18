@@ -1,0 +1,270 @@
+/*
+ * @author kongweiguang
+ */
+package io.github.kongweiguang.livekit.agents.testing;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import io.github.kongweiguang.livekit.agents.Agent;
+import io.github.kongweiguang.livekit.agents.AgentConfigurationException;
+import io.github.kongweiguang.livekit.agents.AgentSession;
+import io.github.kongweiguang.livekit.agents.AgentState;
+import io.github.kongweiguang.livekit.agents.SessionOptions;
+import io.github.kongweiguang.livekit.agents.UserState;
+import io.github.kongweiguang.livekit.agents.chat.ChatContext;
+import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
+import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
+import io.github.kongweiguang.livekit.agents.tools.Tool;
+import io.github.kongweiguang.livekit.agents.tools.ToolResult;
+import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
+import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnMode;
+import io.github.kongweiguang.livekit.rtc.participant.ParticipantKind;
+import java.time.Duration;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+
+class ConfigurationTest {
+
+    @Test
+    void sessionOptionsDefaultsAndToBuilderPreserveConfiguration() {
+        FakeClock clock = new FakeClock();
+        ScriptedVad vad = new ScriptedVad(clock);
+        ScriptedStt stt = new ScriptedStt(clock);
+        ScriptedLlm llm = new ScriptedLlm(clock);
+        ScriptedTts tts = new ScriptedTts(clock);
+        SessionOptions options = SessionOptions.builder()
+                .vad(vad)
+                .stt(stt)
+                .llm(llm)
+                .tts(tts)
+                .clock(clock)
+                .build();
+
+        assertThat(options.vad()).isSameAs(vad);
+        assertThat(options.stt()).isSameAs(stt);
+        assertThat(options.llm()).isSameAs(llm);
+        assertThat(options.tts()).isSameAs(tts);
+        assertThat(options.turnMode()).isEqualTo(TurnMode.VAD);
+        assertThat(options.turnDetector()).isEmpty();
+        assertThat(options.maxToolSteps()).isEqualTo(8);
+        assertThat(options.userAwayTimeout()).isEqualTo(Duration.ofSeconds(15));
+        assertThat(options.sessionCloseTimeout()).isEqualTo(Duration.ofSeconds(5));
+        assertThat(options.clock()).isSameAs(clock);
+        assertThat(options.endpointing()).isEqualTo(EndpointingOptions.defaults());
+        assertThat(options.interruption()).isEqualTo(InterruptionOptions.defaults());
+
+        SessionOptions copy = options.toBuilder().build();
+        assertThat(copy.vad()).isSameAs(vad);
+        assertThat(copy.clock()).isSameAs(clock);
+        assertThat(copy.turnDetector()).isEmpty();
+    }
+
+    @Test
+    void sessionOptionsRequireProvidersAndEouDetector() {
+        FakeClock clock = new FakeClock();
+        assertThatThrownBy(() -> SessionOptions.builder().build())
+                .isInstanceOf(AgentConfigurationException.class)
+                .hasMessageContaining("required");
+
+        SessionOptions.Builder eou = validOptionsBuilder(clock).turnMode(TurnMode.EOU);
+        assertThatThrownBy(eou::build)
+                .isInstanceOf(AgentConfigurationException.class)
+                .hasMessageContaining("turnDetector");
+        assertThat(eou.turnDetector(new ScriptedTurnDetector(clock)).build().turnDetector())
+                .isPresent();
+    }
+
+    @Test
+    void sessionOptionsValidateNumericAndDurationBoundaries() {
+        FakeClock clock = new FakeClock();
+
+        assertThatThrownBy(() -> validOptionsBuilder(clock).maxToolSteps(0).build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> validOptionsBuilder(clock)
+                .userAwayTimeout(Duration.ZERO)
+                .build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> validOptionsBuilder(clock)
+                .sessionCloseTimeout(Duration.ofNanos(-1))
+                .build())
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void endpointingFactoryAndValidationAreDeterministic() {
+        EndpointingOptions options = EndpointingOptions.fixed(
+                Duration.ofMillis(500), Duration.ofSeconds(3));
+
+        assertThat(options.sttFinalTimeout()).isEqualTo(options.maxDelay());
+        assertThat(EndpointingOptions.fixed(Duration.ZERO, Duration.ZERO).minDelay())
+                .isEqualTo(Duration.ZERO);
+        assertThatThrownBy(() -> EndpointingOptions.fixed(
+                Duration.ofSeconds(2), Duration.ofSeconds(1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> EndpointingOptions.fixed(
+                Duration.ofNanos(-1), Duration.ZERO))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void interruptionDefaultsCustomBuilderAndValidation() {
+        InterruptionOptions defaults = InterruptionOptions.defaults();
+        assertThat(defaults.enabled()).isTrue();
+        assertThat(defaults.minDuration()).isEqualTo(Duration.ofMillis(500));
+        assertThat(defaults.minWords()).isZero();
+        assertThat(defaults.discardAudioIfUninterruptible()).isFalse();
+
+        InterruptionOptions custom = defaults.toBuilder()
+                .enabled(false)
+                .minDuration(Duration.ZERO)
+                .minWords(2)
+                .discardAudioIfUninterruptible(true)
+                .build();
+        assertThat(custom.enabled()).isFalse();
+        assertThat(custom.minDuration()).isEqualTo(Duration.ZERO);
+        assertThat(custom.minWords()).isEqualTo(2);
+        assertThat(custom.discardAudioIfUninterruptible()).isTrue();
+        assertThat(custom.toBuilder().minWords(3).build().minWords()).isEqualTo(3);
+
+        assertThatThrownBy(() -> InterruptionOptions.builder()
+                .minDuration(Duration.ofNanos(-1))
+                .build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("minDuration");
+        assertThatThrownBy(() -> InterruptionOptions.builder().minWords(-1).build())
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void roomOptionsDefaultsAndParticipantKindsAreDefensivelyCopied() {
+        RoomOptions defaults = RoomOptions.defaults();
+        assertThat(defaults.participantIdentity()).isEqualTo("agent");
+        assertThat(defaults.participantKinds()).containsAll(EnumSet.allOf(ParticipantKind.class));
+        assertThat(defaults.inputSampleRate()).isEqualTo(48_000);
+        assertThat(defaults.outputSampleRate()).isEqualTo(48_000);
+        assertThat(defaults.inputFrameSizeMs()).isEqualTo(20);
+        assertThat(defaults.textInputEnabled()).isTrue();
+        assertThat(defaults.transcriptionEnabled()).isTrue();
+        assertThat(defaults.syncTranscription()).isTrue();
+        assertThat(defaults.closeOnDisconnect()).isTrue();
+
+        EnumSet<ParticipantKind> kinds = EnumSet.of(ParticipantKind.STANDARD);
+        RoomOptions options = RoomOptions.builder().participantKinds(kinds).build();
+        kinds.add(ParticipantKind.AGENT);
+
+        assertThat(options.participantKinds()).containsExactly(ParticipantKind.STANDARD);
+        assertThatThrownBy(() -> options.participantKinds().add(ParticipantKind.AGENT))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(options.toBuilder().build().participantKinds())
+                .isEqualTo(options.participantKinds());
+    }
+
+    @Test
+    void roomOptionsRejectInvalidGeometryIdentityAndKinds() {
+        assertThatThrownBy(() -> RoomOptions.builder().participantIdentity(" ").build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> RoomOptions.builder()
+                .participantKinds(new ParticipantKind[0])
+                .build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> RoomOptions.builder().inputSampleRate(0).build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> RoomOptions.builder().inputChannels(0).build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> RoomOptions.builder().inputFrameSizeMs(0).build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> RoomOptions.builder().outputSampleRate(0).build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> RoomOptions.builder().outputChannels(0).build())
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void agentBuilderComposesToolsHooksContextAndNodes() {
+        AtomicInteger enters = new AtomicInteger();
+        Tool tool = Tool.of("lookup", "Lookup", (args, context) -> ToolResult.text("ok"));
+        ChatContext initial = new ChatContext(List.of(ChatMessage.system("system")));
+        Agent agent = Agent.builder()
+                .id("agent-1")
+                .instructions("Be concise")
+                .tool(tool)
+                .chatContext(initial)
+                .onEnter(context -> enters.incrementAndGet())
+                .onUserTurnCompleted((context, chat, message) -> { })
+                .sttNode((delegate, options, token) -> delegate.openStream(options, token))
+                .llmNode((delegate, request, token) -> delegate.chat(request, token))
+                .ttsNode((delegate, options, token) -> delegate.openStream(options, token))
+                .build();
+
+        assertThat(agent.id()).isEqualTo("agent-1");
+        assertThat(agent.instructions()).isEqualTo("Be concise");
+        assertThat(agent.tools()).containsEntry("lookup", tool);
+        assertThat(agent.chatContext()).isSameAs(initial);
+        assertThat(agent.onEnter()).isPresent();
+        assertThat(agent.onUserTurnCompleted()).isPresent();
+        assertThat(agent.sttNode()).isPresent();
+        assertThat(agent.llmNode()).isPresent();
+        assertThat(agent.ttsNode()).isPresent();
+        agent.onEnter().orElseThrow().accept(null);
+        assertThat(enters).hasValue(1);
+        assertThatThrownBy(() -> agent.tools().put("other", tool))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(agent.toBuilder().build().tools()).isEqualTo(agent.tools());
+        assertThatThrownBy(() -> Agent.builder().tool(tool).tool(tool))
+                .isInstanceOf(AgentConfigurationException.class);
+    }
+
+    @Test
+    void agentSessionPhaseZeroFacadeHasExplicitRuntimeBoundary() {
+        FakeClock clock = new FakeClock();
+        AgentSession session = new AgentSession(validOptionsBuilder(clock).build());
+
+        assertThat(session.state()).isEqualTo(AgentState.INITIALIZING);
+        assertThat(session.userState()).isEqualTo(UserState.AWAY);
+        assertThat(session.chatContext().items()).isEmpty();
+        assertThat(session.closed().isDone()).isFalse();
+        assertThatThrownBy(() -> session.say("hello"))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Implemented in Phase 1");
+        assertThatThrownBy(session::generateReply)
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage("Implemented in Phase 1");
+        assertThatThrownBy(() -> session.onEvent(event -> { }))
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> session.updateAgent(Agent.builder().build()))
+                .isInstanceOf(UnsupportedOperationException.class);
+
+        session.close();
+        session.close();
+        assertThat(session.closed().isDone()).isTrue();
+        assertThat(session.closed().join()).isNull();
+        assertThatThrownBy(() -> session.say("hello"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("closed");
+    }
+
+    @Test
+    void agentEouOverrideStillRequiresDetector() {
+        FakeClock clock = new FakeClock();
+        AgentSession session = new AgentSession(validOptionsBuilder(clock).build());
+        Agent eouAgent = Agent.builder().turnMode(TurnMode.EOU).build();
+
+        assertThatThrownBy(() -> session.updateAgent(eouAgent))
+                .isInstanceOf(AgentConfigurationException.class)
+                .hasMessageContaining("turnDetector");
+        session.close();
+    }
+
+    private static SessionOptions.Builder validOptionsBuilder(FakeClock clock) {
+        return SessionOptions.builder()
+                .vad(new ScriptedVad(clock))
+                .stt(new ScriptedStt(clock))
+                .llm(new ScriptedLlm(clock))
+                .tts(new ScriptedTts(clock))
+                .clock(clock);
+    }
+}

@@ -314,9 +314,7 @@ public final class RoomIO implements AutoCloseable {
         }
         String expected = input.linkedParticipant()
                 .map(ParticipantInfo::identity)
-                .orElseGet(() -> ParticipantAudioInput
-                        .explicitParticipantIdentity(options)
-                        .orElse(null));
+                .orElse(options.participantIdentity().orElse(null));
         if (expected != null && !expected.equals(participantIdentity)) {
             closeQuietly(reader);
             return;

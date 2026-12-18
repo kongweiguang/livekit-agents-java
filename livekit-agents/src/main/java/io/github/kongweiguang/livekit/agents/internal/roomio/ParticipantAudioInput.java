@@ -19,11 +19,9 @@ import io.github.kongweiguang.livekit.rtc.track.TrackKind;
 import io.github.kongweiguang.livekit.rtc.track.TrackSource;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -35,7 +33,6 @@ public final class ParticipantAudioInput implements AudioInput {
     private static final Logger LOGGER = LoggerFactory.getLogger(ParticipantAudioInput.class);
     private static final Duration POLL_TIMEOUT = Duration.ofMillis(20);
     private static final int CHANNEL_CAPACITY = 100;
-    private static final String LEGACY_DEFAULT_IDENTITY = "agent";
 
     private final RoomTransport transport;
     private final RoomOptions options;
@@ -70,11 +67,14 @@ public final class ParticipantAudioInput implements AudioInput {
         if (closed) {
             throw new IllegalStateException("Audio input is closed");
         }
-        synchronized (this) {
+        stateLock.lock();
+        try {
             if (started) {
                 return;
             }
             started = true;
+        } finally {
+            stateLock.unlock();
         }
         register(transport.onParticipantConnected(this::onParticipantConnected));
         register(transport.onParticipantDisconnected(this::onParticipantDisconnected));
@@ -162,21 +162,6 @@ public final class ParticipantAudioInput implements AudioInput {
         closeQuietly(oldStream);
         notifyTrackChanged(null);
         frames.complete();
-    }
-
-    /**
-     * Returns the explicit identity, or empty for automatic selection.
-     *
-     * <p>The frozen Phase 0 public RoomOptions uses non-null {@code "agent"} as its default
-     * identity. That sentinel is interpreted as "not specified" here so the public defaults can
-     * retain binary compatibility while Direct Room gains the required auto-link behavior.
-     */
-    static Optional<String> explicitParticipantIdentity(RoomOptions options) {
-        String identity = options.participantIdentity();
-        if (identity == null || identity.isBlank() || LEGACY_DEFAULT_IDENTITY.equals(identity)) {
-            return Optional.empty();
-        }
-        return Optional.of(identity);
     }
 
     private void onParticipantConnected(ParticipantInfo participant) {
@@ -302,24 +287,11 @@ public final class ParticipantAudioInput implements AudioInput {
     }
 
     private boolean isAccepted(ParticipantInfo participant) {
-        Optional<String> explicit = explicitParticipantIdentity(options);
+        Optional<String> explicit = options.participantIdentity();
         if (explicit.isPresent() && !explicit.get().equals(participant.identity())) {
             return false;
         }
-        Set<ParticipantKind> acceptedKinds = acceptedKinds(options);
-        return acceptedKinds.contains(participant.kind());
-    }
-
-    /** The all-kinds Phase 0 default means the SDK default, which excludes agents and egress. */
-    private static Set<ParticipantKind> acceptedKinds(RoomOptions options) {
-        Set<ParticipantKind> configured = options.participantKinds();
-        if (configured.containsAll(EnumSet.allOf(ParticipantKind.class))) {
-            EnumSet<ParticipantKind> defaults = EnumSet.allOf(ParticipantKind.class);
-            defaults.remove(ParticipantKind.AGENT);
-            defaults.remove(ParticipantKind.EGRESS);
-            return defaults;
-        }
-        return configured;
+        return options.participantKinds().contains(participant.kind());
     }
 
     private static boolean isAcceptedAudio(TrackInfo track) {

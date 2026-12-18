@@ -115,7 +115,10 @@ class RoomIoIT {
                     .turnMode(TurnMode.MANUAL)
                     .sessionCloseTimeout(Duration.ofSeconds(5))
                     .build());
-            session.start(Agent.builder().build(), agentRoom, RoomOptions.defaults())
+            session.start(
+                    Agent.builder().build(),
+                    agentRoom,
+                    RoomOptions.builder().participantIdentity(null).build())
                     .get(20, TimeUnit.SECONDS);
 
             awaitCondition("lk.agent.state=listening", () -> {
@@ -187,7 +190,7 @@ class RoomIoIT {
         }
     }
 
-    private static void awaitCondition(String description, BooleanSupplier condition)
+    static void awaitCondition(String description, BooleanSupplier condition)
             throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
         while (!condition.getAsBoolean()) {
@@ -198,7 +201,7 @@ class RoomIoIT {
         }
     }
 
-    private static boolean nativeLibraryAvailable() {
+    static boolean nativeLibraryAvailable() {
         String configured = System.getProperty("livekit.ffi.path");
         if (configured != null && !configured.isBlank()) {
             return true;
@@ -227,12 +230,12 @@ class RoomIoIT {
                 "META-INF/livekit-ffi/" + classifier + "/" + library) != null;
     }
 
-    private static String propertyOrDefault(String key, String fallback) {
+    static String propertyOrDefault(String key, String fallback) {
         String value = System.getProperty(key);
         return value == null || value.isBlank() ? fallback : value;
     }
 
-    private static String firstNonBlank(String... values) {
+    static String firstNonBlank(String... values) {
         for (String value : values) {
             if (value != null && !value.isBlank()) {
                 return value;
@@ -241,7 +244,7 @@ class RoomIoIT {
         return null;
     }
 
-    private static void disconnectQuietly(Room room) {
+    static void disconnectQuietly(Room room) {
         try {
             if (room.isConnected()) {
                 room.disconnect().get(10, TimeUnit.SECONDS);
@@ -251,7 +254,7 @@ class RoomIoIT {
         }
     }
 
-    private static void closeQuietly(Room room) {
+    static void closeQuietly(Room room) {
         try {
             room.close();
         } catch (Throwable ignored) {
@@ -260,7 +263,7 @@ class RoomIoIT {
     }
 
     /** Minimal HS256 LiveKit access token, identical to the RTC live-server test contract. */
-    private static String token(
+    static String token(
             String apiKey, String apiSecret, String roomName, String identity, String name) {
         Base64.Encoder encoder = Base64.getUrlEncoder().withoutPadding();
         String header = encoder.encodeToString(

@@ -8,11 +8,12 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /** Immutable Direct Room audio, participant-filter, text, and disconnect configuration. */
 public record RoomOptions(
-        String participantIdentity,
+        Optional<String> participantIdentity,
         Set<ParticipantKind> participantKinds,
         int inputSampleRate,
         int inputChannels,
@@ -27,9 +28,11 @@ public record RoomOptions(
 
     public RoomOptions {
         Objects.requireNonNull(participantIdentity, "participantIdentity");
-        if (participantIdentity.isBlank()) {
-            throw new IllegalArgumentException("participantIdentity must not be blank");
-        }
+        participantIdentity.ifPresent(identity -> {
+            if (identity.isBlank()) {
+                throw new IllegalArgumentException("participantIdentity must not be blank");
+            }
+        });
         Objects.requireNonNull(participantKinds, "participantKinds");
         if (participantKinds.isEmpty()) {
             throw new IllegalArgumentException("participantKinds must not be empty");
@@ -52,7 +55,7 @@ public record RoomOptions(
 
     public Builder toBuilder() {
         return new Builder()
-                .participantIdentity(participantIdentity)
+                .participantIdentity(participantIdentity.orElse(null))
                 .participantKinds(participantKinds)
                 .inputSampleRate(inputSampleRate)
                 .inputChannels(inputChannels)
@@ -73,8 +76,13 @@ public record RoomOptions(
     }
 
     public static final class Builder {
-        private String participantIdentity = "agent";
-        private Set<ParticipantKind> participantKinds = EnumSet.allOf(ParticipantKind.class);
+        private String participantIdentity;
+        private Set<ParticipantKind> participantKinds = EnumSet.of(
+                ParticipantKind.STANDARD,
+                ParticipantKind.SIP,
+                ParticipantKind.INGRESS,
+                ParticipantKind.CONNECTOR,
+                ParticipantKind.BRIDGE);
         private int inputSampleRate = 48_000;
         private int inputChannels = 1;
         private int inputFrameSizeMs = 20;
@@ -89,9 +97,15 @@ public record RoomOptions(
         private Builder() {
         }
 
+        /**
+         * Sets an exact remote identity, or {@code null} to auto-link the first participant whose
+         * kind is accepted. Blank identities are rejected rather than treated as automatic mode.
+         */
         public Builder participantIdentity(String participantIdentity) {
-            this.participantIdentity = Objects.requireNonNull(
-                    participantIdentity, "participantIdentity");
+            if (participantIdentity != null && participantIdentity.isBlank()) {
+                throw new IllegalArgumentException("participantIdentity must not be blank");
+            }
+            this.participantIdentity = participantIdentity;
             return this;
         }
 
@@ -158,7 +172,7 @@ public record RoomOptions(
 
         public RoomOptions build() {
             return new RoomOptions(
-                    participantIdentity,
+                    Optional.ofNullable(participantIdentity),
                     participantKinds,
                     inputSampleRate,
                     inputChannels,

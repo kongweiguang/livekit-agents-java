@@ -26,9 +26,16 @@ public sealed interface SessionEvent permits SessionEvent.AgentStateChanged,
         }
     }
 
-    record UserInputTranscribed(String text, boolean finalTranscript) implements SessionEvent {
+    record UserInputTranscribed(String text, boolean finalTranscript, String language)
+            implements SessionEvent {
         public UserInputTranscribed {
             Objects.requireNonNull(text, "text");
+            language = language == null || language.isBlank() ? "auto" : language;
+        }
+
+        /** Retains the Phase 0/1 source contract with automatic language detection. */
+        public UserInputTranscribed(String text, boolean finalTranscript) {
+            this(text, finalTranscript, "auto");
         }
     }
 

@@ -85,6 +85,22 @@ class RoomIoTest {
     }
 
     @Test
+    void literalAgentIdentityIsAnExactFilterRatherThanAnAutomaticSentinel() {
+        FakeTransport transport = new FakeTransport();
+        transport.participants.add(participant("user-1", ParticipantKind.STANDARD));
+        transport.participants.add(participant("agent", ParticipantKind.STANDARD));
+        ParticipantAudioInput input = new ParticipantAudioInput(
+                transport,
+                RoomOptions.builder().participantIdentity("agent").build());
+
+        input.start();
+
+        assertThat(input.linkedParticipant()).isPresent();
+        assertThat(input.linkedParticipant().orElseThrow().identity()).isEqualTo("agent");
+        input.close();
+    }
+
+    @Test
     void trackHotSwapKeepsSingleChannelOpenAndDownmixesToMono() throws Exception {
         FakeTransport transport = new FakeTransport();
         ParticipantInfo user = participant("user", ParticipantKind.STANDARD);

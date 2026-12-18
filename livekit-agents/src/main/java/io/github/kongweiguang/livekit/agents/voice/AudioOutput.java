@@ -20,6 +20,14 @@ public interface AudioOutput extends AutoCloseable {
 
     CompletableFuture<Void> captureFrame(AudioFrame frame);
 
+    /**
+     * Flushes delayed resampler samples and a final partial frame. Outputs without buffered
+     * conversion state can retain this no-op default.
+     */
+    default CompletableFuture<Void> flush() {
+        return CompletableFuture.completedFuture(null);
+    }
+
     /** Clears queued audio without assuming that already submitted native captures are cancelled. */
     CompletableFuture<Void> clearQueue();
 

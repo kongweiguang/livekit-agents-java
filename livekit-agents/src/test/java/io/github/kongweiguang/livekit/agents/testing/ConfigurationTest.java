@@ -159,8 +159,15 @@ class ConfigurationTest {
     @Test
     void roomOptionsDefaultsAndParticipantKindsAreDefensivelyCopied() {
         RoomOptions defaults = RoomOptions.defaults();
-        assertThat(defaults.participantIdentity()).isEqualTo("agent");
-        assertThat(defaults.participantKinds()).containsAll(EnumSet.allOf(ParticipantKind.class));
+        assertThat(defaults.participantIdentity()).isEmpty();
+        assertThat(defaults.participantKinds())
+                .containsExactlyInAnyOrder(
+                        ParticipantKind.STANDARD,
+                        ParticipantKind.SIP,
+                        ParticipantKind.INGRESS,
+                        ParticipantKind.CONNECTOR,
+                        ParticipantKind.BRIDGE)
+                .doesNotContain(ParticipantKind.AGENT, ParticipantKind.EGRESS);
         assertThat(defaults.inputSampleRate()).isEqualTo(48_000);
         assertThat(defaults.outputSampleRate()).isEqualTo(48_000);
         assertThat(defaults.inputFrameSizeMs()).isEqualTo(20);
@@ -178,11 +185,19 @@ class ConfigurationTest {
                 .isInstanceOf(UnsupportedOperationException.class);
         assertThat(options.toBuilder().build().participantKinds())
                 .isEqualTo(options.participantKinds());
+        assertThat(RoomOptions.builder().participantIdentity(null).build().participantIdentity())
+                .isEmpty();
+        assertThat(RoomOptions.builder().participantIdentity("agent").build().participantIdentity())
+                .contains("agent");
+        assertThat(options.toBuilder().build().participantIdentity())
+                .isEqualTo(options.participantIdentity());
     }
 
     @Test
     void roomOptionsRejectInvalidGeometryIdentityAndKinds() {
         assertThatThrownBy(() -> RoomOptions.builder().participantIdentity(" ").build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> RoomOptions.builder().participantIdentity("\t"))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> RoomOptions.builder()
                 .participantKinds(new ParticipantKind[0])

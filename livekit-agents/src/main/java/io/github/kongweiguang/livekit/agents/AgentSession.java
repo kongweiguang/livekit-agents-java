@@ -12,14 +12,15 @@ import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionCloseCoo
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionCloseCoordinator.Resource;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
+import io.github.kongweiguang.livekit.agents.internal.concurrent.TimerScheduler;
 import io.github.kongweiguang.livekit.agents.internal.engine.AgentHookExecutor;
-import io.github.kongweiguang.livekit.agents.internal.engine.BasicTurnEngine;
 import io.github.kongweiguang.livekit.agents.internal.engine.SessionRuntimeState;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO;
-import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
-import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechScheduler;
+import io.github.kongweiguang.livekit.agents.internal.turn.SessionReplyScheduler;
+import io.github.kongweiguang.livekit.agents.internal.turn.TurnEngineSwitch;
+import io.github.kongweiguang.livekit.agents.internal.turn.UserTurnHooks.HookOutcome;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
@@ -48,11 +49,13 @@ public final class AgentSession implements AutoCloseable {
     private final SessionOptions options;
     private final SessionLoop loop;
     private final EventDispatcher events;
-    private final BasicTurnEngine engine;
+    private final TaskGroup tasks;
+    private final TurnEngineSwitch engine;
     private final SpeechScheduler speechScheduler;
     private final SessionRuntimeState runtimeState;
     private final AgentHookExecutor hookExecutor;
     private final SessionCloseCoordinator closeCoordinator;
+    private final SessionReplyScheduler replies;
     private final ConcurrentHashMap<String, Object> userdata = new ConcurrentHashMap<>();
     private final ReentrantLock handoffLock = new ReentrantLock();
 
@@ -63,19 +66,27 @@ public final class AgentSession implements AutoCloseable {
 
     /** Creates an unstarted session and validates session-level EOU configuration. */
     public AgentSession(SessionOptions options) {
+        this(options, null);
+    }
+
+    /** Internal deterministic-test seam; the timer type never enters the public API. */
+    AgentSession(SessionOptions options, TimerScheduler timers) {
         this.options = Objects.requireNonNull(options, "options");
         if (options.turnMode() == TurnMode.EOU && options.turnDetector().isEmpty()) {
             throw new AgentConfigurationException("turnDetector is required for TurnMode.EOU");
         }
         String id = UUID.randomUUID().toString();
         String sessionName = "agent-session-" + id.substring(0, 8);
-        this.loop = new SessionLoop(sessionName);
+        this.loop = timers == null
+                ? new SessionLoop(sessionName)
+                : new SessionLoop(sessionName, timers);
         this.events = new EventDispatcher(sessionName + "-events");
-        TaskGroup tasks = new TaskGroup(sessionName + "-tasks");
-        this.engine = new BasicTurnEngine();
+        this.tasks = new TaskGroup(sessionName + "-tasks");
+        this.hookExecutor = new AgentHookExecutor(this, tasks, events, userdata);
+        this.engine = new TurnEngineSwitch(
+                options, tasks, this, userdata, hookExecutor, this::scheduleAutomaticReply);
         this.speechScheduler = new SpeechScheduler(loop, tasks, engine);
         this.runtimeState = new SessionRuntimeState(loop, events, speechScheduler);
-        this.hookExecutor = new AgentHookExecutor(this, tasks, events, userdata);
         this.closeCoordinator = new SessionCloseCoordinator(
                 sessionName,
                 loop,
@@ -83,6 +94,8 @@ public final class AgentSession implements AutoCloseable {
                 tasks,
                 options.sessionCloseTimeout(),
                 new CloseOwner());
+        this.replies = new SessionReplyScheduler(
+                loop, speechScheduler, runtimeState, events, closeCoordinator);
     }
 
     /** Starts Direct Room I/O with default participant, audio, text, and disconnect options. */
@@ -150,8 +163,10 @@ public final class AgentSession implements AutoCloseable {
             this.textOutput = textOutput;
             this.roomIO = directRoomIO;
             try {
+                engine.select(agent);
                 engine.start(runtimeState, agent, audioInput, audioOutput, textOutput);
             } catch (RuntimeException | Error failure) {
+                engine.close();
                 runtimeState.resetStart();
                 this.audioInput = null;
                 this.audioOutput = null;
@@ -183,20 +198,18 @@ public final class AgentSession implements AutoCloseable {
     public SpeechHandle say(String text, int priority, boolean allowInterruptions) {
         Objects.requireNonNull(text, "text");
         ensureOpen();
-        return scheduleSpeech(text, priority, allowInterruptions, null);
+        return replies.schedule(text, priority, allowInterruptions, null, false);
     }
 
-    /** Replays the latest committed or pending user text through the deterministic Phase 1 engine. */
+    /** Replays the latest committed or pending user text through the configured reply engine. */
     public SpeechHandle generateReply() {
         ensureOpen();
         return completeReply(prepareReply(null));
     }
 
     /**
-     * Commits supplied user text and schedules its deterministic Phase 1 text reply.
-     *
-     * <p>The echo behavior is intentional runtime scaffolding; provider-generated replies replace
-     * it in Phase 3 without changing this handle lifecycle.
+     * Commits supplied user text and schedules a reply. Provider-free manual sessions retain the
+     * Phase 1 echo behavior; provider-backed sessions invoke the configured streaming LLM.
      */
     public SpeechHandle generateReply(String userInput) {
         Objects.requireNonNull(userInput, "userInput");
@@ -232,7 +245,7 @@ public final class AgentSession implements AutoCloseable {
         }));
         return turn == null
                 ? CompletableFuture.completedFuture(null)
-                : hookExecutor.invokeUserTurn(turn);
+                : engine.commitManualTurn(turn);
     }
 
     /** Drops pending user input without changing already committed immutable history. */
@@ -333,29 +346,6 @@ public final class AgentSession implements AutoCloseable {
         closeCoordinator.close();
     }
 
-    /** Schedules speech under the current activity or rejects a reply fenced to an older agent. */
-    private SpeechHandle scheduleSpeech(
-            String text, int priority, boolean allowInterruptions, Long expectedActivityGeneration) {
-        return join(loop.submit(() -> {
-            ensureOpen();
-            ensureStarted();
-            if (runtimeState.handoffInProgress()) {
-                throw new IllegalStateException("Agent handoff is in progress");
-            }
-            if (expectedActivityGeneration != null
-                    && expectedActivityGeneration.longValue() != runtimeState.activityGeneration()) {
-                throw new IllegalStateException("Agent changed before the reply could start");
-            }
-            DefaultSpeechHandle handle = speechScheduler.schedule(new SpeechRequest(
-                    text,
-                    priority,
-                    allowInterruptions,
-                    runtimeState.activityGeneration()));
-            events.emit(new SessionEvent.SpeechCreated(handle));
-            return handle;
-        }));
-    }
-
     /** Captures user text and hook data on the loop before any off-loop hook or reply work. */
     private ReplyPreparation prepareReply(String userInput) {
         return join(loop.submit(() -> {
@@ -383,11 +373,17 @@ public final class AgentSession implements AutoCloseable {
 
     /** Waits for the user-turn hook, then schedules only if the originating agent is still current. */
     private SpeechHandle completeReply(ReplyPreparation preparation) {
-        if (preparation.turn() != null) {
-            join(hookExecutor.invokeUserTurn(preparation.turn()));
+        if (preparation.turn() != null
+                && join(engine.invokeUserTurn(preparation.turn())) == HookOutcome.STOP) {
+            return TurnEngineSwitch.stoppedSpeech();
         }
-        return scheduleSpeech(
-                preparation.text(), 0, true, preparation.activityGeneration());
+        return replies.schedule(
+                preparation.text(), 0, true, preparation.activityGeneration(), true);
+    }
+
+    /** Delegates automatic reply acceptance after the engine switch and runtime are initialized. */
+    private void scheduleAutomaticReply(CommittedTurn turn) {
+        replies.scheduleAutomatic(turn);
     }
 
     /** Finds the most recent committed user message without modifying the immutable snapshot. */

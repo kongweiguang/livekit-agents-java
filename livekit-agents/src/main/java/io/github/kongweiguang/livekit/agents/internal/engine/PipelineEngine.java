@@ -32,6 +32,7 @@ import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
@@ -57,6 +58,14 @@ import org.slf4j.LoggerFactory;
  */
 public final class PipelineEngine implements TurnEngine {
     private static final Logger LOGGER = LoggerFactory.getLogger(PipelineEngine.class);
+    /*
+     * Handoff markers stored in speechRuns alongside SpeechRun values. NO_RUN records an
+     * interrupt that arrived before executeSpeech registered its run; INTERRUPTING records a run
+     * claimed by interruptActiveSpeech so executeSpeech cannot remove the slot out from under the
+     * output barrier.
+     */
+    private static final Object NO_RUN = new Object();
+    private static final Object INTERRUPTING = new Object();
 
     private final SessionOptions options;
     private final TaskGroup tasks;
@@ -65,7 +74,7 @@ public final class PipelineEngine implements TurnEngine {
     private final Consumer<CommittedTurn> replyScheduler;
     private final AtomicBoolean closed = new AtomicBoolean(true);
     private final AtomicReference<SpeechRun> activeSpeech = new AtomicReference<>();
-    private final ConcurrentHashMap<Long, SpeechRun> speechRuns = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Object> speechRuns = new ConcurrentHashMap<>();
     private volatile ActiveSpeechPolicy activePolicy;
 
     private Context context;
@@ -164,13 +173,31 @@ public final class PipelineEngine implements TurnEngine {
                 : request.chatContext();
         SpeechRun run = new SpeechRun(
                 speechEnvironment, handle, request, cancellationToken, speechAgent, speechContext);
-        speechRuns.put(handle.generation(), run);
+        long generation = handle.generation();
+        Object existing = speechRuns.putIfAbsent(generation, run);
+        if (existing != null) {
+            /* A pre-registration interrupt claimed this generation; consume its sentinel. */
+            speechRuns.remove(generation, NO_RUN);
+            handle.interrupt();
+            try {
+                run.close();
+            } catch (Throwable cleanupFailure) {
+                reportProviderFailure(cleanupFailure);
+            }
+            return;
+        }
+        /*
+         * Tracks whether this execution itself won interruption before playback. Only external
+         * interruption hands the registered run to interruptActiveSpeech; a self-aborted startup
+         * must remove its slot unless the interruption barrier already claimed it.
+         */
+        boolean selfInterrupted = false;
         try {
             if (closed.get()
                     || handle.isDone()
                     || cancellationToken.isCancelled()
                     || run.isAborted()) {
-                handle.interrupt();
+                selfInterrupted = handle.interrupt();
                 return;
             }
             ProviderSet speechProviders = ProviderSet.from(speechAgent, options);
@@ -181,11 +208,11 @@ public final class PipelineEngine implements TurnEngine {
                     ? AgentState.THINKING
                     : AgentState.SPEAKING;
             if (!speechResults.transition(handle, request, cancellationToken, initialState)) {
-                handle.interrupt();
+                selfInterrupted = handle.interrupt();
                 return;
             }
             if (!activeSpeech.compareAndSet(null, run)) {
-                handle.interrupt();
+                selfInterrupted = handle.interrupt();
                 return;
             }
             InterruptionOptions interruption =
@@ -196,7 +223,7 @@ public final class PipelineEngine implements TurnEngine {
                     || handle.isDone()
                     || cancellationToken.isCancelled()
                     || run.isAborted()) {
-                handle.interrupt();
+                selfInterrupted = handle.interrupt();
                 return;
             }
             notifyActiveSpeechChanged();
@@ -206,6 +233,8 @@ public final class PipelineEngine implements TurnEngine {
                         || !speechResults.commitAssistant(handle, request, assistantText)) {
                     if (!handle.rejectUnpublishedCompletion()) {
                         handle.fail(new CancellationException("Speech generation is stale"));
+                    } else {
+                        selfInterrupted = true;
                     }
                 }
             }
@@ -226,8 +255,14 @@ public final class PipelineEngine implements TurnEngine {
                 /*
                  * Restore clean active-run state and LISTENING before publishing completion, so
                  * awaiters unblocked by awaitDone()/awaitPlayout() observe the finalized session.
+                 * An externally interrupted run stays in speechRuns for interruptActiveSpeech to
+                 * claim, run the output barrier, and remove; normal and self-aborted runs release
+                 * their own slot unless the barrier already replaced it with INTERRUPTING.
                  */
-                removeRun(handle, run);
+                clearActiveRun(run);
+                if (closed.get() || !handle.isInterrupted() || selfInterrupted) {
+                    speechRuns.remove(generation, run);
+                }
                 speechResults.markListening(handle, request);
                 handle.publishCompleted();
             }
@@ -240,12 +275,32 @@ public final class PipelineEngine implements TurnEngine {
             DefaultSpeechHandle handle,
             SpeechRequest request,
             CancellationToken cancellationToken) {
-        SpeechRun run = speechRuns.get(handle.generation());
-        if (run == null) {
+        long generation = handle.generation();
+        Object existing = speechRuns.get(generation);
+        if (existing == null) {
             /*
-             * No run for this exact generation was ever published; touching the shared output
-             * barrier here could clear a newer speech's audio.
+             * Interruption raced ahead of executeSpeech registration. Leave NO_RUN so a late
+             * execution aborts before touching providers and consumes the sentinel itself; if a
+             * run was registered concurrently, claim it instead.
              */
+            if (closed.get()) {
+                return;
+            }
+            Object prior = speechRuns.putIfAbsent(generation, NO_RUN);
+            if (prior == null) {
+                if (closed.get()) {
+                    speechRuns.remove(generation, NO_RUN);
+                }
+                return;
+            }
+            existing = prior;
+        }
+        if (existing == NO_RUN || existing == INTERRUPTING) {
+            return;
+        }
+        SpeechRun run = (SpeechRun) existing;
+        if (!speechRuns.replace(generation, run, INTERRUPTING)) {
+            /* The execution released its own slot or another barrier already claimed it. */
             return;
         }
         try {
@@ -269,7 +324,11 @@ public final class PipelineEngine implements TurnEngine {
             reportProviderFailure(failure);
             throw Exceptions.propagate(failure);
         } finally {
-            removeRun(handle, run);
+            speechRuns.remove(generation, INTERRUPTING);
+            SpeechRun active = activeSpeech.get();
+            if (active == run) {
+                clearActiveRun(run);
+            }
         }
     }
 
@@ -407,9 +466,14 @@ public final class PipelineEngine implements TurnEngine {
                 }
             }
         }
+        List<SpeechRun> closingRuns = speechRuns.values().stream()
+                .filter(SpeechRun.class::isInstance)
+                .map(SpeechRun.class::cast)
+                .toList();
+        speechRuns.clear();
         try {
             tasks.spawn("pipeline-speech-close", ignored -> {
-                speechRuns.values().forEach(SpeechRun::abort);
+                closingRuns.forEach(SpeechRun::abort);
                 SpeechRun run = activeSpeech.get();
                 if (run != null) {
                     run.abort();
@@ -589,9 +653,8 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
-    /** Removes one registered run without ever touching a newer generation's active publication. */
-    private void removeRun(DefaultSpeechHandle handle, SpeechRun run) {
-        speechRuns.remove(handle.generation(), run);
+    /** Clears active publication for one run without touching a newer generation's state. */
+    private void clearActiveRun(SpeechRun run) {
         activeSpeech.compareAndSet(run, null);
         clearActivePolicy(run);
     }

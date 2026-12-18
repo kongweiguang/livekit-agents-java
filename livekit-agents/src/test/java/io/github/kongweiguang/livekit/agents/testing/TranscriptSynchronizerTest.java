@@ -4,6 +4,7 @@
 package io.github.kongweiguang.livekit.agents.testing;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer;
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer.SynchronizationResult;
@@ -345,6 +346,143 @@ class TranscriptSynchronizerTest {
         assertThat(fixture.output().emittedText()).isEqualTo(text);
     }
 
+    @Test
+    void whitespaceNormalizationMapsTimedSpansAndPreservesInterruptedPrefix() {
+        Fixture fixture = fixture();
+        String generated = "alpha\n\tbeta  gamma";
+        fixture.synchronizer().pushText(generated);
+        fixture.synchronizer().pushTimedText(timed("alpha beta gamma", 0, 3_000));
+        fixture.synchronizer().endText();
+        fixture.synchronizer().endAudio();
+
+        fixture.synchronizer().advancePlayhead(Duration.ofMillis(1_500));
+        assertThat(fixture.output().emittedText()).isEqualTo("alpha\n\t");
+
+        SynchronizationResult result = fixture.synchronizer()
+                .finish(Duration.ofMillis(1_500), true);
+
+        assertThat(result.committedText()).isEqualTo("alpha\n\t");
+        assertThat(generated.startsWith(result.committedText())).isTrue();
+        assertThat(fixture.output().emittedText()).isEqualTo(result.committedText());
+    }
+
+    @Test
+    void timedWhitespaceVariantsMapOntoGeneratedTextOffsets() {
+        Fixture fixture = fixture();
+        String generated = "Hello world\nagain";
+        fixture.synchronizer().pushText(generated);
+        fixture.synchronizer().pushTimedText(timed("Hello   world\tagain", 0, 3_000));
+        fixture.synchronizer().endText();
+        fixture.synchronizer().endAudio();
+
+        fixture.synchronizer().advancePlayhead(Duration.ofSeconds(3));
+        SynchronizationResult result = fixture.synchronizer()
+                .finish(Duration.ofSeconds(3), true);
+
+        assertThat(result.committedText()).isEqualTo(generated);
+        assertThat(fixture.output().emittedText()).isEqualTo(generated);
+    }
+
+    @Test
+    void unmatchedTimedSpanFallsBackToDurationPacingInsteadOfFreezing() {
+        Fixture fixture = fixture();
+        fixture.synchronizer().pushText("one two three four");
+        fixture.synchronizer().pushTimedText(timed("completely different", 0, 4_000));
+        fixture.synchronizer().endText();
+        fixture.synchronizer().pushAudioDuration(Duration.ofSeconds(4));
+        fixture.synchronizer().endAudio();
+
+        fixture.synchronizer().advancePlayhead(Duration.ofSeconds(2));
+        assertThat(fixture.output().emittedText()).isEqualTo("one two ");
+        SynchronizationResult result = fixture.synchronizer()
+                .finish(Duration.ofSeconds(2), true);
+        assertThat(result.committedText()).isEqualTo("one two ");
+    }
+
+    @Test
+    void reusingSynchronizerClearsPriorOutputTailFailure() {
+        FlakyTextOutput output = new FlakyTextOutput();
+        TranscriptSynchronizer synchronizer = new TranscriptSynchronizer(output);
+        synchronizer.beginSegment();
+        output.fail = true;
+        synchronizer.pushText("first");
+        synchronizer.finish(Duration.ZERO, false);
+        assertThatThrownBy(synchronizer::awaitOutput)
+                .isInstanceOf(IllegalStateException.class);
+
+        synchronizer.beginSegment();
+        output.fail = false;
+        synchronizer.pushText("second");
+        SynchronizationResult second = synchronizer.finish(Duration.ZERO, false);
+        synchronizer.awaitOutput();
+
+        assertThat(second.committedText()).isEqualTo("second");
+        assertThat(output.emittedText()).isEqualTo("second");
+    }
+
+    @Test
+    void outputCallbacksRunWithoutHoldingSynchronizerLock() {
+        TranscriptSynchronizer[] holder = new TranscriptSynchronizer[1];
+        java.util.concurrent.atomic.AtomicBoolean heldDuringCallback =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        List<String> writes = new ArrayList<>();
+        TextOutput output = new TextOutput() {
+            @Override
+            public CompletableFuture<Void> sendText(String text) {
+                return sendTranscription(text, true);
+            }
+
+            @Override
+            public CompletableFuture<Void> sendTranscription(
+                    String text, boolean finalTranscript) {
+                if (mainLock().isHeldByCurrentThread()) {
+                    heldDuringCallback.set(true);
+                }
+                writes.add(text);
+                return CompletableFuture.completedFuture(null);
+            }
+
+            private java.util.concurrent.locks.ReentrantLock mainLock() {
+                try {
+                    java.lang.reflect.Field field =
+                            TranscriptSynchronizer.class.getDeclaredField("lock");
+                    field.setAccessible(true);
+                    return (java.util.concurrent.locks.ReentrantLock) field.get(holder[0]);
+                } catch (ReflectiveOperationException failure) {
+                    throw new AssertionError(failure);
+                }
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        TranscriptSynchronizer synchronizer = new TranscriptSynchronizer(output);
+        holder[0] = synchronizer;
+        synchronizer.beginSegment();
+        synchronizer.pushText("hello world");
+        synchronizer.pushTimedText(timed("hello world", 0, 2_000));
+        synchronizer.advancePlayhead(Duration.ofSeconds(1));
+        synchronizer.finish(Duration.ofSeconds(1), true);
+        synchronizer.awaitOutput();
+
+        assertThat(heldDuringCallback).isFalse();
+        assertThat(writes).isNotEmpty();
+    }
+
+    @Test
+    void silentNormalTurnFinishEmitsNoTranscriptOperation() {
+        Fixture fixture = fixture();
+        SynchronizationResult result =
+                fixture.synchronizer().finish(Duration.ofMillis(100), false);
+
+        assertThat(result.committedText()).isEmpty();
+        assertThat(result.interrupted()).isFalse();
+        assertThat(fixture.output().events()).isEmpty();
+        assertThat(fixture.output().finalizedSegments()).isEmpty();
+        fixture.synchronizer().awaitOutput();
+    }
+
     /** Creates an active segment with an output that records exact delta/final boundaries. */
     private static Fixture fixture() {
         RecordingTextOutput output = new RecordingTextOutput();
@@ -391,6 +529,36 @@ class TranscriptSynchronizerTest {
     }
 
     private record Caption(String text, boolean finalTranscript) {
+    }
+
+    /** TextOutput whose native writes can be toggled to fail for segment-reset tests. */
+    private static final class FlakyTextOutput implements TextOutput {
+        private volatile boolean fail;
+        private final StringBuilder emitted = new StringBuilder();
+
+        @Override
+        public CompletableFuture<Void> sendText(String text) {
+            return sendTranscription(text, true);
+        }
+
+        @Override
+        public CompletableFuture<Void> sendTranscription(
+                String text, boolean finalTranscript) {
+            if (fail) {
+                return CompletableFuture.failedFuture(
+                        new IllegalStateException("caption write failed"));
+            }
+            emitted.append(text);
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public void close() {
+        }
+
+        private String emittedText() {
+            return emitted.toString();
+        }
     }
 
     /** Accumulates non-final deltas and records the existing final-transcription flush boundary. */

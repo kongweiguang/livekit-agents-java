@@ -38,9 +38,9 @@ final class AudioPlayheadReporter {
     }
 
     /** Updates the estimate without ever rewinding the current generation's cursor. */
-    void update(long submitted, long failed, double queuedSeconds, int sampleRate) {
+    void update(long submitted, double queuedSeconds, int sampleRate) {
         long queuedSamples = Math.max(0, Math.round(queuedSeconds * sampleRate));
-        long played = Math.max(0, submitted - failed - queuedSamples);
+        long played = Math.max(0, submitted - queuedSamples);
         snapshot(played, sampleRate);
     }
 

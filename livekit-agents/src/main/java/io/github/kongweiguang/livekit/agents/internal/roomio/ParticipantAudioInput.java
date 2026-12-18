@@ -5,16 +5,14 @@ package io.github.kongweiguang.livekit.agents.internal.roomio;
 
 import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.AudioStreamConfig;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.AudioStreamPort;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.ParticipantInfo;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.RoomTransport;
-import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO.TrackInfo;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.AudioStreamConfig;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.AudioStreamPort;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.ParticipantInfo;
+import io.github.kongweiguang.livekit.agents.internal.roomio.RoomTransport.TrackInfo;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
-import io.github.kongweiguang.livekit.rtc.participant.ParticipantKind;
 import io.github.kongweiguang.livekit.rtc.track.TrackKind;
 import io.github.kongweiguang.livekit.rtc.track.TrackSource;
 import java.time.Duration;
@@ -22,7 +20,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
@@ -32,6 +35,7 @@ import org.slf4j.LoggerFactory;
 public final class ParticipantAudioInput implements AudioInput {
     private static final Logger LOGGER = LoggerFactory.getLogger(ParticipantAudioInput.class);
     private static final Duration POLL_TIMEOUT = Duration.ofMillis(20);
+    private static final Duration CLOSE_DRAIN_TIMEOUT = Duration.ofSeconds(2);
     private static final int CHANNEL_CAPACITY = 100;
 
     private final RoomTransport transport;
@@ -48,6 +52,7 @@ public final class ParticipantAudioInput implements AudioInput {
             new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<Consumer<ParticipantInfo>> linkListeners =
             new CopyOnWriteArrayList<>();
+    private final List<DrainHandle> drains = new ArrayList<>();
 
     private volatile boolean started;
     private volatile boolean closed;
@@ -129,39 +134,47 @@ public final class ParticipantAudioInput implements AudioInput {
     }
 
     /**
-     * Stops production and closes the shared channel exactly once. Track swaps never call this
-     * method and therefore never terminate the consumer's frame stream.
+     * Stops production and joins every drain thread (bounded) before returning so no poll remains
+     * in flight during RTC shutdown.
      */
     @Override
     public void close() {
+        boolean alreadyClosed;
         attachLock.lock();
-        AudioStreamPort oldStream;
         try {
+            AudioStreamPort oldStream;
             stateLock.lock();
             try {
-                if (closed) {
-                    return;
-                }
-                closed = true;
-                streamGeneration++;
+                alreadyClosed = closed;
                 oldStream = currentStream;
-                currentStream = null;
-                currentTrack = null;
-                linkedParticipant = null;
+                if (!alreadyClosed) {
+                    closed = true;
+                    streamGeneration++;
+                    currentStream = null;
+                    currentTrack = null;
+                    linkedParticipant = null;
+                }
             } finally {
                 stateLock.unlock();
             }
+            if (!alreadyClosed) {
+                closeQuietly(oldStream);
+                notifyTrackChanged(null);
+            }
         } finally {
             attachLock.unlock();
+        }
+        if (alreadyClosed) {
+            awaitDrains();
+            return;
         }
         cancellation.cancel();
         for (AutoCloseable registration : registrations) {
             closeQuietly(registration);
         }
         registrations.clear();
-        closeQuietly(oldStream);
-        notifyTrackChanged(null);
         frames.complete();
+        awaitDrains();
     }
 
     private void onParticipantConnected(ParticipantInfo participant) {
@@ -189,8 +202,8 @@ public final class ParticipantAudioInput implements AudioInput {
     }
 
     private void onTrackUnsubscribed(TrackInfo track, ParticipantInfo participant) {
-        attachLock.lock();
         AudioStreamPort oldStream;
+        attachLock.lock();
         try {
             stateLock.lock();
             try {
@@ -206,17 +219,17 @@ public final class ParticipantAudioInput implements AudioInput {
             } finally {
                 stateLock.unlock();
             }
+            closeQuietly(oldStream);
+            notifyTrackChanged(null);
         } finally {
             attachLock.unlock();
         }
-        closeQuietly(oldStream);
-        notifyTrackChanged(null);
         attachFirstAvailable(participant);
     }
 
     private void onParticipantDisconnected(ParticipantInfo participant) {
-        attachLock.lock();
         AudioStreamPort oldStream;
+        attachLock.lock();
         try {
             stateLock.lock();
             try {
@@ -232,11 +245,11 @@ public final class ParticipantAudioInput implements AudioInput {
             } finally {
                 stateLock.unlock();
             }
+            closeQuietly(oldStream);
+            notifyTrackChanged(null);
         } finally {
             attachLock.unlock();
         }
-        closeQuietly(oldStream);
-        notifyTrackChanged(null);
         for (Consumer<ParticipantInfo> listener : disconnectListeners) {
             try {
                 listener.accept(participant);
@@ -246,7 +259,8 @@ public final class ParticipantAudioInput implements AudioInput {
         }
         if (!closed) {
             for (ParticipantInfo candidate : transport.remoteParticipants()) {
-                if (!candidate.identity().equals(participant.identity()) && linkIfAccepted(candidate)) {
+                if (!candidate.identity().equals(participant.identity())
+                        && linkIfAccepted(candidate)) {
                     attachFirstAvailable(candidate);
                     break;
                 }
@@ -286,10 +300,11 @@ public final class ParticipantAudioInput implements AudioInput {
         return result;
     }
 
+    /** Explicit identity overrides auto-link kind filters so a manually named bot can link. */
     private boolean isAccepted(ParticipantInfo participant) {
         Optional<String> explicit = options.participantIdentity();
-        if (explicit.isPresent() && !explicit.get().equals(participant.identity())) {
-            return false;
+        if (explicit.isPresent()) {
+            return explicit.get().equals(participant.identity());
         }
         return options.participantKinds().contains(participant.kind());
     }
@@ -320,13 +335,15 @@ public final class ParticipantAudioInput implements AudioInput {
         }
     }
 
-    /** Opens and installs a replacement while serializing swaps against unsubscribe and close. */
+    /**
+     * Opens and installs a replacement while serializing swaps against unsubscribe and close.
+     * Track-change callbacks run while holding attachLock so a stale drain cleanup can never
+     * deliver {@code null} after a newer attach notification.
+     */
     private void attach(TrackInfo track) {
         attachLock.lock();
-        AudioStreamPort oldStream;
-        AudioStreamPort newStream;
-        long generation;
         try {
+            AudioStreamPort oldStream;
             stateLock.lock();
             try {
                 if (closed || linkedParticipant == null
@@ -344,12 +361,14 @@ public final class ParticipantAudioInput implements AudioInput {
                     options.inputChannels(),
                     options.inputFrameSizeMs(),
                     options.noiseCancellation());
+            AudioStreamPort newStream;
             try {
                 newStream = transport.openAudioStream(track, config);
             } catch (Throwable failure) {
                 LOGGER.warn("Failed to open audio track {}", track.trackId(), failure);
                 return;
             }
+            long generation;
             stateLock.lock();
             try {
                 if (closed || linkedParticipant == null
@@ -364,14 +383,25 @@ public final class ParticipantAudioInput implements AudioInput {
             } finally {
                 stateLock.unlock();
             }
+            closeQuietly(oldStream);
+            notifyTrackChanged(track);
+            CompletableFuture<Void> done = new CompletableFuture<>();
+            Thread drainThread = Thread.ofVirtual()
+                    .name("roomio-audio-input-" + track.participantIdentity()
+                            + "-" + track.trackId())
+                    .unstarted(() -> {
+                        try {
+                            drain(newStream, generation);
+                        } finally {
+                            removeDrain();
+                            done.complete(null);
+                        }
+                    });
+            drains.add(new DrainHandle(drainThread, done));
+            drainThread.start();
         } finally {
             attachLock.unlock();
         }
-        closeQuietly(oldStream);
-        notifyTrackChanged(track);
-        Thread.ofVirtual()
-                .name("roomio-audio-input-" + track.participantIdentity() + "-" + track.trackId())
-                .start(() -> drain(newStream, generation));
     }
 
     /**
@@ -388,6 +418,8 @@ public final class ParticipantAudioInput implements AudioInput {
                 Optional<AudioFrame> polled;
                 try {
                     polled = stream.pollFrame(POLL_TIMEOUT);
+                } catch (CancellationException stopped) {
+                    break;
                 } catch (Throwable failure) {
                     if (!closed) {
                         LOGGER.warn("Audio stream polling failed", failure);
@@ -401,6 +433,11 @@ public final class ParticipantAudioInput implements AudioInput {
                     AudioFrame frame = downmixIfRequired(polled.get());
                     try {
                         frames.send(frame, cancellation);
+                    } catch (CancellationException cancelled) {
+                        if (!closed) {
+                            LOGGER.debug("Audio input cancelled during track drain", cancelled);
+                        }
+                        break;
                     } catch (IllegalStateException stopped) {
                         if (!closed) {
                             LOGGER.debug("Audio input channel stopped during track drain", stopped);
@@ -415,20 +452,25 @@ public final class ParticipantAudioInput implements AudioInput {
             }
         } finally {
             boolean notify = false;
-            stateLock.lock();
+            attachLock.lock();
             try {
-                if (currentStream == stream) {
-                    currentStream = null;
-                    currentTrack = null;
-                    streamGeneration++;
-                    notify = true;
+                stateLock.lock();
+                try {
+                    if (currentStream == stream) {
+                        currentStream = null;
+                        currentTrack = null;
+                        streamGeneration++;
+                        notify = true;
+                    }
+                } finally {
+                    stateLock.unlock();
+                }
+                closeQuietly(stream);
+                if (notify) {
+                    notifyTrackChanged(null);
                 }
             } finally {
-                stateLock.unlock();
-            }
-            closeQuietly(stream);
-            if (notify) {
-                notifyTrackChanged(null);
+                attachLock.unlock();
             }
         }
     }
@@ -442,24 +484,11 @@ public final class ParticipantAudioInput implements AudioInput {
         }
     }
 
-    /** Averages interleaved channels with truncation toward zero, matching the Python downmix. */
     private AudioFrame downmixIfRequired(AudioFrame frame) {
         if (options.inputChannels() != 1 || frame.numChannels() == 1) {
             return frame;
         }
-        short[] interleaved = frame.pcm16();
-        int channels = frame.numChannels();
-        short[] mono = new short[frame.samplesPerChannel()];
-        for (int sample = 0; sample < mono.length; sample++) {
-            int sum = 0;
-            int offset = sample * channels;
-            for (int channel = 0; channel < channels; channel++) {
-                sum += interleaved[offset + channel];
-            }
-            mono[sample] = (short) (sum / channels);
-        }
-        return AudioFrame.fromPcm16(mono, frame.sampleRate(), 1)
-                .withUserData(frame.userData());
+        return Pcm16Mix.downmixToMono(frame);
     }
 
     private void notifyTrackChanged(TrackInfo track) {
@@ -468,6 +497,49 @@ public final class ParticipantAudioInput implements AudioInput {
                 listener.accept(track);
             } catch (Throwable failure) {
                 LOGGER.warn("Audio track listener failed", failure);
+            }
+        }
+    }
+
+    private void removeDrain() {
+        attachLock.lock();
+        try {
+            Thread current = Thread.currentThread();
+            drains.removeIf(handle -> handle.thread == current);
+        } finally {
+            attachLock.unlock();
+        }
+    }
+
+    private void awaitDrains() {
+        long deadline = System.nanoTime() + CLOSE_DRAIN_TIMEOUT.toNanos();
+        List<DrainHandle> snapshot;
+        attachLock.lock();
+        try {
+            snapshot = List.copyOf(drains);
+        } finally {
+            attachLock.unlock();
+        }
+        Thread current = Thread.currentThread();
+        for (DrainHandle handle : snapshot) {
+            if (handle.thread == current) {
+                continue;
+            }
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                LOGGER.warn("Timed out waiting for audio input drain to stop");
+                return;
+            }
+            try {
+                handle.done.get(remaining, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException timeout) {
+                LOGGER.warn("Timed out waiting for audio input drain to stop");
+                return;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (ExecutionException ignored) {
+                // Drain failures are logged inside the loop and never block shutdown.
             }
         }
     }
@@ -488,5 +560,8 @@ public final class ParticipantAudioInput implements AudioInput {
         } catch (Throwable failure) {
             LOGGER.debug("Failed to close audio input resource", failure);
         }
+    }
+
+    private record DrainHandle(Thread thread, CompletableFuture<Void> done) {
     }
 }

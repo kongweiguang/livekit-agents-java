@@ -42,6 +42,8 @@
 
   <modules>
     <module>livekit-agents</module>
+    <module>livekit-agents-vad-silero</module>
+    <module>livekit-agents-eou-onnx</module>
     <module>livekit-agents-examples</module>
   </modules>
 
@@ -69,6 +71,21 @@
 
   <dependencyManagement>
     <dependencies>
+      <dependency>
+        <groupId>io.github.kongweiguang</groupId>
+        <artifactId>livekit-agents</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.github.kongweiguang</groupId>
+        <artifactId>livekit-agents-vad-silero</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.github.kongweiguang</groupId>
+        <artifactId>livekit-agents-eou-onnx</artifactId>
+        <version>${project.version}</version>
+      </dependency>
       <dependency>
         <groupId>io.github.kongweiguang</groupId>
         <artifactId>livekit-rtc</artifactId>
@@ -206,7 +223,7 @@
           <doclint>none</doclint>
           <quiet>true</quiet>
           <!-- Internal implementation packages are excluded from the public Javadoc artifact. -->
-          <excludePackageNames>io.github.kongweiguang.livekit.agents.internal:io.github.kongweiguang.livekit.agents.internal.*</excludePackageNames>
+          <excludePackageNames>io.github.kongweiguang.livekit.agents.internal:io.github.kongweiguang.livekit.agents.internal.*:io.github.kongweiguang.livekit.agents.vad.silero.internal:io.github.kongweiguang.livekit.agents.vad.silero.internal.*:io.github.kongweiguang.livekit.agents.eou.onnx.internal:io.github.kongweiguang.livekit.agents.eou.onnx.internal.*</excludePackageNames>
         </configuration>
         <executions>
           <execution>

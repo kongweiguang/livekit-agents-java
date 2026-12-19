@@ -188,6 +188,7 @@ class PipelineEngineTest {
         vad.latestStream().emit(new VadEvent(VadEvent.Type.END_OF_SPEECH));
         assertThat(events.await(SessionEvent.UserStateChanged.class).state())
                 .isEqualTo(UserState.LISTENING);
+        session.awaitLoopBarrier();
         clock.advance(Duration.ofMillis(50));
         await(llmOpened);
         await(speechCreated);
@@ -251,6 +252,7 @@ class PipelineEngineTest {
         vad.latestStream().emit(new VadEvent(VadEvent.Type.START_OF_SPEECH));
         vad.latestStream().emit(new VadEvent(VadEvent.Type.END_OF_SPEECH));
         assertThat(events.awaitFinalTranscript().text()).isEqualTo("adapted question");
+        session.awaitLoopBarrier();
         clock.advance(Duration.ofMillis(20));
         await(speechCreated);
         speech.get().awaitDone().get(3, TimeUnit.SECONDS);
@@ -371,6 +373,7 @@ class PipelineEngineTest {
         do {
             state = events.await(SessionEvent.UserStateChanged.class);
         } while (state.state() != UserState.LISTENING);
+        session.awaitLoopBarrier();
         clock.advance(Duration.ofMillis(20));
         await(hookCalled);
         hookThread.get().join(TimeUnit.SECONDS.toMillis(3));

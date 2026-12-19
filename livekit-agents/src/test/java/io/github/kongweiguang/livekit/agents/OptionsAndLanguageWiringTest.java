@@ -165,6 +165,7 @@ class OptionsAndLanguageWiringTest {
         vad.latestStream().emit(new VadEvent(VadEvent.Type.END_OF_SPEECH));
         awaitCondition(() -> detectorLanguages.size() == 1);
         assertThat(detectorLanguages).containsExactly("fr");
+        session.awaitLoopBarrier();
         clock.advance(Duration.ofMillis(50));
         awaitCondition(() -> userTexts(session).contains("bonjour"));
 
@@ -178,6 +179,7 @@ class OptionsAndLanguageWiringTest {
         vad.latestStream().emit(new VadEvent(VadEvent.Type.END_OF_SPEECH));
         awaitCondition(() -> detectorLanguages.size() == 2);
         assertThat(detectorLanguages).containsExactly("fr", "zh");
+        session.awaitLoopBarrier();
         clock.advance(Duration.ofMillis(50));
         awaitCondition(() -> userTexts(session).contains("merci"));
     }

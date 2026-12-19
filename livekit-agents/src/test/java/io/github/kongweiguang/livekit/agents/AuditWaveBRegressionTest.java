@@ -316,7 +316,7 @@ class AuditWaveBRegressionTest {
                 // Wait for off-loop cancellation tasks to close both abandoned upstream streams.
                 assertThat(awaitCondition(specClosed::get)).isTrue();
                 assertThat(awaitCondition(textStreamClosed::get)).isTrue();
-                tasks.closeAndAwait(Duration.ofSeconds(3));
+                tasks.close();
             } finally {
                 tasks.close();
                 loop.close();

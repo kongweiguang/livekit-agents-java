@@ -254,6 +254,7 @@ class PipelineAndSessionRegressionTest {
         vad.latestStream().emit(new io.github.kongweiguang.livekit.agents.model.Vad.VadEvent(
                 io.github.kongweiguang.livekit.agents.model.Vad.VadEvent.Type.END_OF_SPEECH));
         await(() -> session.userState() == UserState.LISTENING);
+        session.awaitLoopBarrier();
         clock.advance(Duration.ofMillis(20));
         await(() -> hasMessage(session, ChatMessage.assistant("speech reply")));
         assertThat(events.all).noneMatch(SessionEvent.ErrorOccurred.class::isInstance);

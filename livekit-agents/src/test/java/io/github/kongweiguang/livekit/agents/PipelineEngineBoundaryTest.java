@@ -133,6 +133,7 @@ class PipelineEngineBoundaryTest {
         do {
             state = events.await(SessionEvent.UserStateChanged.class);
         } while (state.state() != UserState.LISTENING);
+        session.awaitLoopBarrier();
         clock.advance(Duration.ofMillis(20));
         await(speechCreated);
         speech.get().awaitDone().get(3, TimeUnit.SECONDS);

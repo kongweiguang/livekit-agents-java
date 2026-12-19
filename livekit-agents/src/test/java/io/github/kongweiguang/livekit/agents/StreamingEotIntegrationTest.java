@@ -127,6 +127,7 @@ class StreamingEotIntegrationTest {
                 Duration.ofMillis(200), Duration.ofMillis(250), Duration.ZERO,
                 Duration.ofMillis(250), Duration.ZERO));
         await(() -> session.userState() == UserState.LISTENING);
+        session.awaitLoopBarrier();
 
         assertThat(llmCalled.getCount()).isEqualTo(1);
         clock.advance(Duration.ofMillis(50));
@@ -214,6 +215,7 @@ class StreamingEotIntegrationTest {
                 Duration.ofMillis(150), Duration.ofMillis(250), Duration.ZERO,
                 Duration.ofMillis(250), Duration.ZERO));
         await(() -> session.userState() == UserState.LISTENING);
+        session.awaitLoopBarrier();
 
         // Advancing past minDelay (50ms remaining) must NOT commit yet due to low EOT probability.
         clock.advance(Duration.ofMillis(200));
@@ -277,6 +279,7 @@ class StreamingEotIntegrationTest {
                 Duration.ofMillis(100), Duration.ofMillis(250), Duration.ZERO,
                 Duration.ofMillis(250), Duration.ZERO));
         await(() -> detector.predictions.size() == 1);
+        session.awaitLoopBarrier();
 
         clock.advance(Duration.ofMillis(120));
         await(() -> events.all.stream().anyMatch(e ->

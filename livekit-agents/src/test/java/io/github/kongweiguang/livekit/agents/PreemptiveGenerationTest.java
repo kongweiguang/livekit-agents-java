@@ -111,6 +111,7 @@ class PreemptiveGenerationTest {
         events.awaitFinalTranscript();
         vad.latestStream().emit(new VadEvent(VadEvent.Type.END_OF_SPEECH));
         await(() -> session.userState() == UserState.LISTENING);
+        session.awaitLoopBarrier();
 
         clock.advance(Duration.ofMillis(100));
         await(() -> messages(session).contains(ChatMessage.assistant("speculative answer")));
@@ -208,6 +209,7 @@ class PreemptiveGenerationTest {
         events.awaitFinalTranscript();
         vad.latestStream().emit(new VadEvent(VadEvent.Type.END_OF_SPEECH));
         await(() -> session.userState() == UserState.LISTENING);
+        session.awaitLoopBarrier();
         clock.advance(Duration.ofMillis(100));
         await(() -> messages(session).contains(ChatMessage.assistant("regular reply")));
         assertThat(regularCalls).hasValue(1);

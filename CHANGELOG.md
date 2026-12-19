@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-19
+## [0.1.1] - 2026-12-19
 
 This release modernizes `livekit-agents-java` to a streaming audio end-of-turn (EOT) architecture
 powered locally by **Smart Turn v3.2**, hardens playback and turn-control concurrency invariants,
@@ -51,6 +51,13 @@ the official LiveKit React frontend (`agent-starter-react`).
   and `openTurn(Instant, boolean)` and routed `PipelineEngine.onUserTextInput` through it so
   `lk.chat` / `generateReply(text)` never emit fake `UserState.SPEAKING` or duplicate
   `lk.transcription` bubbles on LiveKit React frontends.
+- **Awaited interrupted caption flushes** — `SpeechRun.awaitCaptionOutput()` now awaits bounded
+  `TranscriptSynchronizer.awaitOutput()` whenever an interrupted segment finalized non-empty
+  committed text, preventing replacement runs from resetting an in-flight terminal caption flush.
+- **Lossless `InputPump` handoff fencing** — `InputPump.beginSwap()` synchronously cancels the
+  superseded attempt on the session loop, stashes any frame popped mid-cancellation into
+  `stashedFrame`, pushes to `SharedVadStream` before timeline publication, and uses
+  lock-consistent `AsyncChannel.size()` for `BranchQueue`.
 
 ### Examples
 
@@ -186,6 +193,6 @@ Java, Spring AI, and LangChain4j own models, tools, memory, and ReAct loops.
 - Optional `livekit-agents-eou-onnx`: ONNX Runtime 1.20.0, OkHttp 4.12.0, and Jackson 2.18.2.
 - `livekit-agents-examples` is a local sample module and is not deployed to Maven Central.
 
-[Unreleased]: https://github.com/kongweiguang/livekit-agents-java/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/kongweiguang/livekit-agents-java/compare/v0.1.0...v0.2.0
+[Unreleased]: https://github.com/kongweiguang/livekit-agents-java/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/kongweiguang/livekit-agents-java/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/kongweiguang/livekit-agents-java/releases/tag/v0.1.0

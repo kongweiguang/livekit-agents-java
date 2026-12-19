@@ -61,6 +61,16 @@ public final class SttStreamAdapter implements Stt {
 
     @Override
     public SttStream openStream(SttOptions options, CancellationToken cancellationToken) {
+        return openStream(options, cancellationToken, 0L);
+    }
+
+    /**
+     * Opens a non-shared adapter stream whose ring buffer coordinates start at
+     * {@code initialSampleIndex} so emitted {@code audioEndSample} values align with the session
+     * timeline after handoff or restart (P0-C).
+     */
+    public SttStream openStream(
+            SttOptions options, CancellationToken cancellationToken, long initialSampleIndex) {
         return new AdapterStream(
                 batchStt,
                 vad,
@@ -68,7 +78,7 @@ public final class SttStreamAdapter implements Stt {
                 Objects.requireNonNull(cancellationToken, "cancellationToken"),
                 DEFAULT_PRE_ROLL,
                 DEFAULT_MAX_UTTERANCE,
-                0L);
+                initialSampleIndex);
     }
 
     /**
@@ -567,7 +577,9 @@ public final class SttStreamAdapter implements Stt {
                 if (normalized.samplesPerChannel() > 0) {
                     timeline.advance(normalized.samplesPerChannel());
                     ringBuffer.append(normalized);
-                    trimIdleLocked(true);
+                    // P1-D: Only allow legacy tail trim once a watermark or INFERENCE_DONE confirms
+                    // VAD is actively processing idle audio; otherwise keep bounded ring capacity.
+                    trimIdleLocked(false);
                 }
                 return normalized;
             } finally {

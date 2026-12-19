@@ -836,7 +836,7 @@ class ParticipantAudioOutputBarrierTest {
         assertThat(refreshedTrackId).isNotEqualTo(originalTrackId);
         assertThat(output.currentOutputEpoch()).isEqualTo(1L);
         assertThat(outcomes).singleElement().satisfies(outcome -> {
-            assertThat(outcome.epoch()).isEqualTo(1L);
+            assertThat(outcome.epoch()).isZero();
             assertThat(outcome.recovered()).isTrue();
             assertThat(outcome.cause()).isNull();
         });
@@ -904,10 +904,13 @@ class ParticipantAudioOutputBarrierTest {
                 AudioFrame.fromPcm16(rampPcm(0, 960), 48_000, 1));
         ReplayableAudioBuffer.Slot slotB = buffer.reserve(
                 AudioFrame.fromPcm16(rampPcm(960, 960), 48_000, 1));
-        // Out-of-order: B settles and plays before A fails.
+        // Out-of-order: B settles while A is still pending; trim must stop at unsettled A (P1-K).
         buffer.settle(slotB, true);
         buffer.trimPlayedPrefix(960L);
+        assertThat(buffer.bufferedSamples()).isEqualTo(1920);
+        // Once A fails and collapses, trimming 960L retires B cleanly (mirrors releasePlayhead).
         buffer.settle(slotA, false);
+        buffer.trimPlayedPrefix(960L);
         assertThat(buffer.bufferedSamples()).isZero();
         assertThat(buffer.sliceFrom(960L)).isEmpty();
 
@@ -936,6 +939,24 @@ class ParticipantAudioOutputBarrierTest {
         output.resumePlayout().get(1, TimeUnit.SECONDS);
         assertThat(transport.source.frames).hasSize(framesBeforeResume);
         output.close();
+    }
+
+    @Test
+    void p1kTrimPlayedPrefixNeverSkipsUnsettledEarlierSlot() {
+        ReplayableAudioBuffer buffer = new ReplayableAudioBuffer(48_000, 1);
+        ReplayableAudioBuffer.Slot slotA =
+                buffer.reserve(AudioFrame.fromPcm16(rampPcm(100, 4), 48_000, 1));
+        ReplayableAudioBuffer.Slot slotB =
+                buffer.reserve(AudioFrame.fromPcm16(rampPcm(200, 4), 48_000, 1));
+
+        // Out-of-order settle: B completes first while A is still pending.
+        buffer.settle(slotB, true);
+        buffer.trimPlayedPrefix(4);
+        buffer.settle(slotA, true);
+
+        // Once both are settled, advancing past A (4 samples) must retain B, not A.
+        buffer.trimPlayedPrefix(4);
+        assertThat(flatten(buffer.sliceFrom(4))).containsExactly(200, 201, 202, 203);
     }
 
     private static AudioFrame frame(int samples) {

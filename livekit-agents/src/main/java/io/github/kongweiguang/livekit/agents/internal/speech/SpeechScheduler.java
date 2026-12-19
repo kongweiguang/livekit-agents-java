@@ -49,6 +49,7 @@ public final class SpeechScheduler implements AutoCloseable {
     private long nextSequence;
     private long lastRecoveredEpoch = -1L;
     private long latestFailedEpoch = -1L;
+    private long recoverySequence;
     private boolean closed;
     private boolean outputBarrierFailed;
 
@@ -159,6 +160,7 @@ public final class SpeechScheduler implements AutoCloseable {
      */
     public void recoverOutputBarrier(long recoveredEpoch) {
         ensureLoop();
+        recoverySequence++;
         if (recoveredEpoch > lastRecoveredEpoch) {
             lastRecoveredEpoch = recoveredEpoch;
         }
@@ -267,7 +269,7 @@ public final class SpeechScheduler implements AutoCloseable {
             }
             return;
         }
-        ActiveSpeech execution = new ActiveSpeech(handle, next.request());
+        ActiveSpeech execution = new ActiveSpeech(handle, next.request(), recoverySequence);
         active = execution;
         speechGeneration = handle.generation();
         try {
@@ -507,7 +509,11 @@ public final class SpeechScheduler implements AutoCloseable {
         Throwable failure = execution.barrierFailure;
         if (failure != null && !closed) {
             latestFailedEpoch = Math.max(latestFailedEpoch, execution.outputEpoch);
-            if (execution.outputEpoch > lastRecoveredEpoch) {
+            boolean alreadyRecovered = execution.outputEpoch < lastRecoveredEpoch
+                    || (execution.outputEpoch == lastRecoveredEpoch
+                            && (execution.outputEpoch > 0L
+                                    || recoverySequence > execution.recoverySeqAtStart));
+            if (!alreadyRecovered) {
                 outputBarrierFailed = true;
                 cancelQueued(drainPending());
             } else {
@@ -586,12 +592,15 @@ public final class SpeechScheduler implements AutoCloseable {
         private volatile boolean outputBarrierFinished;
         private volatile boolean historyFinalized;
         private volatile Throwable barrierFailure;
+        private final long recoverySeqAtStart;
         private volatile long outputEpoch;
         private boolean finalized;
 
-        private ActiveSpeech(DefaultSpeechHandle handle, SpeechRequest request) {
+        private ActiveSpeech(
+                DefaultSpeechHandle handle, SpeechRequest request, long recoverySeqAtStart) {
             this.handle = handle;
             this.request = request;
+            this.recoverySeqAtStart = recoverySeqAtStart;
         }
 
         private DefaultSpeechHandle handle() {

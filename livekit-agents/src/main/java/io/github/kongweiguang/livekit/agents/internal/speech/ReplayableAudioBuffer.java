@@ -127,7 +127,8 @@ public final class ReplayableAudioBuffer {
         while (toTrim > 0 && iterator.hasNext()) {
             Entry entry = iterator.next();
             if (!entry.settled) {
-                continue;
+                // FIFO submission order: never skip an unsettled earlier slot to remove a later one.
+                break;
             }
             int count = entry.sampleCount();
             if (count <= toTrim) {

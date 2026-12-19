@@ -12,6 +12,7 @@ import io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TimerScheduler;
+import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptOutputTail;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechScheduler;
@@ -34,6 +35,7 @@ import io.github.kongweiguang.livekit.agents.model.Tts.TtsStream;
 import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent;
 import io.github.kongweiguang.livekit.agents.testing.FakeClock;
+import io.github.kongweiguang.livekit.agents.testing.ScriptedTts;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
@@ -1317,6 +1319,327 @@ class AuditWaveBRegressionTest {
                 return 1;
             }
         };
+    }
+
+    /**
+     * P0-A: Two consecutive recovery cycles must keep latching a second failure on epoch 1 until
+     * epoch 1 itself recovers (retired-epoch semantics).
+     */
+    @Test
+    void p0aConsecutiveRecoveryCyclesLatchSecondFailureUntilRecovered() throws Exception {
+        SessionLoop loop = new SessionLoop("p0a-two-cycles");
+        TaskGroup tasks = new TaskGroup("p0a-two-cycles-tasks");
+        AtomicLong sourceEpoch = new AtomicLong();
+        AtomicInteger failCount = new AtomicInteger();
+        // Use a non-blocking executeSpeech via latch release on interrupt.
+        CountDownLatch releaseS0 = new CountDownLatch(1);
+        CountDownLatch releaseS1 = new CountDownLatch(1);
+        AtomicInteger startedCount = new AtomicInteger();
+        io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine cycleEngine =
+                new io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine() {
+                    @Override
+                    public void start(
+                            Context context,
+                            Agent agent,
+                            io.github.kongweiguang.livekit.agents.voice.AudioInput audioInput,
+                            AudioOutput audioOutput,
+                            TextOutput textOutput) {
+                    }
+
+                    @Override
+                    public void executeSpeech(
+                            DefaultSpeechHandle handle,
+                            SpeechRequest request,
+                            CancellationToken cancellationToken) {
+                        int idx = startedCount.incrementAndGet();
+                        await(idx == 1 ? releaseS0 : releaseS1);
+                    }
+
+                    @Override
+                    public void interruptActiveSpeech(
+                            DefaultSpeechHandle handle,
+                            SpeechRequest request,
+                            CancellationToken token) {
+                        int c = failCount.incrementAndGet();
+                        (c == 1 ? releaseS0 : releaseS1).countDown();
+                        throw new IllegalStateException("barrier timeout cycle " + c);
+                    }
+
+                    @Override
+                    public void onUserTextInput(String text) {
+                    }
+
+                    @Override
+                    public CommittedTurn commitUserTurn() {
+                        return null;
+                    }
+
+                    @Override
+                    public void clearUserTurn() {
+                    }
+
+                    @Override
+                    public void onAgentChanged(Agent agent, long activityGeneration) {
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                };
+        SpeechScheduler scheduler =
+                new SpeechScheduler(loop, tasks, cycleEngine, sourceEpoch::get);
+        try {
+            loop.submit(() -> {
+                scheduler.schedule(new SpeechRequest("s0", 0, true, 0L));
+                scheduler.interruptCurrentAsync();
+                return null;
+            }).get(2, TimeUnit.SECONDS);
+            assertThat(failCount.get() == 1 || awaitCondition(() -> failCount.get() == 1)).isTrue();
+            loop.submit(() -> {
+                // Cycle 0 recovers: retired epoch 0, active source advances to 1.
+                sourceEpoch.set(1L);
+                scheduler.recoverOutputBarrier(0L);
+                return null;
+            }).get(2, TimeUnit.SECONDS);
+
+            assertThat(loop.submit(scheduler::isOutputBarrierFailed).get(2, TimeUnit.SECONDS))
+                    .isFalse();
+            // Wait for s0 to finish finalizing before starting cycle 1 on source epoch 1.
+            assertThat(awaitCondition(() ->
+                    loop.submit(() -> scheduler.activeSpeech().isEmpty()).join())).isTrue();
+
+            // Cycle 1 fails on source epoch 1 -> MUST latch outputBarrierFailed = true.
+            loop.submit(() -> {
+                scheduler.schedule(new SpeechRequest("s1", 0, true, 0L));
+                scheduler.interruptCurrentAsync();
+                return null;
+            }).get(2, TimeUnit.SECONDS);
+            assertThat(awaitCondition(() -> failCount.get() == 2)).isTrue();
+            assertThat(awaitCondition(() ->
+                    loop.submit(scheduler::isOutputBarrierFailed).join())).isTrue();
+
+            loop.submit(() -> {
+                sourceEpoch.set(2L);
+                scheduler.recoverOutputBarrier(1L);
+                return null;
+            }).get(2, TimeUnit.SECONDS);
+            assertThat(loop.submit(scheduler::isOutputBarrierFailed).get(2, TimeUnit.SECONDS))
+                    .isFalse();
+        } finally {
+            releaseS0.countDown();
+            releaseS1.countDown();
+            loop.submit(() -> {
+                scheduler.close();
+                return null;
+            }).get(2, TimeUnit.SECONDS);
+            tasks.closeAndAwait(Duration.ofSeconds(2));
+            loop.close();
+        }
+    }
+
+    /**
+     * P1-M: A custom AudioOutput blocking inside captureFrame() waiting for clearBufferAndWait()
+     * must NOT deadlock against the runtime's generation gate lock.
+     */
+    @Test
+    void p1mBlockingCustomOutputDelegateUnblocksOnClearWithoutDeadlock() throws Exception {
+        CountDownLatch captureEntered = new CountDownLatch(1);
+        CountDownLatch clearCalled = new CountDownLatch(1);
+        AudioOutput blockingCustom = new AudioOutput() {
+            @Override
+            public int sampleRate() {
+                return 16_000;
+            }
+
+            @Override
+            public int numChannels() {
+                return 1;
+            }
+
+            @Override
+            public CompletableFuture<Void> captureFrame(AudioFrame frame) {
+                captureEntered.countDown();
+                try {
+                    clearCalled.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> clearQueue() {
+                clearCalled.countDown();
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<PlaybackFinishedEvent> clearBufferAndWait() {
+                clearCalled.countDown();
+                return CompletableFuture.completedFuture(
+                        new PlaybackFinishedEvent(0, Duration.ZERO, false));
+            }
+
+            @Override
+            public CompletableFuture<PlaybackFinishedEvent> waitForPlayout() {
+                return new CompletableFuture<>();
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        FakeClock clock = new FakeClock();
+        ScriptedTts tts = new ScriptedTts(clock, 16_000, 1, 16);
+        AgentSession session = new AgentSession(
+                SessionOptions.builder()
+                        .turnHandling(TurnHandlingOptions.builder()
+                                .turnMode(TurnMode.MANUAL)
+                                .build())
+                        .tts(tts)
+                        .clock(clock)
+                        .build(),
+                fakeTimers(clock));
+        try {
+            session.start(Agent.builder().build(), null, blockingCustom, null).join();
+            SpeechHandle handle = session.say("hello");
+            assertThat(awaitCondition(() -> !tts.streams().isEmpty())).isTrue();
+            tts.latestStream().emitAudio(AudioFrame.fromPcm16(new short[160], 16_000, 1), 0, true);
+            tts.latestStream().complete();
+            assertThat(captureEntered.await(3, TimeUnit.SECONDS)).isTrue();
+
+            session.interrupt().get(3, TimeUnit.SECONDS);
+            assertThat(clearCalled.getCount()).isZero();
+            assertThat(handle.isInterrupted()).isTrue();
+        } finally {
+            session.close();
+            session.closed().get(3, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * P1-L & P2-F: Shared session TranscriptOutputTail discards superseded queued writes across
+     * reset() and emits ErrorOccurred exactly once for a failed startSegment().
+     */
+    @Test
+    void p1lAndP2fSharedCaptionTailDropsSupersededWritesAndReportsStartupFailureOnce()
+            throws Exception {
+        CountDownLatch firstStartEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirstStart = new CountDownLatch(1);
+        List<String> emitted = new CopyOnWriteArrayList<>();
+        AtomicInteger errorCount = new AtomicInteger();
+
+        TextOutput textOutput = new TextOutput() {
+            private final AtomicInteger starts = new AtomicInteger();
+
+            @Override
+            public CompletableFuture<Void> startSegment() {
+                if (starts.incrementAndGet() == 1) {
+                    firstStartEntered.countDown();
+                    try {
+                        releaseFirstStart.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return CompletableFuture.failedFuture(new IllegalStateException("start failed"));
+                }
+                emitted.add("<seg2>");
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> captureText(String text) {
+                emitted.add(text);
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> sendText(String text) {
+                emitted.add(text);
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> sendTranscription(String delta, boolean isFinal) {
+                emitted.add(delta);
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> flush() {
+                emitted.add("<flush>");
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        TranscriptOutputTail tail = new TranscriptOutputTail(
+                textOutput, Duration.ofSeconds(5), error -> errorCount.incrementAndGet());
+        CompletableFuture<Void> firstStart = tail.startSegment();
+        assertThat(firstStartEntered.await(3, TimeUnit.SECONDS)).isTrue();
+        CompletableFuture<Void> staleWrite = tail.captureText("stale-from-run-1");
+        tail.reset();
+        CompletableFuture<Void> secondStart = tail.startSegment();
+        CompletableFuture<Void> freshWrite = tail.captureText("fresh-from-run-2");
+        releaseFirstStart.countDown();
+
+        secondStart.get(3, TimeUnit.SECONDS);
+        freshWrite.get(3, TimeUnit.SECONDS);
+        assertThat(firstStart.isCancelled() || firstStart.isCompletedExceptionally()).isTrue();
+        assertThat(staleWrite.isCancelled()).isTrue();
+        assertThat(emitted).containsExactly("<seg2>", "fresh-from-run-2");
+        assertThat(errorCount.get()).isZero();
+
+        // P2-F: Verify a non-reset failed startSegment() reports its error exactly once.
+        AtomicInteger singleErrors = new AtomicInteger();
+        TextOutput failingStart = new TextOutput() {
+            @Override
+            public CompletableFuture<Void> startSegment() {
+                return CompletableFuture.failedFuture(new IllegalStateException("boom"));
+            }
+
+            @Override
+            public CompletableFuture<Void> captureText(String text) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> sendText(String text) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> sendTranscription(String delta, boolean isFinal) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> flush() {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        TranscriptOutputTail singleTail = new TranscriptOutputTail(
+                failingStart, Duration.ofSeconds(5), error -> singleErrors.incrementAndGet());
+        assertThat(singleTail.startSegment()
+                .handle((v, e) -> e != null)
+                .get(3, TimeUnit.SECONDS)).isTrue();
+        assertThat(singleErrors.get()).isEqualTo(1);
+    }
+
+    private static boolean awaitCondition(java.util.function.BooleanSupplier condition) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        return condition.getAsBoolean();
     }
 
     private static final class RecoverableOutput implements AudioOutput {

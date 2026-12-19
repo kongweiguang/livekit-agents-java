@@ -43,6 +43,7 @@ public final class TranscriptOutputTail {
     private final ArrayDeque<QueuedOp> queue = new ArrayDeque<>();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final AtomicBoolean errorReported = new AtomicBoolean();
+    private final AtomicReference<Runnable> activeCanceller = new AtomicReference<>();
     private boolean draining;
     private volatile CompletableFuture<Void> tail = CompletableFuture.completedFuture(null);
     private volatile long generation;
@@ -61,16 +62,28 @@ public final class TranscriptOutputTail {
         this.errorCallback = errorCallback;
     }
 
-    /** Clears a previous segment's failure while preserving FIFO ordering behind pending writes. */
+    /**
+     * Clears a previous segment's failure, drops superseded queued writes, and cancels any
+     * superseded in-flight caption operation so a blocked previous run never stalls the next one.
+     */
     public void reset() {
+        Runnable canceller;
         queueLock.lock();
         try {
             generation++;
             failure.set(null);
             errorReported.set(false);
-            tail = tail.handle((ignored, thrown) -> null);
+            while (!queue.isEmpty()) {
+                QueuedOp stale = queue.pollFirst();
+                stale.done().cancel(false);
+            }
+            tail = CompletableFuture.completedFuture(null);
+            canceller = activeCanceller.getAndSet(null);
         } finally {
             queueLock.unlock();
+        }
+        if (canceller != null) {
+            canceller.run();
         }
     }
 
@@ -190,12 +203,21 @@ public final class TranscriptOutputTail {
     }
 
     private void scheduleDrainLocked() {
-        if (draining || queue.isEmpty()) {
+        if (draining) {
             return;
         }
-        draining = true;
-        QueuedOp next = queue.pollFirst();
-        dispatchOp(next);
+        // P1-L: Drop obsolete queued operations from superseded generations immediately so an
+        // interrupted segment's delayed delta/flush never enters a subsequent speech segment.
+        while (!queue.isEmpty()) {
+            QueuedOp next = queue.pollFirst();
+            if (next.generation() != generation) {
+                next.done().cancel(false);
+                continue;
+            }
+            draining = true;
+            dispatchOp(next);
+            return;
+        }
     }
 
     private void dispatchOp(QueuedOp op) {
@@ -214,10 +236,28 @@ public final class TranscriptOutputTail {
             }
         };
 
+        Runnable cancelOp = () -> {
+            if (!settled.compareAndSet(false, true)) {
+                return;
+            }
+            CompletableFuture<?> inFlight = nativeFuture.get();
+            if (inFlight != null) {
+                inFlight.cancel(false);
+            }
+            Thread worker = workerRef.get();
+            if (worker != null) {
+                worker.interrupt();
+            }
+            op.done.cancel(false);
+            advance.run();
+        };
+        activeCanceller.set(cancelOp);
+
         CompletableFuture.delayedExecutor(timeoutNanos, TimeUnit.NANOSECONDS).execute(() -> {
             if (!settled.compareAndSet(false, true)) {
                 return;
             }
+            activeCanceller.compareAndSet(cancelOp, null);
             CompletableFuture<?> inFlight = nativeFuture.get();
             if (inFlight != null) {
                 inFlight.cancel(false);
@@ -237,6 +277,7 @@ public final class TranscriptOutputTail {
         Thread.ofVirtual().name("transcript-output-worker").start(() -> {
             workerRef.set(Thread.currentThread());
             if (settled.get()) {
+                activeCanceller.compareAndSet(cancelOp, null);
                 return;
             }
             CompletableFuture<Void> returned;
@@ -247,6 +288,7 @@ public final class TranscriptOutputTail {
                 }
             } catch (Throwable thrown) {
                 if (settled.compareAndSet(false, true)) {
+                    activeCanceller.compareAndSet(cancelOp, null);
                     Throwable cause = Exceptions.unwrap(thrown);
                     recordError(op.generation, cause);
                     op.done.completeExceptionally(cause);
@@ -256,6 +298,7 @@ public final class TranscriptOutputTail {
             }
             nativeFuture.set(returned);
             if (settled.get()) {
+                activeCanceller.compareAndSet(cancelOp, null);
                 returned.cancel(false);
                 return;
             }
@@ -263,6 +306,7 @@ public final class TranscriptOutputTail {
                 if (!settled.compareAndSet(false, true)) {
                     return;
                 }
+                activeCanceller.compareAndSet(cancelOp, null);
                 if (thrown != null) {
                     Throwable cause = Exceptions.unwrap(thrown);
                     recordError(op.generation, cause);

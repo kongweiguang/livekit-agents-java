@@ -113,18 +113,23 @@ public final class SpeechRun implements AutoCloseable {
         this.synchronizer = providers.tts() != null
                 && environment.audioOutput() != null
                 && environment.audioOutput().supportsPlayheadReporting()
-                ? new TranscriptSynchronizer(
-                        environment.textOutput(),
-                        TranscriptOutputTail.DEFAULT_AWAIT_TIMEOUT,
-                        environment.errorReporter(),
-                        environment.syncTranscription())
+                ? (environment.sharedOutputTail() != null
+                        ? new TranscriptSynchronizer(
+                                environment.sharedOutputTail(), environment.syncTranscription())
+                        : new TranscriptSynchronizer(
+                                environment.textOutput(),
+                                TranscriptOutputTail.DEFAULT_AWAIT_TIMEOUT,
+                                environment.errorReporter(),
+                                environment.syncTranscription()))
                 : null;
-        // P1-09: Isolate unsynchronized TextOutput writes via the same bounded FIFO worker.
+        // P1-09 / P1-L: Isolate unsynchronized TextOutput writes via the shared session FIFO worker.
         this.unsyncOutputTail = this.synchronizer == null && environment.textOutput() != null
-                ? new TranscriptOutputTail(
-                        environment.textOutput(),
-                        TranscriptOutputTail.DEFAULT_AWAIT_TIMEOUT,
-                        environment.errorReporter())
+                ? (environment.sharedOutputTail() != null
+                        ? environment.sharedOutputTail()
+                        : new TranscriptOutputTail(
+                                environment.textOutput(),
+                                TranscriptOutputTail.DEFAULT_AWAIT_TIMEOUT,
+                                environment.errorReporter()))
                 : null;
         // P0-08: Atomically claim ownership of any request-attached streams on execution start.
         this.textStream = request.claimTextStream();
@@ -400,17 +405,8 @@ public final class SpeechRun implements AutoCloseable {
             // P1-G: Start caption initialization asynchronously so hanging or cancelled captions
             // never block TTS startup or abort speech execution.
             try {
-                CompletableFuture<Void> startFuture = synchronizer.startOutputSegment();
-                if (startFuture != null) {
-                    startFuture.whenComplete((ignored, startFailure) -> {
-                        if (startFailure != null) {
-                            Throwable cause = Exceptions.unwrap(startFailure);
-                            if (!(cause instanceof CancellationException)) {
-                                environment.errorReporter().accept(cause);
-                            }
-                        }
-                    });
-                }
+                // TranscriptOutputTail reports startup failures once via its error callback (P2-F).
+                synchronizer.startOutputSegment();
             } catch (CancellationException ignored) {
                 // Caption startup cancellation must never interrupt speech execution.
             } catch (Throwable startFailure) {
@@ -890,12 +886,35 @@ public final class SpeechRun implements AutoCloseable {
             StateTransition transition,
             Consumer<Throwable> errorReporter,
             boolean syncTranscription,
-            Supplier<ChatContext> liveChatContextSupplier) {
+            Supplier<ChatContext> liveChatContextSupplier,
+            TranscriptOutputTail sharedOutputTail) {
         public Environment {
             Objects.requireNonNull(options, "options");
             Objects.requireNonNull(tasks, "tasks");
             Objects.requireNonNull(transition, "transition");
             Objects.requireNonNull(errorReporter, "errorReporter");
+        }
+
+        /** Convenience constructor defaulting {@code sharedOutputTail} to {@code null}. */
+        public Environment(
+                SessionOptions options,
+                TaskGroup tasks,
+                AudioOutput audioOutput,
+                TextOutput textOutput,
+                StateTransition transition,
+                Consumer<Throwable> errorReporter,
+                boolean syncTranscription,
+                Supplier<ChatContext> liveChatContextSupplier) {
+            this(
+                    options,
+                    tasks,
+                    audioOutput,
+                    textOutput,
+                    transition,
+                    errorReporter,
+                    syncTranscription,
+                    liveChatContextSupplier,
+                    null);
         }
 
         /** Convenience constructor defaulting {@code liveChatContextSupplier} to {@code null}. */

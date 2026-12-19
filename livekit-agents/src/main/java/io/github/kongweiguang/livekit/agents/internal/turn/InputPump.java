@@ -95,6 +95,7 @@ public final class InputPump implements AutoCloseable {
     private final AtomicLong latestSampleIndex = new AtomicLong();
     private final AtomicLong latestElapsedNanos = new AtomicLong();
     private final AtomicReference<ClockAnchor> clockAnchor = new AtomicReference<>();
+    private final AtomicReference<Instant> lastMappedInstant = new AtomicReference<>();
     private final AtomicBoolean discontinuityPending = new AtomicBoolean();
 
     private final ReentrantLock vadQueueLock = new ReentrantLock();
@@ -198,6 +199,11 @@ public final class InputPump implements AutoCloseable {
         }
         ProviderSet oldProviders = this.providers;
         boolean sameVad = oldProviders != null && oldProviders.vad() == newProviders.vad();
+        // P0-B: Do not transfer a lagging VAD slot whose queued audio branch is about to be aborted.
+        Attempt liveAttempt = currentAttempt;
+        if (sameVad && liveAttempt != null && liveAttempt.hasPendingVadAudio()) {
+            sameVad = false;
+        }
         // P0-07 / P2-E: STT streams are never reused across handoff; only matching VAD and EOT
         // slots are eligible for transfer, so every handoff reopens STT with a fresh epoch.
         boolean sameEot = isSameEot(oldProviders, newProviders);
@@ -684,6 +690,7 @@ public final class InputPump implements AutoCloseable {
 
             if (vad != null) {
                 vadBranch = new BranchQueue(BRANCH_CAPACITY);
+                attempt.setVadBranch(vadBranch);
                 attempt.registerBranch(vadBranch);
                 BranchQueue activeVadBranch = vadBranch;
                 workers.add(attempt.spawnWorker(
@@ -792,6 +799,9 @@ public final class InputPump implements AutoCloseable {
                 } else if (attempt.agent.sttNode().isPresent()) {
                     stream = attempt.agent.sttNode().orElseThrow().openStream(
                             attempt.providers.stt(), options, streamToken);
+                } else if (attempt.providers.stt() instanceof SttStreamAdapter adapter) {
+                    // P0-C: Align non-shared SttStreamAdapter coordinates to the session origin too.
+                    stream = adapter.openStream(options, streamToken, originSample);
                 } else {
                     stream = attempt.providers.stt().openStream(options, streamToken);
                 }
@@ -928,14 +938,23 @@ public final class InputPump implements AutoCloseable {
                 samples, AudioTimeline.DEFAULT_SAMPLE_RATE);
         Instant now = clock.instant();
         if (clockAnchor.get() == null) {
-            clockAnchor.compareAndSet(null, new ClockAnchor(previousIndex, now.minus(frameDuration)));
+            Instant origin = now.minus(frameDuration);
+            clockAnchor.compareAndSet(null, new ClockAnchor(previousIndex, origin));
+            lastMappedInstant.compareAndSet(null, now);
         } else if (discontinuityPending.compareAndSet(true, false)) {
             Instant candidate = now.minus(frameDuration);
-            ClockAnchor prev = clockAnchor.get();
-            Instant monotonic = prev != null && candidate.isBefore(prev.instant())
-                    ? prev.instant()
+            Instant prevMapped = lastMappedInstant.get();
+            Instant monotonic = prevMapped != null && candidate.isBefore(prevMapped)
+                    ? prevMapped
                     : candidate;
             clockAnchor.set(new ClockAnchor(previousIndex, monotonic));
+            lastMappedInstant.set(monotonic.plus(frameDuration));
+        } else {
+            Instant mapped = sampleToInstant(previousIndex + samples);
+            if (mapped != null) {
+                lastMappedInstant.accumulateAndGet(
+                        mapped, (a, b) -> a == null || b.isAfter(a) ? b : a);
+            }
         }
         long index = timeline.advance(samples);
         latestSampleIndex.set(index);
@@ -947,7 +966,7 @@ public final class InputPump implements AutoCloseable {
         boolean endedCleanly = false;
         try {
             while (!attempt.source.isCancelled()) {
-                Optional<AudioFrame> next = branch.channel.next();
+                Optional<AudioFrame> next = branch.next();
                 if (next.isEmpty()) {
                     endedCleanly = true;
                     break;
@@ -971,7 +990,7 @@ public final class InputPump implements AutoCloseable {
         boolean endedCleanly = false;
         try {
             while (!attempt.source.isCancelled()) {
-                Optional<AudioFrame> next = branch.channel.next();
+                Optional<AudioFrame> next = branch.next();
                 if (next.isEmpty()) {
                     endedCleanly = true;
                     break;
@@ -1361,6 +1380,8 @@ public final class InputPump implements AutoCloseable {
     private static final class BranchQueue {
         private final AsyncChannel<AudioFrame> channel;
         private final AtomicBoolean overflowLogged = new AtomicBoolean();
+        private final java.util.concurrent.atomic.AtomicInteger queuedFrames =
+                new java.util.concurrent.atomic.AtomicInteger();
 
         private BranchQueue(int capacity) {
             this.channel = new AsyncChannel<>(capacity);
@@ -1368,14 +1389,28 @@ public final class InputPump implements AutoCloseable {
 
         private void send(AudioFrame frame, CancellationToken token) {
             channel.send(frame, token);
+            queuedFrames.incrementAndGet();
         }
 
         private boolean trySendFrame(AudioFrame frame) {
             boolean accepted = channel.trySend(frame);
             if (accepted) {
+                queuedFrames.incrementAndGet();
                 overflowLogged.set(false);
             }
             return accepted;
+        }
+
+        private Optional<AudioFrame> next() {
+            Optional<AudioFrame> frame = channel.next();
+            if (frame.isPresent()) {
+                queuedFrames.decrementAndGet();
+            }
+            return frame;
+        }
+
+        private boolean hasQueuedFrames() {
+            return queuedFrames.get() > 0;
         }
 
         private void end() {
@@ -1404,6 +1439,7 @@ public final class InputPump implements AutoCloseable {
         private final ReentrantLock lock = new ReentrantLock();
         private final List<TaskGroup.Task> workers = new ArrayList<>();
         private final List<BranchQueue> branches = new ArrayList<>();
+        private volatile BranchQueue vadBranch;
         private final CompletableFuture<Void> mainCompleted = new CompletableFuture<>();
         private final AtomicBoolean failureClaimed = new AtomicBoolean();
         private final AtomicBoolean drainCompleted = new AtomicBoolean();
@@ -1502,6 +1538,15 @@ public final class InputPump implements AutoCloseable {
             } finally {
                 lock.unlock();
             }
+        }
+
+        private void setVadBranch(BranchQueue branch) {
+            this.vadBranch = branch;
+        }
+
+        private boolean hasPendingVadAudio() {
+            BranchQueue branch = this.vadBranch;
+            return branch != null && branch.hasQueuedFrames();
         }
 
         private void registerBranch(BranchQueue branch) {

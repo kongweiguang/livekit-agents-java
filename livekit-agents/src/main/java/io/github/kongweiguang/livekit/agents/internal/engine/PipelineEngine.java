@@ -198,6 +198,12 @@ public final class PipelineEngine implements TurnEngine {
         this.providers = effective;
         this.controller = newController(effective);
         this.speechResults = new SpeechResults(context);
+        // P1-L: Share one ordered caption tail across runs so interrupted writes never bleed.
+        io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptOutputTail sharedTail =
+                new io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptOutputTail(
+                        textOutput,
+                        io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptOutputTail.DEFAULT_AWAIT_TIMEOUT,
+                        this::reportProviderFailure);
         this.speechEnvironment = new SpeechRun.Environment(
                 options,
                 tasks,
@@ -206,7 +212,8 @@ public final class PipelineEngine implements TurnEngine {
                 this::transitionSpeechState,
                 this::reportProviderFailure,
                 syncTranscription,
-                context::chatContext);
+                context::chatContext,
+                sharedTail);
         if (this.hookExecutor == null) {
             this.hookExecutor = new AgentHookExecutor(
                     session, tasks, context.events(), userdata);
@@ -1276,52 +1283,91 @@ public final class PipelineEngine implements TurnEngine {
         @Override
         public CompletableFuture<Void> captureFrame(
                 io.github.kongweiguang.livekit.rtc.audio.AudioFrame frame) {
+            long delegateGen;
+            long capturedGen;
             gateLock.lock();
             try {
                 if (activeGeneration <= lastRevokedGeneration) {
                     return rejectedFuture(activeGeneration);
                 }
-                return delegate.captureFrame(frame, activeDelegateGeneration);
+                capturedGen = activeGeneration;
+                delegateGen = activeDelegateGeneration;
             } finally {
                 gateLock.unlock();
             }
+            return invokeFencedCapture(frame, capturedGen, delegateGen);
         }
 
         @Override
         public CompletableFuture<Void> captureFrame(
                 io.github.kongweiguang.livekit.rtc.audio.AudioFrame frame, long generation) {
+            long delegateGen;
             gateLock.lock();
             try {
                 if (generation != activeGeneration || generation <= lastRevokedGeneration) {
                     return rejectedFuture(generation);
                 }
-                return delegate.captureFrame(frame, activeDelegateGeneration);
+                delegateGen = activeDelegateGeneration;
             } finally {
                 gateLock.unlock();
             }
+            return invokeFencedCapture(frame, generation, delegateGen);
+        }
+
+        private CompletableFuture<Void> invokeFencedCapture(
+                io.github.kongweiguang.livekit.rtc.audio.AudioFrame frame,
+                long expectedGeneration,
+                long delegateGen) {
+            // Re-check outside lock avoidance: never hold gateLock across a blocking delegate call
+            // so clearBufferAndWait() can always unblock a stalled captureFrame() (P1-M).
+            if (isRevoked(expectedGeneration)) {
+                return rejectedFuture(expectedGeneration);
+            }
+            return delegate.captureFrame(frame, delegateGen);
         }
 
         @Override
         public CompletableFuture<Void> flush() {
+            long delegateGen;
+            long capturedGen;
             gateLock.lock();
             try {
                 if (activeGeneration <= lastRevokedGeneration) {
                     return rejectedFuture(activeGeneration);
                 }
-                return delegate.flush(activeDelegateGeneration);
+                capturedGen = activeGeneration;
+                delegateGen = activeDelegateGeneration;
             } finally {
                 gateLock.unlock();
             }
+            if (isRevoked(capturedGen)) {
+                return rejectedFuture(capturedGen);
+            }
+            return delegate.flush(delegateGen);
         }
 
         @Override
         public CompletableFuture<Void> flush(long generation) {
+            long delegateGen;
             gateLock.lock();
             try {
                 if (generation != activeGeneration || generation <= lastRevokedGeneration) {
                     return rejectedFuture(generation);
                 }
-                return delegate.flush(activeDelegateGeneration);
+                delegateGen = activeDelegateGeneration;
+            } finally {
+                gateLock.unlock();
+            }
+            if (isRevoked(generation)) {
+                return rejectedFuture(generation);
+            }
+            return delegate.flush(delegateGen);
+        }
+
+        private boolean isRevoked(long generation) {
+            gateLock.lock();
+            try {
+                return generation != activeGeneration || generation <= lastRevokedGeneration;
             } finally {
                 gateLock.unlock();
             }

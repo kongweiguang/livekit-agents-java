@@ -126,6 +126,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private long generationCapturedSamples;
     private long generationBaseSegmentSamples;
     private long pausedSegmentSamples;
+    private long recoveringRetiredEpoch = -1L;
     private ScheduledFuture<?> reconcileTimer;
     private ScheduledFuture<?> subscriberTimer;
     private CompletableFuture<PlaybackFinishedEvent> pendingBarrierFuture;
@@ -1201,6 +1202,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
         state = State.RECOVERING;
         reconcileKind = ReconcileKind.NONE;
         generation++;
+        recoveringRetiredEpoch = sourceRecoveryEpoch;
         sourceRecoveryEpoch++;
         recoveryAttempt = 0;
         cancelSubscriberTimer();
@@ -1361,7 +1363,9 @@ public final class ParticipantAudioOutput implements AudioOutput {
         subscribedFlag = isSubscribed;
         state = State.ACTIVE;
         trackIdRef.get().complete(candidatePublication.trackId());
-        emitRecoveryOutcome(new RecoveryOutcome(recoveryEpoch, true, null));
+        long recoveredEpoch = recoveringRetiredEpoch >= 0L ? recoveringRetiredEpoch : recoveryEpoch;
+        recoveringRetiredEpoch = -1L;
+        emitRecoveryOutcome(new RecoveryOutcome(recoveredEpoch, true, null));
     }
 
     private void scheduleSubscriberTimeout(long expectedEpoch, boolean duringRecovery) {

@@ -576,10 +576,10 @@ public final class TurnController implements AutoCloseable {
         if (cleaned == null) {
             return;
         }
-        // P0-C: Drop delayed finals whose recognized audio ended before the active utterance began.
+        // P0-C: Drop delayed finals whose exclusive end sample falls at or before active utterance start.
         if (audioEndSample >= 0
                 && currentSpeechStartSample > 0
-                && audioEndSample < currentSpeechStartSample) {
+                && audioEndSample <= currentSpeechStartSample) {
             return;
         }
         BargeInTracker.TranscriptOutcome outcome = BargeInTracker.TranscriptOutcome.NONE;

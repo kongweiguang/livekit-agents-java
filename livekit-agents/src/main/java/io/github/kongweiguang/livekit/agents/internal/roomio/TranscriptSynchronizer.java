@@ -89,8 +89,17 @@ public final class TranscriptSynchronizer {
             Duration outputAwaitTimeout,
             Consumer<Throwable> outputErrorHandler,
             boolean syncTranscription) {
-        this.outputTail = new TranscriptOutputTail(
-                textOutput, outputAwaitTimeout, outputErrorHandler);
+        this(
+                new TranscriptOutputTail(textOutput, outputAwaitTimeout, outputErrorHandler),
+                syncTranscription);
+    }
+
+    /**
+     * Creates a synchronizer reusing a session-scoped {@link TranscriptOutputTail} so delayed
+     * writes from an interrupted speech run can never enter or close a subsequent segment (P1-L).
+     */
+    public TranscriptSynchronizer(TranscriptOutputTail sharedOutputTail, boolean syncTranscription) {
+        this.outputTail = Objects.requireNonNull(sharedOutputTail, "sharedOutputTail");
         this.syncTranscription = syncTranscription;
     }
 

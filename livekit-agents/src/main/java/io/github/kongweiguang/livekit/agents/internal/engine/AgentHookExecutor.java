@@ -13,9 +13,12 @@ import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
+import java.util.Comparator;
 import java.util.Map;
 import java.util.Objects;
+import java.util.PriorityQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
@@ -32,6 +35,16 @@ public final class AgentHookExecutor {
     private final EventDispatcher events;
     private final Map<String, Object> userdata;
     private final ThreadLocal<String> activeLifecycleHook = new ThreadLocal<>();
+    private final ReentrantLock userTurnLock = new ReentrantLock();
+    private final PriorityQueue<QueuedUserTurn> pendingUserTurns =
+            new PriorityQueue<>(USER_TURN_ORDER);
+    private boolean userTurnRunning;
+    private long nextUserTurnSequence;
+
+    private static final Comparator<QueuedUserTurn> USER_TURN_ORDER = Comparator
+            .comparingLong((QueuedUserTurn queued) ->
+                    queued.turn().turnId() > 0 ? queued.turn().turnId() : Long.MAX_VALUE)
+            .thenComparingLong(QueuedUserTurn::sequence);
 
     /** Binds hook execution to one session's task group, event lane, and live userdata map. */
     public AgentHookExecutor(
@@ -83,38 +96,93 @@ public final class AgentHookExecutor {
 
     /**
      * Runs one user-turn callback with its commit-time agent, message, and history snapshot.
-     * {@link StopResponseException} is silent control flow; ordinary failures emit an error event
-     * and also stop the reply instead of letting a hook failure escape the turn.
+     *
+     * <p>Adjacent turns are strictly serialized in {@code turnId}/submission order using lock-free
+     * queue chaining (locks guard queue metadata only, never user hook execution), so turn N+1's
+     * hook never completes or schedules a reply ahead of turn N. {@link StopResponseException} is
+     * silent control flow; ordinary failures emit an error event and also stop the reply instead of
+     * letting a hook failure escape the turn.
      */
     public CompletableFuture<HookOutcome> invokeUserTurn(CommittedTurn turn) {
         Objects.requireNonNull(turn, "turn");
-        if (turn.agent().onUserTurnCompleted().isEmpty()) {
-            return CompletableFuture.completedFuture(HookOutcome.PROCEED);
-        }
         CompletableFuture<HookOutcome> result = new CompletableFuture<>();
+        boolean runImmediately = false;
+        userTurnLock.lock();
+        try {
+            if (!userTurnRunning && pendingUserTurns.isEmpty()) {
+                if (turn.agent().onUserTurnCompleted().isEmpty()) {
+                    return CompletableFuture.completedFuture(HookOutcome.PROCEED);
+                }
+                userTurnRunning = true;
+                runImmediately = true;
+            } else {
+                pendingUserTurns.add(new QueuedUserTurn(turn, nextUserTurnSequence++, result));
+            }
+        } finally {
+            userTurnLock.unlock();
+        }
+        if (runImmediately) {
+            startUserTurnTask(turn, result);
+        }
+        return result;
+    }
+
+    /** Dispatches a single serialized user-turn hook off-loop without holding {@link #userTurnLock}. */
+    private void startUserTurnTask(CommittedTurn turn, CompletableFuture<HookOutcome> result) {
+        if (turn.agent().onUserTurnCompleted().isEmpty()) {
+            result.complete(HookOutcome.PROCEED);
+            drainNextUserTurn();
+            return;
+        }
         AgentContext context = new DefaultAgentContext(
                 turn.agent(), session, turn.chatContext(), userdata);
         try {
             tasks.spawn("agent-onUserTurnCompleted", token -> {
-                if (token.isCancelled()) {
-                    result.complete(HookOutcome.STOP);
-                    return;
-                }
+                HookOutcome outcome = HookOutcome.PROCEED;
                 try {
-                    turn.agent().onUserTurnCompleted().orElseThrow().onUserTurnCompleted(
-                            context, turn.chatContext(), turn.message());
-                    result.complete(HookOutcome.PROCEED);
+                    if (token.isCancelled()) {
+                        outcome = HookOutcome.STOP;
+                    } else {
+                        turn.agent().onUserTurnCompleted().orElseThrow().onUserTurnCompleted(
+                                context, turn.chatContext(), turn.message());
+                    }
                 } catch (StopResponseException stopped) {
-                    result.complete(HookOutcome.STOP);
+                    outcome = HookOutcome.STOP;
                 } catch (Throwable failure) {
                     events.emit(new SessionEvent.ErrorOccurred(Exceptions.unwrap(failure)));
-                    result.complete(HookOutcome.STOP);
+                    outcome = HookOutcome.STOP;
+                } finally {
+                    result.complete(outcome);
+                    drainNextUserTurn();
                 }
             });
         } catch (Throwable failure) {
             result.completeExceptionally(failure);
+            drainNextUserTurn();
         }
-        return result;
+    }
+
+    /** Advances to the next queued user turn after the previous turn's outcome has been published. */
+    private void drainNextUserTurn() {
+        while (true) {
+            QueuedUserTurn next;
+            userTurnLock.lock();
+            try {
+                next = pendingUserTurns.poll();
+                if (next == null) {
+                    userTurnRunning = false;
+                    return;
+                }
+            } finally {
+                userTurnLock.unlock();
+            }
+            if (next.turn().agent().onUserTurnCompleted().isEmpty()) {
+                next.result().complete(HookOutcome.PROCEED);
+                continue;
+            }
+            startUserTurnTask(next.turn(), next.result());
+            return;
+        }
     }
 
     /** Shared lifecycle invocation path; only strict callers rethrow hook failures. */
@@ -161,6 +229,13 @@ public final class AgentHookExecutor {
     public enum HookOutcome {
         PROCEED,
         STOP
+    }
+
+    /** Queued user-turn hook entry ordered by monotonic turnId and submission sequence. */
+    private record QueuedUserTurn(
+            CommittedTurn turn,
+            long sequence,
+            CompletableFuture<HookOutcome> result) {
     }
 
     /** Single hook view retaining live userdata while keeping history and agent snapshots immutable. */

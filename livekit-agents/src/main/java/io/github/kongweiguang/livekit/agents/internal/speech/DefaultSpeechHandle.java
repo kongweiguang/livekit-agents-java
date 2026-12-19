@@ -27,6 +27,7 @@ public final class DefaultSpeechHandle implements SpeechHandle {
         PENDING,
         AUTHORIZED,
         RUNNING,
+        PAUSED,
         COMPLETED,
         INTERRUPTED,
         FAILED
@@ -107,6 +108,11 @@ public final class DefaultSpeechHandle implements SpeechHandle {
         }
     }
 
+    /** Returns whether this speech is currently in a non-destructive pause window. */
+    public boolean isPaused() {
+        return state() == State.PAUSED;
+    }
+
     @Override
     public boolean isInterrupted() {
         return state() == State.INTERRUPTED;
@@ -156,8 +162,8 @@ public final class DefaultSpeechHandle implements SpeechHandle {
     }
 
     /**
-     * Completes with the same terminal outcome as {@link #awaitDone()}; there is no separate
-     * native audio playout barrier.
+     * Completes after playback and synchronization finish, or after the engine's output barrier
+     * drains when interrupted.
      */
     @Override
     public CompletableFuture<Void> awaitPlayout() {
@@ -220,6 +226,40 @@ public final class DefaultSpeechHandle implements SpeechHandle {
         }
     }
 
+    /**
+     * Suspends an active speech non-destructively so candidate interruptions can resume without
+     * releasing the scheduler slot or cancelling the execution token.
+     */
+    public boolean pause() {
+        lock.lock();
+        try {
+            if (state != State.RUNNING) {
+                return false;
+            }
+            state = State.PAUSED;
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Restores a paused speech back to {@link State#RUNNING} when a candidate interruption turns
+     * out to be a false interruption or backchannel.
+     */
+    public boolean resume() {
+        lock.lock();
+        try {
+            if (state != State.PAUSED) {
+                return false;
+            }
+            state = State.RUNNING;
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /** Attaches the owned task source, returning false when a terminal state already won. */
     boolean attach(CancellationToken.Source source) {
         Objects.requireNonNull(source, "source");
@@ -243,7 +283,7 @@ public final class DefaultSpeechHandle implements SpeechHandle {
     public boolean markCompleted() {
         lock.lock();
         try {
-            if (state != State.RUNNING) {
+            if (state != State.RUNNING && state != State.PAUSED) {
                 return false;
             }
             state = State.COMPLETED;
@@ -306,7 +346,7 @@ public final class DefaultSpeechHandle implements SpeechHandle {
                     return false;
                 }
             } else {
-                if (state != State.RUNNING) {
+                if (state != State.RUNNING && state != State.PAUSED) {
                     return false;
                 }
                 state = State.COMPLETED;

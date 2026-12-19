@@ -18,7 +18,6 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -63,9 +62,11 @@ class TurnControllerAndBargeInRegressionTest {
                 Duration.ofSeconds(10),
                 recorder,
                 () -> new TurnController.ActiveInterruption(7, options, true));
-        onLoop(() -> controller.onVadEvent(new VadEvent(VadEvent.Type.START_OF_SPEECH)));
+        onLoop(() -> controller.onVadEvent(new VadEvent(
+                VadEvent.Type.START_OF_SPEECH, Duration.ZERO, 0.9, Duration.ofMillis(50))));
         advance(Duration.ofMillis(100));
-        onLoop(() -> controller.onVadEvent(new VadEvent(VadEvent.Type.END_OF_SPEECH)));
+        onLoop(() -> controller.onVadEvent(new VadEvent(
+                VadEvent.Type.END_OF_SPEECH, Duration.ofMillis(100), 0.1, Duration.ofMillis(100))));
         assertThat(recorder.bargeIns).isEmpty();
 
         advance(Duration.ofMillis(150));
@@ -78,7 +79,7 @@ class TurnControllerAndBargeInRegressionTest {
     }
 
     @Test
-    void earlyTimerWakeupReschedulesBargeInInsteadOfDroppingIt() {
+    void earlyTimerWakeupInSttModeReschedulesBargeInInsteadOfDroppingIt() {
         clock = new FakeClock();
         ManualTimerScheduler timers = new ManualTimerScheduler();
         loop.close();
@@ -160,10 +161,10 @@ class TurnControllerAndBargeInRegressionTest {
     }
 
     @Test
-    void eouEarlySttEndDoesNotCutOffActiveVadSpeech() {
+    void eotEarlySttEndDoesNotCutOffActiveVadSpeech() {
         Recorder recorder = new Recorder();
         controller = controllerWithInterruption(
-                TurnMode.EOU,
+                TurnMode.EOT,
                 EndpointingOptions.fixed(
                         Duration.ofMillis(100), Duration.ofMillis(500), Duration.ofMillis(200)),
                 Duration.ofSeconds(10),
@@ -363,4 +364,3 @@ class TurnControllerAndBargeInRegressionTest {
         }
     }
 }
-

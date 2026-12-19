@@ -121,7 +121,8 @@ public interface TurnEngine extends AutoCloseable {
             Agent agent,
             ChatMessage message,
             ChatContext chatContext,
-            long activityGeneration) {
+            long activityGeneration,
+            long turnId) {
         /** Keeps hook snapshots self-contained and immutable. */
         public CommittedTurn {
             Objects.requireNonNull(agent, "agent");
@@ -130,6 +131,21 @@ public interface TurnEngine extends AutoCloseable {
             if (activityGeneration < 0) {
                 throw new IllegalArgumentException("activityGeneration must not be negative");
             }
+            if (turnId < 0) {
+                throw new IllegalArgumentException("turnId must not be negative");
+            }
+        }
+
+        /**
+         * Preserves four-argument compatibility for callers without an explicit monotonic turn id,
+         * defaulting {@code turnId} to {@code 0L}.
+         */
+        public CommittedTurn(
+                Agent agent,
+                ChatMessage message,
+                ChatContext chatContext,
+                long activityGeneration) {
+            this(agent, message, chatContext, activityGeneration, 0L);
         }
     }
 }

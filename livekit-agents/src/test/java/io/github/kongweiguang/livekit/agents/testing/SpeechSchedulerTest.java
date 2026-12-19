@@ -21,6 +21,7 @@ import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -229,6 +230,80 @@ class SpeechSchedulerTest {
                 .hasRootCauseInstanceOf(IllegalStateException.class);
     }
 
+    @Test
+    void outputBarrierFailureFencesSchedulingUntilRecovered() throws Exception {
+        CountDownLatch started = engine.expect("failing");
+        engine.failInterruptWith(new IllegalStateException("native captureFrame timeout"));
+        DefaultSpeechHandle failing = schedule("failing", 0, true);
+        await(started);
+
+        CompletableFuture<Void> interruption = loop.submit(scheduler::interruptCurrentAsync).join();
+        assertThat(interruption).isNotDone();
+        engine.release("failing");
+        assertThatThrownBy(interruption::join)
+                .hasCauseInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> failing.awaitPlayout().join())
+                .hasCauseInstanceOf(IllegalStateException.class);
+        assertThat(loop.submit(scheduler::isOutputBarrierFailed).join()).isTrue();
+        assertThatThrownBy(() -> schedule("blocked", 0, true))
+                .hasRootCauseInstanceOf(IllegalStateException.class);
+
+        engine.failInterruptWith(null);
+        loop.submit(() -> {
+            scheduler.recoverOutputBarrier();
+            return null;
+        }).join();
+        assertThat(loop.submit(scheduler::isOutputBarrierFailed).join()).isFalse();
+
+        CountDownLatch recoveredStarted = engine.expect("recovered");
+        DefaultSpeechHandle recovered = schedule("recovered", 0, true);
+        await(recoveredStarted);
+        engine.release("recovered");
+        awaitDone(recovered);
+        assertThat(recovered.state()).isEqualTo(State.COMPLETED);
+    }
+
+    @Test
+    void nonDestructivePausePreservesActiveSlotUntilRealInterruptOrResume() throws Exception {
+        CountDownLatch firstStarted = engine.expect("first");
+        DefaultSpeechHandle first = schedule("first", 1, true);
+        await(firstStarted);
+        CountDownLatch secondStarted = engine.expect("second");
+        DefaultSpeechHandle second = schedule("second", 1, true);
+
+        boolean paused = loop.submit(scheduler::pauseActive).join();
+        assertThat(paused).isTrue();
+        assertThat(first.state()).isEqualTo(State.PAUSED);
+        assertThat(first.isPaused()).isTrue();
+        assertThat(first.isDone()).isFalse();
+        assertThat(first.isInterrupted()).isFalse();
+        assertThat(first.isScheduled()).isTrue();
+        assertThat(loop.submit(scheduler::activeSpeech).join()).contains(first);
+        assertThat(secondStarted.getCount()).isEqualTo(1);
+
+        boolean resumed = loop.submit(scheduler::resumeActive).join();
+        assertThat(resumed).isTrue();
+        assertThat(first.state()).isEqualTo(State.RUNNING);
+        assertThat(first.isPaused()).isFalse();
+        assertThat(secondStarted.getCount()).isEqualTo(1);
+
+        assertThat(loop.submit(scheduler::pauseActive).join()).isTrue();
+        assertThat(first.state()).isEqualTo(State.PAUSED);
+
+        CompletableFuture<Void> interruption = loop.submit(scheduler::interruptCurrentAsync).join();
+        assertThat(interruption).isNotDone();
+        engine.release("first");
+        interruption.get(1, TimeUnit.SECONDS);
+        awaitDone(first);
+        first.awaitPlayout().get(1, TimeUnit.SECONDS);
+        assertThat(first.state()).isEqualTo(State.INTERRUPTED);
+
+        await(secondStarted);
+        engine.release("second");
+        awaitDone(second);
+        assertThat(second.state()).isEqualTo(State.COMPLETED);
+    }
+
     private DefaultSpeechHandle schedule(String text, int priority, boolean allowInterruptions) {
         return loop.submit(() -> scheduler.schedule(
                 new SpeechRequest(text, priority, allowInterruptions))).join();
@@ -253,6 +328,11 @@ class SpeechSchedulerTest {
         private final CopyOnWriteArrayList<String> started = new CopyOnWriteArrayList<>();
         private volatile CountDownLatch cancellationHookEntered;
         private volatile CountDownLatch cancellationHookRelease;
+        private volatile RuntimeException interruptFailure;
+
+        private void failInterruptWith(RuntimeException failure) {
+            interruptFailure = failure;
+        }
 
         private void blockCancellationHook(CountDownLatch entered, CountDownLatch release) {
             cancellationHookEntered = entered;
@@ -337,6 +417,10 @@ class SpeechSchedulerTest {
                 DefaultSpeechHandle handle,
                 SpeechRequest request,
                 CancellationToken cancellationToken) {
+            RuntimeException failure = interruptFailure;
+            if (failure != null) {
+                throw failure;
+            }
         }
 
         @Override

@@ -4,32 +4,59 @@
 package io.github.kongweiguang.livekit.agents.internal.turn;
 
 import io.github.kongweiguang.livekit.agents.UserState;
+import io.github.kongweiguang.livekit.agents.internal.audio.AudioTimeline;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
+import io.github.kongweiguang.livekit.agents.internal.turn.EndpointingPolicy.PauseContext;
+import io.github.kongweiguang.livekit.agents.internal.turn.EndpointingPolicy.ResolvedDelays;
+import io.github.kongweiguang.livekit.agents.internal.turn.EndpointingTracker.Deadlines;
 import io.github.kongweiguang.livekit.agents.model.Stt.SpeechEvent;
+import io.github.kongweiguang.livekit.agents.model.TurnDetector;
+import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Serial user-turn state machine for VAD, STT, manual, and future semantic endpointing modes.
+ * Loop-confined serial user-turn state machine with explicit lifecycle states and monotonic
+ * {@code (turnId, speechRevision, transcriptRevision)} versioning.
  *
- * <p>All methods are loop-confined. A turn remains open across a resumed speech boundary, and its
- * buffers are cleared before the single commit callback is invoked, making duplicate timer and
- * provider callbacks harmless. Continuous-speech policy and barrier ordering are delegated to
- * {@link BargeInTracker}, which shares this same loop linearization order.
+ * <p>Design invariants:
+ * <ul>
+ *   <li>Each {@code turnId} commits at most once via the {@code COMMITTING} gate.
+ *   <li>Speech resumption increments {@code speechRevision} and cancels in-flight EOT work.
+ *   <li>VAD EOS back-anchors {@code lastSpeechEndTime} by {@code silenceDuration + inferenceDuration}
+ *       so VAD silence and endpointing minDelay never stack (B03).
+ *   <li>Configured {@code "auto"} language never overwrites a detected language (B01).
+ *   <li>Reliable VAD drives barge-in strictly from VAD speech durations without wall-clock
+ *       inflation (B13).
+ * </ul>
  */
 public final class TurnController implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(TurnController.class);
+    private static final int DEFAULT_SAMPLE_RATE = AudioTimeline.DEFAULT_SAMPLE_RATE;
+
+    /** Explicit lifecycle states replacing fragmented boolean turn flags. */
+    public enum State {
+        IDLE,
+        SPEAKING,
+        PAUSING,
+        ENDPOINTING,
+        COMMITTING,
+        CLOSED
+    }
 
     private final SessionLoop loop;
     private final Duration userAwayTimeout;
@@ -40,25 +67,40 @@ public final class TurnController implements AutoCloseable {
     private final Clock clock;
 
     private TurnMode mode;
-    private EndpointingOptions endpointing;
+    private TurnHandlingOptions turnHandling;
+    private EndpointingPolicy endpointingPolicy;
     private boolean sttEnabled;
-    private UserState userState = UserState.AWAY;
-    private EouEvaluator eouEvaluator;
-    private String currentLanguage = "auto";
-    private long eouGeneration;
-    private boolean eouPending;
-    private boolean eouAwaitingTranscript;
-    private AutoCloseable eouCancellation;
-    private Instant speechEndedAt;
-    private boolean turnOpen;
-    private boolean startBoundaryReceived;
-    private boolean speechBoundaryReceived;
-    private boolean endpointPending;
-    private boolean minDelayElapsed;
-    private boolean ignoreTranscriptsUntilBoundary;
-    private boolean closed;
+    private Vad.Capabilities vadCapabilities;
+    private int sampleRate;
+    private EotCoordinator eotCoordinator;
 
-    /** Creates a controller with explicit knowledge of whether final-STT waiting is required. */
+    private State state = State.IDLE;
+    private UserState userState = UserState.AWAY;
+
+    private long turnId;
+    private long speechRevision;
+    private boolean sawStartBoundary;
+    private boolean speechBoundaryClosed;
+    private boolean lateFinalFenceActive;
+
+    private String configuredLanguage;
+    private String detectedLanguage;
+
+    private long turnStartSample = -1L;
+    private long lastSpeechEndSample = -1L;
+    private Instant lastSpeechEndTime;
+    private Instant minDeadline;
+    private Instant sttFinalDeadline;
+    private Instant hardDeadline;
+
+    private long eotRequestSequence;
+    private long activeEotRequestId = -1L;
+    private long eotAttemptSpeechRevision = -1L;
+    private boolean eotAwaiting;
+    private boolean eotExtendToMaxDelay;
+    private AutoCloseable eotCancellation;
+
+    /** Legacy compatibility constructor retained for callers without explicit turn-handling options. */
     public TurnController(
             SessionLoop loop,
             TurnMode mode,
@@ -70,7 +112,7 @@ public final class TurnController implements AutoCloseable {
                 () -> null, Clock.systemUTC());
     }
 
-    /** Creates a controller with dynamic active-speech policy and an injectable deterministic clock. */
+    /** Legacy compatibility constructor retained until Wave 4 updates {@code PipelineEngine}. */
     public TurnController(
             SessionLoop loop,
             TurnMode mode,
@@ -80,35 +122,152 @@ public final class TurnController implements AutoCloseable {
             Callbacks callbacks,
             InterruptionSource interruptionSource,
             Clock clock) {
+        this(
+                loop,
+                mode,
+                TurnHandlingOptions.builder()
+                        .turnMode(mode == TurnMode.EOT ? TurnMode.AUTO : mode)
+                        .endpointing(Objects.requireNonNull(endpointing, "endpointing"))
+                        .build(),
+                userAwayTimeout,
+                sttEnabled,
+                new Vad.Capabilities(mode != TurnMode.STT, false, false),
+                DEFAULT_SAMPLE_RATE,
+                "auto",
+                callbacks,
+                interruptionSource,
+                null,
+                clock);
+    }
+
+    /** Creates the primary v2 turn controller configured by {@link TurnHandlingOptions}. */
+    public TurnController(
+            SessionLoop loop,
+            TurnMode mode,
+            TurnHandlingOptions turnHandling,
+            Duration userAwayTimeout,
+            boolean sttEnabled,
+            Vad.Capabilities vadCapabilities,
+            int sampleRate,
+            String configuredLanguage,
+            Callbacks callbacks,
+            InterruptionSource interruptionSource,
+            EotCoordinator eotCoordinator,
+            Clock clock) {
         this.loop = Objects.requireNonNull(loop, "loop");
         this.mode = Objects.requireNonNull(mode, "mode");
-        this.endpointing = Objects.requireNonNull(endpointing, "endpointing");
+        this.turnHandling = Objects.requireNonNull(turnHandling, "turnHandling");
+        EndpointingOptions resolvedEndpointing = turnHandling.resolveEndpointing(mode);
+        this.endpointingPolicy = new EndpointingPolicy(resolvedEndpointing);
         this.userAwayTimeout = Objects.requireNonNull(userAwayTimeout, "userAwayTimeout");
         if (userAwayTimeout.isNegative() || userAwayTimeout.isZero()) {
             throw new IllegalArgumentException("userAwayTimeout must be positive");
         }
         this.sttEnabled = sttEnabled;
+        this.vadCapabilities = Objects.requireNonNull(vadCapabilities, "vadCapabilities");
+        if (sampleRate <= 0) {
+            throw new IllegalArgumentException("sampleRate must be positive");
+        }
+        this.sampleRate = sampleRate;
+        this.configuredLanguage = normalizeExplicitLanguage(configuredLanguage);
         this.callbacks = Objects.requireNonNull(callbacks, "callbacks");
         Objects.requireNonNull(interruptionSource, "interruptionSource");
+        this.eotCoordinator = eotCoordinator;
         this.clock = Objects.requireNonNull(clock, "clock");
         this.tracker = new EndpointingTracker(loop);
-        this.bargeInTracker = new BargeInTracker(loop, clock, interruptionSource, callbacks);
+        this.bargeInTracker = new BargeInTracker(
+                loop,
+                clock,
+                interruptionSource,
+                callbacks,
+                isReliableVad(mode, vadCapabilities),
+                this::discardTurnAfterBackchannel);
     }
 
-    /** Installs the semantic endpointing evaluator while retaining the legacy fixed fallback hook. */
+    /** Installs the streaming EOT coordinator for {@link TurnMode#EOT}. */
+    public void setEotCoordinator(EotCoordinator eotCoordinator) {
+        ensureLoopAndOpen();
+        this.eotCoordinator = eotCoordinator;
+    }
+
+    /**
+     * Bridge for Wave 3 compilation; Wave 4 replaces this with {@link #setEotCoordinator}.
+     *
+     * @deprecated Use {@link #setEotCoordinator(EotCoordinator)} with streaming audio EOT.
+     */
+    @Deprecated(forRemoval = true)
     public void setEouEvaluator(EouEvaluator eouEvaluator) {
         ensureLoopAndOpen();
-        this.eouEvaluator = Objects.requireNonNull(eouEvaluator, "eouEvaluator");
+        Objects.requireNonNull(eouEvaluator, "eouEvaluator");
+        this.eotCoordinator = (request, callback) -> {
+            String transcript = buffer.currentText();
+            String safeText = transcript == null ? "" : transcript;
+            String safeLang = request.language() == null ? "auto" : request.language();
+            EouRequest legacy = new EouRequest(
+                    request.requestId(), safeText, safeLang, request.maxWait());
+            return eouEvaluator.start(legacy, (generation, action) -> {
+                double prob = action == EouAction.EXTEND_TO_MAX_DELAY ? 0.0 : 1.0;
+                callback.accept(EotOutcome.completed(new TurnDetector.Prediction(
+                        request.requestId(),
+                        request.turnId(),
+                        request.speechRevision(),
+                        prob,
+                        OptionalDouble.empty(),
+                        0.5,
+                        Duration.ZERO,
+                        "legacy-eou")));
+            });
+        };
     }
 
-    /** Replaces turn policy after a handoff while cancelling any pending endpointing work. */
+    /** Replaces turn policy after a handoff while cancelling any pending turn work. */
     public void reconfigure(TurnMode mode, EndpointingOptions endpointing, boolean sttEnabled) {
+        ensureLoopAndOpen();
+        Objects.requireNonNull(mode, "mode");
+        Objects.requireNonNull(endpointing, "endpointing");
+        reconfigure(
+                mode,
+                turnHandling.toBuilder()
+                        .turnMode(mode == TurnMode.EOT ? TurnMode.AUTO : mode)
+                        .endpointing(endpointing)
+                        .build(),
+                sttEnabled,
+                new Vad.Capabilities(mode != TurnMode.STT, false, false),
+                configuredLanguage);
+    }
+
+    /** Replaces full turn-handling policy after an agent handoff. */
+    public void reconfigure(
+            TurnMode mode,
+            TurnHandlingOptions turnHandling,
+            boolean sttEnabled,
+            Vad.Capabilities vadCapabilities,
+            String configuredLanguage) {
         ensureLoopAndOpen();
         clearUserTurn();
         this.mode = Objects.requireNonNull(mode, "mode");
-        this.endpointing = Objects.requireNonNull(endpointing, "endpointing");
+        this.turnHandling = Objects.requireNonNull(turnHandling, "turnHandling");
+        this.endpointingPolicy.reconfigure(turnHandling.resolveEndpointing(mode));
         this.sttEnabled = sttEnabled;
-        this.currentLanguage = "auto";
+        this.vadCapabilities = Objects.requireNonNull(vadCapabilities, "vadCapabilities");
+        this.configuredLanguage = normalizeExplicitLanguage(configuredLanguage);
+        this.detectedLanguage = null;
+        this.bargeInTracker.setReliableVad(isReliableVad(mode, vadCapabilities));
+    }
+
+    /** Notifies dynamic endpointing and backchannel boundary tracking when agent audio starts. */
+    public void onAgentSpeechStart() {
+        ensureLoopAndOpen();
+        Instant now = clock.instant();
+        endpointingPolicy.onAgentSpeechStart(now);
+        bargeInTracker.onAgentSpeechStart(now);
+    }
+
+    /** Notifies dynamic endpointing and interruption tracking when agent audio stops. */
+    public void onAgentSpeechEnd() {
+        ensureLoopAndOpen();
+        endpointingPolicy.onAgentSpeechEnd(clock.instant());
+        bargeInTracker.onAgentSpeechEnd();
     }
 
     /** Re-evaluates an already-active user utterance when a new speech generation becomes active. */
@@ -117,431 +276,815 @@ public final class TurnController implements AutoCloseable {
         bargeInTracker.onActiveSpeechChanged();
     }
 
-    /** Applies one VAD transition. STT mode deliberately ignores the independent VAD stream. */
+    /** Applies one VAD transition; STT mode ignores the independent VAD stream. */
     public void onVadEvent(VadEvent event) {
         ensureLoopAndOpen();
         Objects.requireNonNull(event, "event");
-        if (mode == TurnMode.STT) {
+        if (mode == TurnMode.STT || state == State.COMMITTING) {
             return;
         }
         switch (event.type()) {
-            case START_OF_SPEECH -> {
-                bargeInTracker.start(event.speechDuration());
-                startSpeech();
-                bargeInTracker.evaluate();
-            }
-            case END_OF_SPEECH -> {
-                bargeInTracker.update(event.speechDuration());
-                bargeInTracker.evaluate();
-                if (turnOpen) {
-                    endSpeech();
-                    bargeInTracker.finishUtterance(event.speechDuration());
-                } else {
-                    /* A stray end boundary must not emit a spurious SPEAKING -> LISTENING. */
-                    bargeInTracker.end();
-                }
-            }
-            case INFERENCE_DONE -> {
-                bargeInTracker.update(event.speechDuration());
-                bargeInTracker.evaluate();
-            }
+            case START_OF_SPEECH -> handleVadStartOfSpeech(event);
+            case INFERENCE_DONE -> handleVadInferenceDone(event);
+            case END_OF_SPEECH -> handleVadEndOfSpeech(event);
         }
     }
 
-    /** Applies one STT transition and attributes its transcript to the supplied language. */
+    /** Applies one STT transition without allowing blank/auto events to clobber detected language. */
     public void onSttEvent(SpeechEvent event, String language) {
         ensureLoopAndOpen();
         Objects.requireNonNull(event, "event");
-        String eventLanguage = normalizeLanguage(language);
-        currentLanguage = eventLanguage;
+        String eventExplicitLanguage = resolveExplicitLanguage(event.data().language(), language);
+        if (isTranscriptEvent(event.type()) && eventExplicitLanguage != null) {
+            detectedLanguage = eventExplicitLanguage;
+        } else if (detectedLanguage == null && eventExplicitLanguage != null) {
+            detectedLanguage = eventExplicitLanguage;
+        }
+        String transcriptLanguage = formatTranscriptLanguage(eventExplicitLanguage);
+
         switch (event.type()) {
-            case START_OF_SPEECH -> {
-                /*
-                 * STT start marks a new utterance even when its event crosses the VAD start on
-                 * another worker. Releasing the late-final fence here prevents a provider race
-                 * from dropping the next turn's final transcript.
-                 */
-                releaseLateFinalFence();
-                if (turnOpen || mode != TurnMode.VAD && mode != TurnMode.EOT) {
-                    startBoundaryReceived = true;
-                }
-                /*
-                 * VAD/EOU own utterance boundaries through VAD events. A late STT start event
-                 * arriving after VAD END must not reopen the barge-in tracker and self-interrupt
-                 * the reply that the just-finished user turn scheduled.
-                 */
-                if (mode != TurnMode.VAD && mode != TurnMode.EOT
-                        || bargeInTracker.isActive()) {
-                    bargeInTracker.start(Duration.ZERO);
-                }
-                if (mode != TurnMode.VAD && mode != TurnMode.EOT) {
-                    startSpeech();
-                }
-                bargeInTracker.evaluate();
-            }
-            case END_OF_SPEECH -> {
-                bargeInTracker.evaluate();
-                if (mode == TurnMode.EOT) {
-                    /*
-                     * VAD owns active speech boundaries in EOU sessions; an early STT end event
-                     * must not cut off open VAD speech or call endSpeech twice.
-                     */
-                    if (turnOpen && !endpointPending && !speechBoundaryReceived) {
-                        endSpeech();
-                        bargeInTracker.finishUtterance(Duration.ZERO);
-                    }
-                } else if (mode != TurnMode.VAD) {
-                    if (turnOpen) {
-                        endSpeech();
-                        bargeInTracker.finishUtterance(Duration.ZERO);
-                    } else {
-                        bargeInTracker.end();
-                    }
-                }
-            }
-            case INTERIM_TRANSCRIPT -> {
-                if (shouldTrackBargeInTranscript()) {
-                    bargeInTracker.recordTranscript(event.data().text(), false);
-                }
-                /* Evaluate before endpointing can complete and commit this user turn. */
-                bargeInTracker.evaluate();
-                onInterim(event.data().text(), eventLanguage);
-            }
-            case FINAL_TRANSCRIPT -> {
-                if (shouldTrackBargeInTranscript()) {
-                    bargeInTracker.recordTranscript(event.data().text(), true);
-                }
-                /* Evaluate before endpointing can complete and commit this user turn. */
-                bargeInTracker.evaluate();
-                onFinal(event.data().text(), eventLanguage);
-            }
+            case START_OF_SPEECH -> handleSttStartOfSpeech();
+            case END_OF_SPEECH -> handleSttEndOfSpeech();
+            case PREFLIGHT_TRANSCRIPT ->
+                    handleSttPreflight(event.data().text(), transcriptLanguage);
+            case INTERIM_TRANSCRIPT ->
+                    handleSttInterim(event.data().text(), transcriptLanguage);
+            case FINAL_TRANSCRIPT ->
+                    handleSttFinal(event.data().text(), transcriptLanguage);
         }
     }
 
-    /** Buffers one explicit/final text input without implicitly starting endpointing. */
+    /** Buffers explicit/manual text without implicitly starting automatic endpointing. */
     public void onManualTranscript(String text, String language) {
         ensureLoopAndOpen();
         String cleaned = clean(text);
         if (cleaned == null) {
             return;
         }
-        String eventLanguage = normalizeLanguage(language);
-        currentLanguage = eventLanguage;
-        releaseLateFinalFence();
-        if (!turnOpen) {
-            openTurn();
+        String explicit = normalizeExplicitLanguage(language);
+        if (explicit != null) {
+            detectedLanguage = explicit;
         }
-        startBoundaryReceived = true;
-        speechBoundaryReceived = true;
+        String transcriptLanguage = formatTranscriptLanguage(explicit);
+        releaseLateFinalFence();
+        if (!isTurnActive()) {
+            openTurn(clock.instant());
+        } else if (state == State.PAUSING || state == State.ENDPOINTING) {
+            resumeSpeech(clock.instant());
+        }
+        sawStartBoundary = true;
+        speechBoundaryClosed = true;
         tracker.cancelEndpointing();
+        tracker.cancelEotTimeout();
         tracker.cancelAway();
-        endpointPending = false;
-        minDelayElapsed = false;
         buffer.appendFinal(cleaned);
-        transition(UserState.SPEAKING);
-        callbacks.onTranscript(cleaned, true, eventLanguage);
+        transitionUserState(UserState.SPEAKING);
+        callbacks.onTranscript(cleaned, true, transcriptLanguage);
         restartAwayTimer();
     }
 
     /**
-     * Commits the buffered turn once and returns its text. Automatic modes use the same primitive
-     * internally, while MANUAL mode reaches this method only through the public session API.
+     * Commits the buffered turn once and returns its text.
+     *
+     * <p>Automatic modes use {@link #completeTurn(String, boolean)} internally; MANUAL mode commits
+     * explicitly through this method.
      */
     public Optional<String> commitUserTurn() {
         ensureLoopAndOpen();
         String text = buffer.currentText();
-        if (!turnOpen || text == null) {
+        if (!isTurnActive() || text == null) {
             return Optional.empty();
         }
         completeTurn(text, false);
         return Optional.of(text);
     }
 
-    /** Discards all uncommitted interim/final text and cancels its pending endpointing window. */
+    /** Discards all uncommitted interim/final text and cancels pending endpointing/EOT work. */
     public void clearUserTurn() {
         ensureLoopAndOpen();
         tracker.cancelEndpointing();
+        tracker.cancelEotTimeout();
         releaseLateFinalFence();
-        resetTurn();
+        resetTurnState();
+        state = State.IDLE;
         bargeInTracker.reset();
-        transition(UserState.LISTENING);
+        transitionUserState(UserState.LISTENING);
         restartAwayTimer();
     }
 
-    /** Returns the latest loop-published user state for internal diagnostics. */
+    /** Returns the current explicit state-machine state. */
+    public State state() {
+        ensureLoopAndOpen();
+        return state;
+    }
+
+    /** Returns the latest loop-published user state for diagnostics and session events. */
     public UserState userState() {
         ensureLoopAndOpen();
         return userState;
     }
 
-    /** Cancels timers without committing or emitting a final state transition. */
+    /** Returns an immutable snapshot of current turn state, version numbers, and deadlines. */
+    public TurnSnapshot snapshot() {
+        ensureLoopAndOpen();
+        return new TurnSnapshot(
+                turnId,
+                speechRevision,
+                buffer.transcriptRevision(),
+                state,
+                buffer.currentText(),
+                detectedLanguage,
+                lastSpeechEndSample,
+                lastSpeechEndTime,
+                minDeadline,
+                hardDeadline);
+    }
+
+    /** Cancels timers and in-flight EOT predictions without emitting a final state transition. */
     @Override
     public void close() {
         ensureLoop();
-        if (closed) {
+        if (state == State.CLOSED) {
             return;
         }
         tracker.close();
-        closed = true;
-        resetTurn();
+        state = State.CLOSED;
+        resetTurnState();
         bargeInTracker.close();
     }
 
-    private void onInterim(String text, String language) {
+    /** Counts Latin words and CJK code points consistently across turn and barge-in policies. */
+    public static int spokenWordCount(String text) {
+        return BargeInTracker.spokenWordCount(text);
+    }
+
+    private void handleVadStartOfSpeech(VadEvent event) {
+        Instant now = clock.instant();
+        Instant speechStartTime = backdate(now, event.speechDuration(), event.inferenceDuration());
+        long speechSamples = AudioTimeline.toSamples(event.speechDuration(), sampleRate);
+        long startSample = event.sampleIndex() > 0
+                ? Math.max(0L, event.sampleIndex() - speechSamples)
+                : -1L;
+
+        bargeInTracker.start(event.speechDuration());
+        releaseLateFinalFence();
+
+        if (!isTurnActive()) {
+            openTurn(speechStartTime);
+            turnStartSample = startSample;
+        } else {
+            resumeSpeech(speechStartTime);
+            if (turnStartSample < 0 && startSample >= 0) {
+                turnStartSample = startSample;
+            }
+        }
+        sawStartBoundary = true;
+        speechBoundaryClosed = false;
+        endpointingPolicy.onUserSpeechStart(speechStartTime, bargeInTracker.isInPausedCandidate());
+        bargeInTracker.evaluate();
+    }
+
+    private void handleVadInferenceDone(VadEvent event) {
+        if (state == State.SPEAKING || state == State.PAUSING) {
+            bargeInTracker.updateFromVad(event.speechDuration(), event.rawAccumulatedSpeech());
+            bargeInTracker.evaluate();
+            if (state == State.IDLE || state == State.CLOSED) {
+                return;
+            }
+        }
+
+        if (mode != TurnMode.EOT) {
+            return;
+        }
+
+        if (state == State.PAUSING
+                && event.rawAccumulatedSpeech().compareTo(Duration.ZERO) > 0) {
+            speechRevision++;
+            cancelInFlightEot();
+            state = State.SPEAKING;
+            return;
+        }
+
+        Duration eotSilenceThreshold = turnHandling.eotMinSilenceDuration();
+        if (state == State.SPEAKING
+                && event.rawAccumulatedSpeech().isZero()
+                && event.rawAccumulatedSilence().compareTo(eotSilenceThreshold) >= 0
+                && eotAttemptSpeechRevision != speechRevision) {
+            state = State.PAUSING;
+            long turnSamples = computeTurnSamples(event.sampleIndex(), event.silenceDuration());
+            triggerEotPrediction(turnSamples);
+        }
+    }
+
+    private void handleVadEndOfSpeech(VadEvent event) {
+        Instant now = clock.instant();
+        Instant speechEndTime = backdate(now, event.silenceDuration(), event.inferenceDuration());
+        bargeInTracker.updateFromVad(event.speechDuration(), event.rawAccumulatedSpeech());
+        bargeInTracker.evaluate();
+        if (state == State.IDLE || state == State.CLOSED) {
+            bargeInTracker.end();
+            return;
+        }
+        if (state != State.SPEAKING && state != State.PAUSING) {
+            bargeInTracker.end();
+            return;
+        }
+
+        long silenceSamples = AudioTimeline.toSamples(event.silenceDuration(), sampleRate);
+        if (event.sampleIndex() > 0) {
+            lastSpeechEndSample = Math.max(0L, event.sampleIndex() - silenceSamples);
+        }
+        endSpeech(speechEndTime, event.speechDuration(), computeTurnSamples(
+                event.sampleIndex(), event.silenceDuration()));
+    }
+
+    private void handleSttStartOfSpeech() {
+        releaseLateFinalFence();
+        if (isTurnActive() || (mode != TurnMode.VAD && mode != TurnMode.EOT)) {
+            sawStartBoundary = true;
+        }
+        if ((mode != TurnMode.VAD && mode != TurnMode.EOT) || bargeInTracker.isActive()) {
+            bargeInTracker.start(Duration.ZERO);
+        }
+        if (mode != TurnMode.VAD && mode != TurnMode.EOT) {
+            Instant now = clock.instant();
+            if (!isTurnActive()) {
+                openTurn(now);
+            } else {
+                resumeSpeech(now);
+            }
+            endpointingPolicy.onUserSpeechStart(now, bargeInTracker.isInPausedCandidate());
+        }
+        bargeInTracker.evaluate();
+    }
+
+    private void handleSttEndOfSpeech() {
+        bargeInTracker.evaluate();
+        if (state == State.IDLE || state == State.CLOSED) {
+            bargeInTracker.end();
+            return;
+        }
+        if (mode == TurnMode.EOT) {
+            /*
+             * VAD owns active speech boundaries in EOT mode; an early STT END_OF_SPEECH must not
+             * cut off active VAD speech or double-trigger endpointing.
+             */
+            if ((state == State.SPEAKING || state == State.PAUSING) && !sawStartBoundary) {
+                endSpeech(clock.instant(), Duration.ZERO, 0L);
+            }
+        } else if (mode != TurnMode.VAD) {
+            if (state == State.SPEAKING || state == State.PAUSING) {
+                endSpeech(clock.instant(), Duration.ZERO, 0L);
+            } else if (!isTurnActive()) {
+                bargeInTracker.end();
+            }
+        }
+    }
+
+    private void handleSttPreflight(String text, String language) {
         String cleaned = clean(text);
         if (cleaned == null) {
             return;
         }
         callbacks.onTranscript(cleaned, false, language);
-        if (ignoreTranscriptsUntilBoundary && mode != TurnMode.MANUAL) {
+        if (lateFinalFenceActive && mode != TurnMode.MANUAL) {
             return;
         }
-        if (!turnOpen) {
+        if (!isTurnActive()) {
             if (mode == TurnMode.VAD || mode == TurnMode.EOT) {
                 return;
             }
-            openTurn();
+            openTurn(clock.instant());
         }
-        if (endpointPending) {
-            /*
-             * A late interim during the endpointing attribution window must not reopen user
-             * speech state or cancel the away deadline.
-             */
-            buffer.setInterim(cleaned);
-            return;
+        buffer.setPreflight(cleaned);
+        if (state != State.ENDPOINTING) {
+            transitionUserState(UserState.SPEAKING);
+            tracker.cancelAway();
+            if (mode == TurnMode.MANUAL) {
+                restartAwayTimer();
+            }
         }
-        buffer.setInterim(cleaned);
-        transition(UserState.SPEAKING);
-        tracker.cancelAway();
-        if (mode == TurnMode.MANUAL) {
-            restartAwayTimer();
+        if (mode != TurnMode.MANUAL) {
+            String candidate = buffer.currentText();
+            if (candidate != null) {
+                callbacks.onPreemptiveGeneration(new PreemptiveGenerationEvent(
+                        turnId,
+                        speechRevision,
+                        buffer.transcriptRevision(),
+                        candidate,
+                        effectiveLanguage()));
+            }
         }
     }
 
-    private void onFinal(String text, String language) {
+    private void handleSttInterim(String text, String language) {
         String cleaned = clean(text);
         if (cleaned == null) {
             return;
         }
-        callbacks.onTranscript(cleaned, true, language);
+        if (shouldTrackBargeInTranscript()) {
+            bargeInTracker.recordTranscript(cleaned, false);
+        }
+        bargeInTracker.evaluate();
+        callbacks.onTranscript(cleaned, false, language);
+        if (state == State.CLOSED) {
+            return;
+        }
+        if (lateFinalFenceActive && mode != TurnMode.MANUAL) {
+            return;
+        }
+        if (!isTurnActive()) {
+            if (mode == TurnMode.VAD || mode == TurnMode.EOT) {
+                return;
+            }
+            openTurn(clock.instant());
+        }
+        boolean hadPreflight = buffer.hasPreflight();
+        buffer.setInterim(cleaned);
+        if (hadPreflight && buffer.isPreflightDiverged() && mode != TurnMode.MANUAL) {
+            callbacks.onPreemptiveStale(new PreemptiveStaleEvent(
+                    turnId,
+                    speechRevision,
+                    buffer.transcriptRevision(),
+                    buffer.currentText()));
+        }
+        if (state == State.ENDPOINTING) {
+            /* Late interim during endpointing keeps UserState.LISTENING and preserves away deadline. */
+            return;
+        }
+        transitionUserState(UserState.SPEAKING);
+        tracker.cancelAway();
         if (mode == TurnMode.MANUAL) {
-            if (!turnOpen) {
-                openTurn();
+            restartAwayTimer();
+        }
+    }
+
+    private void handleSttFinal(String text, String language) {
+        String cleaned = clean(text);
+        if (cleaned == null) {
+            return;
+        }
+        if (shouldTrackBargeInTranscript()) {
+            bargeInTracker.recordTranscript(cleaned, true);
+        }
+        bargeInTracker.evaluate();
+        callbacks.onTranscript(cleaned, true, language);
+        if (state == State.CLOSED) {
+            return;
+        }
+        if (mode == TurnMode.MANUAL) {
+            if (!isTurnActive()) {
+                openTurn(clock.instant());
             }
             buffer.appendFinal(cleaned);
-            transition(UserState.SPEAKING);
+            transitionUserState(UserState.SPEAKING);
             restartAwayTimer();
             return;
         }
-        if (ignoreTranscriptsUntilBoundary) {
+        if (lateFinalFenceActive) {
             return;
         }
-        if (!turnOpen) {
+        if (!isTurnActive()) {
             if (mode == TurnMode.VAD) {
                 return;
             }
-            // EOU/STT finals can win the cross-provider race before VAD START; keep the
-            // transcript so the later speech boundary does not lose the user's utterance.
-            openTurn();
+            openTurn(clock.instant());
         }
+        String priorPreflight = buffer.preflightCandidate();
         buffer.appendFinal(cleaned);
-        if (mode == TurnMode.EOT
-                && endpointPending
-                && eouAwaitingTranscript
-                && eouEvaluator != null) {
-            // A VAD end can win the cross-provider race before STT delivers its final transcript.
-            eouAwaitingTranscript = false;
-            tracker.cancelEndpointing();
-            minDelayElapsed = false;
-            startEouAttempt(false);
-            return;
+        String combined = buffer.currentText();
+        if (combined != null && !combined.equals(priorPreflight)) {
+            callbacks.onPreemptiveGeneration(new PreemptiveGenerationEvent(
+                    turnId,
+                    speechRevision,
+                    buffer.transcriptRevision(),
+                    combined,
+                    effectiveLanguage()));
         }
-        if (endpointPending) {
-            if (minDelayElapsed) {
-                finishAutomaticTurn();
-            }
-        } else if (mode == TurnMode.STT && !speechBoundaryReceived) {
-            // Final-only providers still receive the same bounded endpointing treatment.
-            endSpeech();
+
+        if (state == State.ENDPOINTING) {
+            tryCompleteEndpointing();
+        } else if (mode == TurnMode.STT && !sawStartBoundary) {
+            /* Final-only STT providers without START/END boundaries still get bounded endpointing. */
+            endSpeech(clock.instant(), Duration.ZERO, 0L);
         }
     }
 
-    private void startSpeech() {
-        releaseLateFinalFence();
-        cancelEou();
-        if (!turnOpen) {
-            openTurn();
-        }
-        startBoundaryReceived = true;
-        speechBoundaryReceived = true;
-        tracker.cancelEndpointing();
+    private void openTurn(Instant speechStartTime) {
+        resetTurnState();
+        turnId++;
+        speechRevision++;
+        state = State.SPEAKING;
+        sawStartBoundary = false;
+        speechBoundaryClosed = false;
         tracker.cancelAway();
-        endpointPending = false;
-        minDelayElapsed = false;
-        transition(UserState.SPEAKING);
+        transitionUserState(UserState.SPEAKING);
+        if (mode != TurnMode.MANUAL) {
+            endpointingPolicy.onUserSpeechStart(speechStartTime, false);
+        }
     }
 
-    private void endSpeech() {
-        if (!turnOpen) {
+    private void resumeSpeech(Instant speechStartTime) {
+        speechRevision++;
+        cancelInFlightEot();
+        tracker.cancelEndpointing();
+        tracker.cancelEotTimeout();
+        tracker.cancelAway();
+        lastSpeechEndTime = null;
+        minDeadline = null;
+        sttFinalDeadline = null;
+        hardDeadline = null;
+        speechBoundaryClosed = false;
+        state = State.SPEAKING;
+        transitionUserState(UserState.SPEAKING);
+    }
+
+    private void endSpeech(Instant speechEndTime, Duration vadSpeechDuration, long turnSamples) {
+        if (!isTurnActive()) {
             return;
         }
-        speechBoundaryReceived = true;
+        speechBoundaryClosed = true;
         if (mode == TurnMode.MANUAL) {
-            transition(UserState.LISTENING);
+            state = State.SPEAKING;
+            transitionUserState(UserState.LISTENING);
             restartAwayTimer();
+            bargeInTracker.finishUtterance(vadSpeechDuration);
             return;
         }
-        endpointPending = true;
-        minDelayElapsed = false;
-        speechEndedAt = clock.instant();
+
+        lastSpeechEndTime = speechEndTime;
+        endpointingPolicy.onUserSpeechEnd(speechEndTime, null);
+        state = State.ENDPOINTING;
+        transitionUserState(UserState.LISTENING);
         restartAwayTimer();
-        if (mode == TurnMode.EOT
-                && eouEvaluator != null
-                && sttEnabled
-                && buffer.currentText() == null) {
-            eouAwaitingTranscript = true;
-            startEndpointingWindow(
-                    speechEndedAt,
-                    endpointing.maxDelay(),
-                    endpointing.maxDelay(),
-                    endpointing.maxDelay());
-        } else if (mode == TurnMode.EOT) {
-            startEouAttempt(true);
-        } else {
-            startFixedEndpointing();
+        bargeInTracker.finishUtterance(vadSpeechDuration);
+        bargeInTracker.evaluate();
+        if (state != State.ENDPOINTING) {
+            return;
         }
-        // Publish only after every timer and endpoint flag is visible to loop observers.
-        transition(UserState.LISTENING);
+
+        if (mode == TurnMode.EOT && eotAttemptSpeechRevision != speechRevision) {
+            triggerEotPrediction(turnSamples);
+        }
+
+        scheduleEndpointingWindow(speechEndTime);
+        tryCompleteEndpointing();
     }
 
-    /** Starts the semantic evaluator for one end-of-speech boundary. */
-    private void startEouAttempt(boolean resetAnchor) {
-        cancelEou();
-        if (resetAnchor || speechEndedAt == null) {
-            speechEndedAt = clock.instant();
-        }
-        long generation = eouGeneration;
-        String candidate = buffer.currentText();
-        String transcript = candidate == null ? "" : candidate;
-        if (eouEvaluator == null) {
-            startFixedEndpointing();
+    private void scheduleEndpointingWindow(Instant speechEndAnchor) {
+        if (state != State.ENDPOINTING) {
             return;
         }
-        eouPending = true;
-        eouAwaitingTranscript = false;
-        Duration maxWait = remaining(speechEndedAt, endpointing.maxDelay());
-        EouRequest request = new EouRequest(
-                generation, transcript, currentLanguage, maxWait);
+        Instant now = clock.instant();
+        ResolvedDelays delays = endpointingPolicy.resolve(
+                new PauseContext(eotExtendToMaxDelay, buffer.currentText() != null));
+        Deadlines deadlines = tracker.startEndpointing(
+                speechEndAnchor,
+                now,
+                delays,
+                this::tryCompleteEndpointing,
+                this::tryCompleteEndpointing,
+                this::onHardDeadlineReached);
+        this.minDeadline = deadlines.minDeadline();
+        this.sttFinalDeadline = deadlines.sttFinalDeadline();
+        this.hardDeadline = deadlines.hardDeadline();
+    }
+
+    private void onHardDeadlineReached() {
+        if (state != State.ENDPOINTING) {
+            return;
+        }
+        finishAutomaticTurn();
+    }
+
+    private void tryCompleteEndpointing() {
+        if (state != State.ENDPOINTING) {
+            return;
+        }
+        Instant now = clock.instant();
+        if (hardDeadline != null && !now.isBefore(hardDeadline)) {
+            finishAutomaticTurn();
+            return;
+        }
+        if (minDeadline == null || now.isBefore(minDeadline)) {
+            return;
+        }
+        if (mode == TurnMode.EOT && eotAwaiting) {
+            return;
+        }
+        if (eotExtendToMaxDelay) {
+            return;
+        }
+        boolean sttReady = !sttEnabled
+                || buffer.isFinalized()
+                || (sttFinalDeadline != null && !now.isBefore(sttFinalDeadline));
+        if (sttReady) {
+            finishAutomaticTurn();
+        }
+    }
+
+    private void triggerEotPrediction(long turnSamples) {
+        eotAttemptSpeechRevision = speechRevision;
+        eotExtendToMaxDelay = false;
+
+        if (eotCoordinator == null) {
+            eotAwaiting = false;
+            callbacks.onEotSkipped("no_detector", eotLanguage());
+            return;
+        }
+
+        cancelInFlightEotHandle();
+        long requestId = ++eotRequestSequence;
+        long capturedTurnId = turnId;
+        long capturedSpeechRev = speechRevision;
+        activeEotRequestId = requestId;
+        eotAwaiting = true;
+
+        Duration maxWait = endpointingPolicy.currentDelays().maxDelay();
+        Duration timeout = turnHandling.eotPredictionTimeout();
+        tracker.scheduleEotTimeout(
+                timeout, () -> onEotTimeout(requestId, capturedTurnId, capturedSpeechRev));
+
+        EotPredictionRequest request = new EotPredictionRequest(
+                requestId,
+                capturedTurnId,
+                capturedSpeechRev,
+                Math.max(0L, turnSamples),
+                eotLanguage(),
+                maxWait);
+
         AutoCloseable handle;
         try {
-            handle = eouEvaluator.start(request, this::onEouDecision);
+            handle = eotCoordinator.predict(request, outcome ->
+                    dispatchEotOutcome(requestId, capturedTurnId, capturedSpeechRev, outcome));
         } catch (Throwable failure) {
-            LOGGER.warn("Unable to start semantic endpointing; using fixed delays", failure);
-            eouPending = false;
-            eouAwaitingTranscript = false;
-            startFixedEndpointing();
+            LOGGER.warn("Unable to start streaming EOT prediction; falling back to endpointing", failure);
+            tracker.cancelEotTimeout();
+            eotAwaiting = false;
+            activeEotRequestId = -1L;
+            callbacks.onEotSkipped("error", eotLanguage());
             return;
         }
-        if (eouPending && eouGeneration == generation) {
-            eouCancellation = handle;
+
+        if (eotAwaiting && activeEotRequestId == requestId) {
+            eotCancellation = handle;
         } else {
             closeQuietly(handle);
         }
     }
 
-    /** Applies a generation-checked semantic decision; stale predictions vanish silently. */
-    private void onEouDecision(long generation, EouAction action) {
-        if (closed || generation != eouGeneration || !eouPending) {
+    private void dispatchEotOutcome(
+            long requestId, long capturedTurnId, long capturedSpeechRev, EotOutcome outcome) {
+        if (loop.isOnLoop()) {
+            handleEotOutcome(requestId, capturedTurnId, capturedSpeechRev, outcome);
             return;
         }
-        eouPending = false;
-        eouAwaitingTranscript = false;
-        AutoCloseable handle = eouCancellation;
-        eouCancellation = null;
-        closeQuietly(handle);
-        if (!endpointPending || !turnOpen) {
-            return;
-        }
-        if (action == EouAction.EXTEND_TO_MAX_DELAY) {
-            startExtendedEndpointing();
-        } else {
-            startFixedEndpointing();
+        try {
+            loop.execute(() ->
+                    handleEotOutcome(requestId, capturedTurnId, capturedSpeechRev, outcome));
+        } catch (IllegalStateException ignored) {
+            // Loop closed; stale EOT results are discarded.
         }
     }
 
-    /** Starts the fixed fallback shared by VAD, STT, and the semantic EOU hook. */
-    private void startFixedEndpointing() {
-        ensureLoopAndOpen();
-        if (!endpointPending || !turnOpen) {
+    private void handleEotOutcome(
+            long requestId, long capturedTurnId, long capturedSpeechRev, EotOutcome outcome) {
+        if (state == State.CLOSED
+                || state == State.IDLE
+                || state == State.COMMITTING
+                || requestId != activeEotRequestId
+                || capturedTurnId != turnId
+                || capturedSpeechRev != speechRevision
+                || !eotAwaiting) {
             return;
         }
-        Instant anchor = speechEndedAt == null ? clock.instant() : speechEndedAt;
-        startEndpointingWindow(
-                anchor,
-                endpointing.minDelay(),
-                endpointing.minDelay().plus(endpointing.sttFinalTimeout()),
-                endpointing.maxDelay());
-    }
+        tracker.cancelEotTimeout();
+        closeQuietly(eotCancellation);
+        eotCancellation = null;
+        eotAwaiting = false;
+        activeEotRequestId = -1L;
 
-    /** Extends ambiguous pauses to the hard maxDelay bound. */
-    private void startExtendedEndpointing() {
-        ensureLoopAndOpen();
-        if (!endpointPending || !turnOpen) {
-            return;
-        }
-        Instant anchor = speechEndedAt == null ? clock.instant() : speechEndedAt;
-        startEndpointingWindow(
-                anchor, endpointing.maxDelay(), endpointing.maxDelay(), endpointing.maxDelay());
-    }
-
-    /** Resolves remaining timers from end-of-speech so inference latency never adds delay. */
-    private void startEndpointingWindow(
-            Instant anchor,
-            Duration plannedMin,
-            Duration plannedSttFinal,
-            Duration plannedMax) {
-        Duration minDelay = remaining(anchor, plannedMin);
-        Duration sttFinalDelay = remaining(anchor, plannedSttFinal);
-        Duration maxDelay = remaining(anchor, plannedMax);
-        if (maxDelay.isZero()) {
-            minDelayElapsed = true;
-            finishAutomaticTurn();
-            return;
-        }
-        if (minDelay.isZero()) {
-            minDelayElapsed = true;
-            if (!sttEnabled || buffer.hasFinalTranscript()) {
-                finishAutomaticTurn();
-                return;
+        switch (outcome) {
+            case EotOutcome.Completed completed -> {
+                TurnDetector.Prediction prediction = completed.prediction();
+                if (prediction.turnId() != turnId || prediction.speechRevision() != speechRevision) {
+                    return;
+                }
+                eotExtendToMaxDelay = prediction.probability() < prediction.threshold();
+                if (prediction.backchannelProbability().isPresent()) {
+                    bargeInTracker.recordBackchannelProbability(
+                            prediction.backchannelProbability());
+                }
+                callbacks.onEotPredicted(prediction);
+            }
+            case EotOutcome.Skipped skipped -> {
+                eotExtendToMaxDelay = false;
+                callbacks.onEotSkipped(skipped.reason(), skipped.language());
+            }
+            case EotOutcome.Failed failed -> {
+                LOGGER.warn("EOT prediction failed; falling back to endpointing delays",
+                        failed.error());
+                eotExtendToMaxDelay = false;
+                callbacks.onEotSkipped("error", eotLanguage());
             }
         }
-        tracker.startEndpointing(
-                minDelay,
-                sttFinalDelay,
-                maxDelay,
-                () -> {
-                    minDelayElapsed = true;
-                    if (!sttEnabled || buffer.hasFinalTranscript()) {
-                        finishAutomaticTurn();
-                    }
-                },
-                this::finishAutomaticTurn,
-                this::finishAutomaticTurn);
+
+        if (state == State.ENDPOINTING) {
+            if (eotExtendToMaxDelay && lastSpeechEndTime != null) {
+                scheduleEndpointingWindow(lastSpeechEndTime);
+            }
+            tryCompleteEndpointing();
+        }
     }
 
-    private Duration remaining(Instant anchor, Duration planned) {
-        Duration elapsed = Duration.between(anchor, clock.instant());
-        Duration remaining = planned.minus(elapsed);
-        return remaining.isNegative() ? Duration.ZERO : remaining;
+    private void onEotTimeout(long requestId, long capturedTurnId, long capturedSpeechRev) {
+        if (state == State.CLOSED
+                || state == State.IDLE
+                || state == State.COMMITTING
+                || requestId != activeEotRequestId
+                || capturedTurnId != turnId
+                || capturedSpeechRev != speechRevision
+                || !eotAwaiting) {
+            return;
+        }
+        cancelInFlightEotHandle();
+        eotAwaiting = false;
+        activeEotRequestId = -1L;
+        eotExtendToMaxDelay = false;
+        callbacks.onEotSkipped("timeout", eotLanguage());
+        if (state == State.ENDPOINTING) {
+            tryCompleteEndpointing();
+        }
     }
 
-    private void cancelEou() {
-        eouGeneration++;
-        eouPending = false;
-        eouAwaitingTranscript = false;
-        AutoCloseable handle = eouCancellation;
-        eouCancellation = null;
+    private void finishAutomaticTurn() {
+        if (state != State.ENDPOINTING) {
+            return;
+        }
+        String text = buffer.currentText();
+        completeTurn(text, true);
+    }
+
+    /** Clears authoritative turn state before emitting external callbacks so each turn commits once. */
+    private void completeTurn(String text, boolean automatic) {
+        state = State.COMMITTING;
+        tracker.cancelEndpointing();
+        tracker.cancelEotTimeout();
+        boolean notify = automatic && text != null;
+        boolean sawStart = sawStartBoundary;
+        resetTurnState();
+        state = State.IDLE;
+        transitionUserState(UserState.LISTENING);
+        restartAwayTimer();
+        if (automatic && sttEnabled && mode != TurnMode.MANUAL && sawStart) {
+            lateFinalFenceActive = true;
+            tracker.scheduleLateFinal(
+                    endpointingPolicy.options().sttFinalTimeout(),
+                    () -> lateFinalFenceActive = false);
+        }
+        if (notify) {
+            bargeInTracker.dispatchTurn(text);
+        }
+        bargeInTracker.end();
+    }
+
+    /** Discards buffered turn content when an overlap resolves as a backchannel or false alarm. */
+    private void discardTurnAfterBackchannel() {
+        if (state == State.CLOSED || state == State.COMMITTING) {
+            return;
+        }
+        tracker.cancelEndpointing();
+        tracker.cancelEotTimeout();
+        resetTurnState();
+        state = State.IDLE;
+        transitionUserState(UserState.LISTENING);
+        restartAwayTimer();
+    }
+
+    private void resetTurnState() {
+        cancelInFlightEot();
+        sawStartBoundary = false;
+        speechBoundaryClosed = false;
+        turnStartSample = -1L;
+        lastSpeechEndSample = -1L;
+        lastSpeechEndTime = null;
+        minDeadline = null;
+        sttFinalDeadline = null;
+        hardDeadline = null;
+        buffer.reset();
+    }
+
+    private void cancelInFlightEot() {
+        if (state != State.CLOSED) {
+            tracker.cancelEotTimeout();
+        }
+        cancelInFlightEotHandle();
+        activeEotRequestId = -1L;
+        eotAttemptSpeechRevision = -1L;
+        eotAwaiting = false;
+        eotExtendToMaxDelay = false;
+    }
+
+    private void cancelInFlightEotHandle() {
+        AutoCloseable handle = eotCancellation;
+        eotCancellation = null;
         closeQuietly(handle);
+    }
+
+    private void releaseLateFinalFence() {
+        lateFinalFenceActive = false;
+        tracker.cancelLateFinal();
+    }
+
+    private void restartAwayTimer() {
+        tracker.restartAway(userAwayTimeout, () -> transitionUserState(UserState.AWAY));
+    }
+
+    private void transitionUserState(UserState next) {
+        if (userState != next) {
+            userState = next;
+            callbacks.onUserStateChanged(next);
+        }
+    }
+
+    private boolean isTurnActive() {
+        return state == State.SPEAKING || state == State.PAUSING || state == State.ENDPOINTING;
+    }
+
+    private boolean shouldTrackBargeInTranscript() {
+        if (lateFinalFenceActive && mode != TurnMode.MANUAL) {
+            return false;
+        }
+        if (state == State.ENDPOINTING && !bargeInTracker.isActive()) {
+            return false;
+        }
+        return (mode != TurnMode.VAD && mode != TurnMode.EOT)
+                || isTurnActive()
+                || bargeInTracker.isActive();
+    }
+
+    private long computeTurnSamples(long sampleIndex, Duration silenceDuration) {
+        if (sampleIndex <= 0) {
+            return 0L;
+        }
+        long silenceSamples = AudioTimeline.toSamples(silenceDuration, sampleRate);
+        long speechEnd = Math.max(0L, sampleIndex - silenceSamples);
+        if (turnStartSample >= 0 && speechEnd >= turnStartSample) {
+            return speechEnd - turnStartSample;
+        }
+        return speechEnd;
+    }
+
+    private String effectiveLanguage() {
+        return detectedLanguage != null ? detectedLanguage : configuredLanguage;
+    }
+
+    private String eotLanguage() {
+        return effectiveLanguage();
+    }
+
+    private String formatTranscriptLanguage(String eventExplicitLanguage) {
+        if (eventExplicitLanguage != null) {
+            return eventExplicitLanguage;
+        }
+        String effective = effectiveLanguage();
+        return effective != null ? effective : "auto";
+    }
+
+    private static boolean isReliableVad(TurnMode mode, Vad.Capabilities capabilities) {
+        return mode != TurnMode.STT && capabilities != null && capabilities.streaming();
+    }
+
+    private static Instant backdate(Instant now, Duration primary, Duration inference) {
+        return now.minus(primary).minus(inference);
+    }
+
+    private static boolean isTranscriptEvent(SpeechEvent.Type type) {
+        return type == SpeechEvent.Type.INTERIM_TRANSCRIPT
+                || type == SpeechEvent.Type.PREFLIGHT_TRANSCRIPT
+                || type == SpeechEvent.Type.FINAL_TRANSCRIPT;
+    }
+
+    private static String resolveExplicitLanguage(String dataLanguage, String argLanguage) {
+        String fromData = normalizeExplicitLanguage(dataLanguage);
+        return fromData != null ? fromData : normalizeExplicitLanguage(argLanguage);
+    }
+
+    private static String normalizeExplicitLanguage(String language) {
+        if (language == null) {
+            return null;
+        }
+        String stripped = language.strip();
+        if (stripped.isEmpty() || "auto".equalsIgnoreCase(stripped)) {
+            return null;
+        }
+        return stripped;
+    }
+
+    private static String clean(String text) {
+        Objects.requireNonNull(text, "text");
+        String cleaned = text.strip();
+        return cleaned.isEmpty() ? null : cleaned;
     }
 
     private static void closeQuietly(AutoCloseable closeable) {
@@ -551,99 +1094,8 @@ public final class TurnController implements AutoCloseable {
         try {
             closeable.close();
         } catch (Throwable failure) {
-            LOGGER.warn("EOU attempt cancellation failed", failure);
+            LOGGER.warn("EOT attempt cancellation failed", failure);
         }
-    }
-
-    /** Commits at most once; empty speech closes the window without notifying the engine. */
-    private void finishAutomaticTurn() {
-        if (!endpointPending || !turnOpen) {
-            return;
-        }
-        String text = buffer.currentText();
-        completeTurn(text, true);
-    }
-
-    /** Clears authoritative turn state before invoking any external engine callback. */
-    private void completeTurn(String text, boolean automatic) {
-        tracker.cancelEndpointing();
-        boolean notify = automatic && text != null;
-        boolean sawStartBoundary = startBoundaryReceived;
-        resetTurn();
-        transition(UserState.LISTENING);
-        restartAwayTimer();
-        if (automatic && sttEnabled && mode != TurnMode.MANUAL && sawStartBoundary) {
-            /*
-             * Final-only STT providers never emit START_OF_SPEECH; fencing their next final
-             * would drop the next utterance, so only boundary-capable turns engage the fence.
-             */
-            ignoreTranscriptsUntilBoundary = true;
-            tracker.scheduleLateFinal(
-                    endpointing.sttFinalTimeout(),
-                    () -> ignoreTranscriptsUntilBoundary = false);
-        }
-        if (notify) {
-            bargeInTracker.dispatchTurn(text);
-        }
-        bargeInTracker.end();
-    }
-
-    private void openTurn() {
-        resetTurn();
-        turnOpen = true;
-        tracker.cancelAway();
-        transition(UserState.SPEAKING);
-    }
-
-    private void resetTurn() {
-        cancelEou();
-        turnOpen = false;
-        startBoundaryReceived = false;
-        speechBoundaryReceived = false;
-        endpointPending = false;
-        minDelayElapsed = false;
-        speechEndedAt = null;
-        buffer.reset();
-    }
-
-    private void releaseLateFinalFence() {
-        ignoreTranscriptsUntilBoundary = false;
-        tracker.cancelLateFinal();
-    }
-
-    private void restartAwayTimer() {
-        tracker.restartAway(userAwayTimeout, () -> transition(UserState.AWAY));
-    }
-
-    private void transition(UserState next) {
-        if (userState != next) {
-            userState = next;
-            callbacks.onUserStateChanged(next);
-        }
-    }
-
-    /** Rejects late-fenced text and VAD-mode STT fragments with no attributed user boundary. */
-    private boolean shouldTrackBargeInTranscript() {
-        if (ignoreTranscriptsUntilBoundary && mode != TurnMode.MANUAL) {
-            return false;
-        }
-        /*
-         * A late STT final can arrive after VAD already ended the utterance and closed the
-         * barge-in tracker. Recording it would restart the tracker and let its timer interrupt the
-         * upcoming assistant reply, so endpoint-pending transcripts only count while speech is
-         * still actively tracked.
-         */
-        if (endpointPending && !bargeInTracker.isActive()) {
-            return false;
-        }
-        return mode != TurnMode.VAD && mode != TurnMode.EOT
-                || turnOpen
-                || bargeInTracker.isActive();
-    }
-
-    /** Counts Latin words and CJK code points for focused policy tests and diagnostics. */
-    public static int spokenWordCount(String text) {
-        return BargeInTracker.spokenWordCount(text);
     }
 
     private void ensureLoop() {
@@ -654,19 +1106,9 @@ public final class TurnController implements AutoCloseable {
 
     private void ensureLoopAndOpen() {
         ensureLoop();
-        if (closed) {
+        if (state == State.CLOSED) {
             throw new IllegalStateException("TurnController is closed");
         }
-    }
-
-    private static String clean(String text) {
-        Objects.requireNonNull(text, "text");
-        String cleaned = text.strip();
-        return cleaned.isEmpty() ? null : cleaned;
-    }
-
-    private static String normalizeLanguage(String language) {
-        return language == null || language.isBlank() ? "auto" : language;
     }
 
     /** Session-facing notifications, all invoked on the session loop. */
@@ -679,13 +1121,46 @@ public final class TurnController implements AutoCloseable {
 
         /** Requests interruption of the supplied active speech generation. */
         default void onBargeIn(long speechGeneration) {
-            // Optional for isolated turn-state tests.
         }
 
         /** Returns the interruption barrier before an automatic user-turn commit is released. */
         default CompletableFuture<Void> onBargeInAsync(long speechGeneration) {
             onBargeIn(speechGeneration);
             return CompletableFuture.completedFuture(null);
+        }
+
+        /** Requests non-destructive pause while false-interruption recovery evaluates the overlap. */
+        default CompletableFuture<Void> onPauseCandidate(long speechGeneration) {
+            return CompletableFuture.completedFuture(null);
+        }
+
+        /** Resumes paused playout after a candidate overlap resolved as false interruption/backchannel. */
+        default void onResumeFalseInterruption(long speechGeneration) {
+        }
+
+        /** Upgrades a paused candidate interruption to a confirmed barge-in barrier. */
+        default CompletableFuture<Void> onConfirmInterruption(long speechGeneration) {
+            return onBargeInAsync(speechGeneration);
+        }
+
+        /** Reports a suppressed listener backchannel utterance. */
+        default void onBackchannelDetected(String text, OptionalDouble probability) {
+        }
+
+        /** Reports a valid streaming audio EOT prediction. */
+        default void onEotPredicted(TurnDetector.Prediction prediction) {
+        }
+
+        /** Reports why streaming EOT prediction was skipped or fell back to delay thresholds. */
+        default void onEotSkipped(String reason, String language) {
+        }
+
+        /** Notifies speculative reply pre-generation when preflight or final transcript updates. */
+        default void onPreemptiveGeneration(PreemptiveGenerationEvent event) {
+        }
+
+        /** Notifies that a newer interim transcript invalidated a prior preflight candidate. */
+        default void onPreemptiveStale(PreemptiveStaleEvent event) {
         }
     }
 
@@ -705,7 +1180,83 @@ public final class TurnController implements AutoCloseable {
         ActiveInterruption active();
     }
 
-    /** One generation-tagged semantic endpointing request. */
+    /** Generation-tagged EOT prediction request bound to {@code (turnId, speechRevision)}. */
+    public record EotPredictionRequest(
+            long requestId,
+            long turnId,
+            long speechRevision,
+            long turnSamples,
+            String language,
+            Duration maxWait) {
+        public EotPredictionRequest {
+            if (requestId < 0 || turnId < 0 || speechRevision < 0 || turnSamples < 0) {
+                throw new IllegalArgumentException("request counters must not be negative");
+            }
+            Objects.requireNonNull(maxWait, "maxWait");
+            language = normalizeExplicitLanguage(language);
+        }
+    }
+
+    /** Outcome delivered asynchronously by an {@link EotCoordinator}. */
+    public sealed interface EotOutcome
+            permits EotOutcome.Completed, EotOutcome.Skipped, EotOutcome.Failed {
+        static EotOutcome completed(TurnDetector.Prediction prediction) {
+            return new Completed(prediction);
+        }
+
+        static EotOutcome skipped(String reason, String language) {
+            return new Skipped(reason, language);
+        }
+
+        static EotOutcome failed(Throwable error) {
+            return new Failed(error);
+        }
+
+        record Completed(TurnDetector.Prediction prediction) implements EotOutcome {
+            public Completed {
+                Objects.requireNonNull(prediction, "prediction");
+            }
+        }
+
+        record Skipped(String reason, String language) implements EotOutcome {
+            public Skipped {
+                Objects.requireNonNull(reason, "reason");
+                language = language == null ? "" : language;
+            }
+        }
+
+        record Failed(Throwable error) implements EotOutcome {
+            public Failed {
+                Objects.requireNonNull(error, "error");
+            }
+        }
+    }
+
+    /** Streaming audio EOT coordinator invoked at 200ms silence or VAD EOS. */
+    @FunctionalInterface
+    public interface EotCoordinator {
+        AutoCloseable predict(EotPredictionRequest request, Consumer<EotOutcome> outcome);
+    }
+
+    /** Speculative generation trigger emitted on preflight/final transcript updates. */
+    public record PreemptiveGenerationEvent(
+            long turnId,
+            long speechRevision,
+            long transcriptRevision,
+            String transcript,
+            String language) {
+    }
+
+    /** Invalidation trigger emitted when interim transcript diverges from an earlier preflight. */
+    public record PreemptiveStaleEvent(
+            long turnId,
+            long speechRevision,
+            long transcriptRevision,
+            String transcript) {
+    }
+
+    /** @deprecated Legacy bridge retained until Wave 4 upgrades {@code PipelineEngine}. */
+    @Deprecated(forRemoval = true)
     public record EouRequest(
             long generation, String transcript, String language, Duration maxWait) {
         public EouRequest {
@@ -715,13 +1266,15 @@ public final class TurnController implements AutoCloseable {
         }
     }
 
-    /** Outcome of semantic endpointing applied to the current end-of-speech boundary. */
+    /** @deprecated Legacy bridge retained until Wave 4 upgrades {@code PipelineEngine}. */
+    @Deprecated(forRemoval = true)
     public enum EouAction {
         COMMIT_AT_MIN_DELAY,
         EXTEND_TO_MAX_DELAY
     }
 
-    /** Off-loop-capable evaluator port; returned handles cancel stale inference. */
+    /** @deprecated Legacy bridge retained until Wave 4 upgrades {@code PipelineEngine}. */
+    @Deprecated(forRemoval = true)
     @FunctionalInterface
     public interface EouEvaluator {
         AutoCloseable start(EouRequest request, BiConsumer<Long, EouAction> decision);

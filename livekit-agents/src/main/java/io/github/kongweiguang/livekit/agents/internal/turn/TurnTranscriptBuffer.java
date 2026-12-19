@@ -3,28 +3,105 @@
  */
 package io.github.kongweiguang.livekit.agents.internal.turn;
 
-/** Loop-confined final/interim transcript accumulation for one open user turn. */
+/**
+ * Loop-confined final/interim/preflight transcript buffer for one user turn.
+ *
+ * <p>Fixes B02 where an earlier {@code FINAL_TRANSCRIPT} permanently marked the turn finalized even
+ * after a newer {@code INTERIM_TRANSCRIPT} arrived: any non-blank interim or preflight sets {@code
+ * hasPendingInterim = true}, which is cleared only when a subsequent final supersedes it.
+ * {@code transcriptRevision} increments monotonically across non-empty text updates and never
+ * moves backwards across turn resets.
+ */
 final class TurnTranscriptBuffer {
     private final StringBuilder finalText = new StringBuilder();
     private String interimText = "";
+    private String preflightCandidate = "";
     private boolean finalReceived;
+    private boolean hasPendingInterim;
+    private long transcriptRevision;
 
-    /** Appends one nonblank final segment and supersedes the interim segment it finalizes. */
-    void appendFinal(String text) {
+    /** Appends one nonblank final segment, clears pending interim/preflight, and bumps revision. */
+    boolean appendFinal(String text) {
+        String cleaned = clean(text);
+        if (cleaned == null) {
+            return false;
+        }
         if (finalText.length() > 0) {
             finalText.append(' ');
         }
-        finalText.append(text);
+        finalText.append(cleaned);
         interimText = "";
+        preflightCandidate = "";
         finalReceived = true;
+        hasPendingInterim = false;
+        transcriptRevision++;
+        return true;
     }
 
-    void setInterim(String text) {
-        interimText = text;
+    /** Records a nonblank interim tail and marks {@code hasPendingInterim = true}. */
+    boolean setInterim(String text) {
+        String cleaned = clean(text);
+        if (cleaned == null) {
+            return false;
+        }
+        boolean changed = !cleaned.equals(interimText);
+        interimText = cleaned;
+        hasPendingInterim = true;
+        if (changed) {
+            transcriptRevision++;
+        }
+        return changed;
+    }
+
+    /** Records a nonblank preflight transcript and tracks its full candidate text for staleness checks. */
+    boolean setPreflight(String text) {
+        String cleaned = clean(text);
+        if (cleaned == null) {
+            return false;
+        }
+        boolean changed = !cleaned.equals(interimText);
+        interimText = cleaned;
+        hasPendingInterim = true;
+        if (changed) {
+            transcriptRevision++;
+        }
+        String combined = currentText();
+        preflightCandidate = combined == null ? "" : combined;
+        return changed;
     }
 
     boolean hasFinalTranscript() {
         return finalReceived;
+    }
+
+    boolean hasPendingInterim() {
+        return hasPendingInterim;
+    }
+
+    /** True only when at least one final arrived and no newer unfinalized interim tail remains. */
+    boolean isFinalized() {
+        return finalReceived && !hasPendingInterim;
+    }
+
+    boolean hasPreflight() {
+        return !preflightCandidate.isEmpty();
+    }
+
+    String preflightCandidate() {
+        return preflightCandidate.isEmpty() ? null : preflightCandidate;
+    }
+
+    /** Returns true when a prior preflight candidate was superseded by a different current candidate. */
+    boolean isPreflightDiverged() {
+        if (preflightCandidate.isEmpty()) {
+            return false;
+        }
+        String current = currentText();
+        return current != null && !current.equals(preflightCandidate);
+    }
+
+    long transcriptRevision() {
+        return transcriptRevision;
     }
 
     /** Returns final segments plus any newer interim tail, or null when all input is blank. */
@@ -37,9 +114,20 @@ final class TurnTranscriptBuffer {
         return interim.isEmpty() ? finals : finals + " " + interim;
     }
 
+    /** Clears per-turn text and flags while preserving monotonic {@link #transcriptRevision()}. */
     void reset() {
         finalText.setLength(0);
         interimText = "";
+        preflightCandidate = "";
         finalReceived = false;
+        hasPendingInterim = false;
+    }
+
+    private static String clean(String text) {
+        if (text == null) {
+            return null;
+        }
+        String cleaned = text.strip();
+        return cleaned.isEmpty() ? null : cleaned;
     }
 }

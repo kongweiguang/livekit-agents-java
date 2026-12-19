@@ -5,7 +5,6 @@ package io.github.kongweiguang.livekit.agents;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.kongweiguang.livekit.agents.CancellationToken;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
 import io.github.kongweiguang.livekit.agents.chat.ChatRole;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent;
@@ -18,6 +17,7 @@ import io.github.kongweiguang.livekit.agents.testing.ScriptedTts;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedVad;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
@@ -30,7 +30,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/** Real-session deterministic tests for the Phase 4B interruption policy matrix. */
+/** Real-session deterministic tests for v2 interruption policy and B13 VAD speech duration truth. */
 @Timeout(10)
 class BargeInPolicyTest {
     private final List<AgentSession> sessions = new CopyOnWriteArrayList<>();
@@ -81,15 +81,20 @@ class BargeInPolicyTest {
     }
 
     @Test
-    void minDurationRejectsBriefBurstAndAcceptsThreshold() throws Exception {
+    void minDurationRejectsBriefBurstAndAcceptsVadReportedThreshold() throws Exception {
         PolicyFixture fixture = fixture(InterruptionOptions.builder()
                 .minDuration(Duration.ofMillis(100))
                 .build());
         SpeechHandle old = fixture.say("old");
         fixture.startUserSpeech();
-        clock.advance(Duration.ofMillis(99));
-        assertThat(old.isInterrupted()).isFalse();
-        clock.advance(Duration.ofMillis(1));
+        fixture.vadInference(Duration.ofMillis(99), Duration.ofMillis(99));
+        clock.advance(Duration.ofMillis(500));
+        fixture.session.awaitLoopBarrier();
+        assertThat(old.isInterrupted())
+                .as("B13: wall-clock silence must not inflate VAD speech duration")
+                .isFalse();
+
+        fixture.vadInference(Duration.ofMillis(100), Duration.ofMillis(100));
         awaitCondition(old::isInterrupted);
     }
 
@@ -100,18 +105,19 @@ class BargeInPolicyTest {
                 .build());
         SpeechHandle old = fixture.say("old");
         fixture.startUserSpeech();
+        fixture.vadInference(Duration.ofMillis(50), Duration.ofMillis(50));
         clock.advance(Duration.ofMillis(50));
-        fixture.endUserSpeech();
+        fixture.endUserSpeech(Duration.ofMillis(50));
         clock.advance(Duration.ofMillis(100));
         fixture.loopBarrier();
         assertThat(old.isInterrupted()).isFalse();
         assertThat(contents(fixture.session)).doesNotContain("brief");
 
         fixture.startUserSpeech();
-        clock.advance(Duration.ofMillis(100));
+        fixture.vadInference(Duration.ofMillis(100), Duration.ofMillis(100));
         awaitCondition(old::isInterrupted);
         fixture.finalTranscript("next");
-        fixture.endUserSpeech();
+        fixture.endUserSpeech(Duration.ofMillis(100));
         clock.advance(Duration.ofMillis(20));
         awaitCondition(() -> contents(fixture.session).contains("next"));
     }
@@ -121,9 +127,16 @@ class BargeInPolicyTest {
         PolicyFixture fixture = new PolicyFixture(
                 InterruptionOptions.builder().enabled(false).build(),
                 Agent.builder()
-                        .interruption(InterruptionOptions.builder()
-                                .enabled(true)
-                                .minDuration(Duration.ZERO)
+                        .turnHandling(TurnHandlingOptions.builder()
+                                .turnMode(TurnMode.VAD)
+                                .endpointing(EndpointingOptions.fixed(
+                                        Duration.ofMillis(20),
+                                        Duration.ofMillis(500),
+                                        Duration.ofMillis(100)))
+                                .interruption(InterruptionOptions.builder()
+                                        .enabled(true)
+                                        .minDuration(Duration.ZERO)
+                                        .build())
                                 .build())
                         .build());
         SpeechHandle old = fixture.say("old");
@@ -174,7 +187,7 @@ class BargeInPolicyTest {
         fixture.startUserSpeech();
         awaitCondition(old::isInterrupted);
         fixture.finalTranscript("question");
-        fixture.endUserSpeech();
+        fixture.endUserSpeech(Duration.ofMillis(100));
         clock.advance(Duration.ofMillis(20));
 
         awaitCondition(() -> contents(fixture.session).contains("question"));
@@ -195,9 +208,8 @@ class BargeInPolicyTest {
         fixture.startUserSpeech();
         awaitCondition(() -> fixture.audio.clearQueueCount() >= 1);
         fixture.finalTranscript("question");
-        fixture.endUserSpeech();
+        fixture.endUserSpeech(Duration.ofMillis(100));
         clock.advance(Duration.ofMillis(20));
-        /* This loop submission is a barrier, not a clear or a second interruption request. */
         java.util.concurrent.CompletableFuture<Void> pending = fixture.session.interrupt();
         assertThat(contents(fixture.session)).doesNotContain("question");
 
@@ -259,16 +271,18 @@ class BargeInPolicyTest {
         private PolicyFixture(InterruptionOptions interruption, Agent agent) throws Exception {
             session = PipelineEngineTestSupport.session(
                     SessionOptions.builder()
-                            .turnMode(TurnMode.VAD)
                             .vad(vad)
                             .stt(stt)
                             .llm(llm)
                             .tts(tts)
-                            .interruption(interruption)
-                            .endpointing(EndpointingOptions.fixed(
-                                    Duration.ofMillis(20),
-                                    Duration.ofMillis(500),
-                                    Duration.ofMillis(100)))
+                            .turnHandling(TurnHandlingOptions.builder()
+                                    .turnMode(TurnMode.VAD)
+                                    .interruption(interruption)
+                                    .endpointing(EndpointingOptions.fixed(
+                                            Duration.ofMillis(20),
+                                            Duration.ofMillis(500),
+                                            Duration.ofMillis(100)))
+                                    .build())
                             .clock(clock)
                             .build(),
                     clock,
@@ -299,8 +313,27 @@ class BargeInPolicyTest {
             session.awaitLoopBarrier();
         }
 
-        private void endUserSpeech() throws InterruptedException {
-            vad.latestStream().emit(new VadEvent(VadEvent.Type.END_OF_SPEECH));
+        private void vadInference(Duration speechDuration, Duration rawSpeech) {
+            vad.latestStream().emit(new VadEvent(
+                    VadEvent.Type.INFERENCE_DONE,
+                    1600L,
+                    Duration.ofMillis(100),
+                    0.9,
+                    true,
+                    speechDuration,
+                    Duration.ZERO,
+                    rawSpeech,
+                    Duration.ZERO,
+                    Duration.ZERO));
+            session.awaitLoopBarrier();
+        }
+
+        private void endUserSpeech(Duration speechDuration) throws InterruptedException {
+            vad.latestStream().emit(new VadEvent(
+                    VadEvent.Type.END_OF_SPEECH,
+                    Duration.ofMillis(100),
+                    0.1,
+                    speechDuration));
             awaitCondition(() -> session.userState() == UserState.LISTENING);
             session.awaitLoopBarrier();
         }

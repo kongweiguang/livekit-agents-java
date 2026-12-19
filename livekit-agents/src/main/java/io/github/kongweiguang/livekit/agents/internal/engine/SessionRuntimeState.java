@@ -152,18 +152,38 @@ public final class SessionRuntimeState implements TurnEngine.Context {
         handoffInProgress = false;
     }
 
-    /** Restores a snapshot after a handoff failed before its committed activity could be used. */
+    /**
+     * Restores business agent and chat context after a failed handoff while advancing the activity
+     * generation monotonically and recomputing agent state from live speech presence.
+     *
+     * <p>Never decrements {@code activityGeneration} back to {@code snapshot.activityGeneration()},
+     * preventing delayed callbacks or subsequent handoffs from reusing an old generation. Never
+     * restores a stale {@code SPEAKING} or {@code THINKING} snapshot when no live speech remains
+     * active on the scheduler, falling back to {@link AgentState#LISTENING}.
+     */
     public void restoreHandoffSnapshot(HandoffSnapshot snapshot) {
         ensureLoop();
         Objects.requireNonNull(snapshot, "snapshot");
         agent = snapshot.agent;
         chatContext = snapshot.chatContext;
-        activityGeneration = snapshot.activityGeneration;
+        activityGeneration = Math.max(activityGeneration, snapshot.activityGeneration) + 1;
         handoffInProgress = false;
-        if (state != snapshot.state) {
-            state = snapshot.state;
-            events.emit(new SessionEvent.AgentStateChanged(state));
+        AgentState restoredState = resolveRestoredState(snapshot.state);
+        if (state != restoredState) {
+            state = restoredState;
+            events.emit(new SessionEvent.AgentStateChanged(restoredState));
         }
+    }
+
+    /** Recomputes restored agent state against live active speech so stale SPEAKING is not restored. */
+    private AgentState resolveRestoredState(AgentState snapshotState) {
+        if (snapshotState == AgentState.SPEAKING || snapshotState == AgentState.THINKING) {
+            boolean hasActiveSpeech = speechScheduler.activeSpeech()
+                    .filter(handle -> !handle.isDone())
+                    .isPresent();
+            return hasActiveSpeech ? snapshotState : AgentState.LISTENING;
+        }
+        return snapshotState;
     }
 
     /** Returns whether the session still owns the exact committed handoff generation. */

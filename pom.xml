@@ -7,7 +7,7 @@
 
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>livekit-agents-parent</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
   <packaging>pom</packaging>
 
   <name>livekit-agents-java</name>
@@ -37,7 +37,7 @@
     <connection>scm:git:https://github.com/kongweiguang/livekit-agents-java.git</connection>
     <developerConnection>scm:git:ssh://git@github.com/kongweiguang/livekit-agents-java.git</developerConnection>
     <url>https://github.com/kongweiguang/livekit-agents-java</url>
-    <tag>v0.1.0</tag>
+    <tag>v0.2.0</tag>
   </scm>
 
   <modules>

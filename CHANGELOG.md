@@ -9,6 +9,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
+This release modernizes `livekit-agents-java` to a streaming audio end-of-turn (EOT) architecture
+powered locally by **Smart Turn v3.2**, hardens playback and turn-control concurrency invariants,
+and adds a verified live end-to-end demo integrating **AgentScope Java 2.0.2**, local ASR/TTS, and
+the official LiveKit React frontend (`agent-starter-react`).
+
+### Breaking Changes & Architecture
+
+- **Removed deprecated text-based EOU module** — dropped `livekit-agents-eou-onnx`,
+  `HeuristicTurnDetector`, and `OnnxTurnDetector` in favor of audio-native streaming EOT.
+- **Added `livekit-agents-eot-smart-turn`** — local streaming audio EOT plugin backed by
+  `pipecat-ai/smart-turn-v3` (`smart-turn-v3.2-cpu.onnx`, 8.7 MB, `BSD-2-Clause`, 23 languages),
+  with a Whisper Log-Mel feature extractor, concurrency-safe `SmartTurnModelDownloader` (pinned
+  size and SHA-256 verification), and bounded concurrent ONNX inference.
+- **Unified `TurnHandlingOptions` & `TurnMode.AUTO`** — consolidates `TurnMode`, `TurnDetector`,
+  `EndpointingOptions`, `InterruptionOptions`, and speculative generation into one authoritative
+  configuration surface on `SessionOptions` and `Agent`.
+
+### Core Runtime
+
+- **Unified audio timeline & single-pass VAD** — introduced `AudioTimeline`, `PcmRingBuffer`, and
+  `AudioFormatNormalizer`; `Stt.adaptWithVad(BatchStt, Vad)` shares one Silero VAD pass inside
+  `InputPump`.
+- **Dynamic endpointing & interruption control** — added EMA-based `DynamicEndpointing`,
+  non-destructive false-interruption pause/resume via `ReplayableAudioBuffer`, backchannel
+  boundary handling, and opt-in `SpeculativeLlm` preemptive generation (external Agent bridges stay
+  plain `Llm` to avoid speculative tool side effects).
+- **Monotonic generation fencing** — tightened `SpeechScheduler`, `SpeechRun`, handoff VAD backlog,
+  `ReplayableAudioBuffer` prefix trimming, recovery epochs, and shared `TranscriptOutputTail`
+  across three adversarial audit passes.
+
+### Root-Cause Fixes
+
+- **Serialized native `AudioSource` captures** — `ParticipantAudioOutput` now gates native
+  `captureFrame` submission through an owner-confined `nativeQueue` and non-recursive
+  `pumpAndDrain()` loop, keeping at most one frame in flight across sliced bursts, pre-subscription
+  drains, and pause/resume replays. Eliminates `RtcError::InvalidState - failed to capture frame`.
+- **No synthetic speech/transcript echo for typed chat** — added `TurnController.onTextInput(String)`
+  and `openTurn(Instant, boolean)` and routed `PipelineEngine.onUserTextInput` through it so
+  `lk.chat` / `generateReply(text)` never emit fake `UserState.SPEAKING` or duplicate
+  `lk.transcription` bubbles on LiveKit React frontends.
+
+### Examples
+
+- **`AgentScopeLiveVoiceDemo` & `XiaoyaSpeechProviders`** — runnable full-stack voice demo wiring
+  `SileroVad`, `SmartTurnDetector`, streaming `XiaoyaStreamingTts` (24 kHz PCM16), `XiaoyaBatchStt`,
+  and real AgentScope Java 2.0.2 `ReActAgent` tools (`get_current_time`, `calculate`) against an
+  OpenAI-compatible DeepSeek endpoint and `agent-starter-react`.
+- **`DevAccessToken.generateAgent(...)`** — emits `kind: "agent"` and `video.agent: true` so
+  official LiveKit React frontends (`useVoiceAssistant`) recognize the Java agent participant.
+
+### Verification
+
+- **472/472 unit tests passing** on JDK 21 across all four modules (`livekit-agents` 396,
+  `livekit-agents-vad-silero` 15, `livekit-agents-eot-smart-turn` 32, `livekit-agents-examples` 29;
+  2 optional live ITs skipped without a LiveKit server URL), with sources and Javadoc JARs built.
+- **Live end-to-end verification** — verified full audio pipeline (Silero VAD v5 → Paraformer ASR
+  → Smart Turn v3.2 CPU ONNX → AgentScope parallel tool calls → Magpie DeepSeek streaming →
+  CosyVoice3 streaming PCM16 TTS) and official `agent-starter-react` UI including disconnect /
+  reconnect context retention and single-bubble chat deduplication.
+
 ## [0.1.0] - 2026-12-18
 
 This initial public release provides a minimal, vendor-neutral **Realtime Voice Workflow Runtime
@@ -124,5 +186,6 @@ Java, Spring AI, and LangChain4j own models, tools, memory, and ReAct loops.
 - Optional `livekit-agents-eou-onnx`: ONNX Runtime 1.20.0, OkHttp 4.12.0, and Jackson 2.18.2.
 - `livekit-agents-examples` is a local sample module and is not deployed to Maven Central.
 
-[Unreleased]: https://github.com/kongweiguang/livekit-agents-java/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kongweiguang/livekit-agents-java/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kongweiguang/livekit-agents-java/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kongweiguang/livekit-agents-java/releases/tag/v0.1.0

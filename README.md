@@ -112,10 +112,10 @@ flowchart TB
 
 | Module | Maven coordinate | Purpose |
 | --- | --- | --- |
-| `livekit-agents` | `io.github.kongweiguang:livekit-agents:0.1.0` | Core realtime voice runtime: unified audio timeline, explicit turn state machine, playback consistency, and vendor-neutral SPIs. Runtime deps: `livekit-rtc` + `slf4j-api` only. |
-| `livekit-agents-vad-silero` | `io.github.kongweiguang:livekit-agents-vad-silero:0.1.0` | Optional Silero VAD v5 ONNX plugin; bundles the 2.3 MB MIT `silero_vad.onnx`, defaults to `250 ms` `minSilenceDuration`, exposes full `VadEvent` timing fields, and removes the redundant 60 s internal buffer copy. |
-| `livekit-agents-eot-smart-turn` | `io.github.kongweiguang:livekit-agents-eot-smart-turn:0.1.0` | Optional local streaming audio EOT plugin backed by `pipecat-ai/smart-turn-v3` (`smart-turn-v3.2-cpu.onnx`, 8.7 MB, `BSD-2-Clause`, 23 languages). Includes concurrency-safe `SmartTurnModelDownloader` with pinned default size/SHA-256 verification and bounded concurrent inference (`maxConcurrentInferences`, `maxWindowSeconds` bounded `1..30`). |
-| `livekit-agents-examples` | local sample module (not published) | Runnable `EchoVoiceAgentDemo`, `AgentScopeBridgeExample`, `CustomHttpAgentExample`, `EnergyVad`, and `DevAccessToken`. Uses OkHttp, Jackson, Silero VAD, and Smart Turn v3. |
+| `livekit-agents` | `io.github.kongweiguang:livekit-agents:0.2.0` | Core realtime voice runtime: unified audio timeline, explicit turn state machine, playback consistency, and vendor-neutral SPIs. Runtime deps: `livekit-rtc` + `slf4j-api` only. |
+| `livekit-agents-vad-silero` | `io.github.kongweiguang:livekit-agents-vad-silero:0.2.0` | Optional Silero VAD v5 ONNX plugin; bundles the 2.3 MB MIT `silero_vad.onnx`, defaults to `250 ms` `minSilenceDuration`, exposes full `VadEvent` timing fields, and removes the redundant 60 s internal buffer copy. |
+| `livekit-agents-eot-smart-turn` | `io.github.kongweiguang:livekit-agents-eot-smart-turn:0.2.0` | Optional local streaming audio EOT plugin backed by `pipecat-ai/smart-turn-v3` (`smart-turn-v3.2-cpu.onnx`, 8.7 MB, `BSD-2-Clause`, 23 languages). Includes concurrency-safe `SmartTurnModelDownloader` with pinned default size/SHA-256 verification and bounded concurrent inference (`maxConcurrentInferences`, `maxWindowSeconds` bounded `1..30`). |
+| `livekit-agents-examples` | local sample module (not published) | Runnable `AgentScopeLiveVoiceDemo`, `XiaoyaSpeechProviders`, `EchoVoiceAgentDemo`, `AgentScopeBridgeExample`, `CustomHttpAgentExample`, `EnergyVad`, and `DevAccessToken`. Uses AgentScope Java 2.0.2, OkHttp, Jackson, Silero VAD, and Smart Turn v3. |
 
 ## Installation
 
@@ -125,21 +125,21 @@ flowchart TB
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>livekit-agents</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
 </dependency>
 
 <!-- Optional: bundled Silero VAD v5 ONNX model (250 ms default silence). -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>livekit-agents-vad-silero</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
 </dependency>
 
 <!-- Optional: local streaming audio EOT (Smart Turn v3.2 CPU ONNX, BSD-2-Clause). -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>livekit-agents-eot-smart-turn</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
 </dependency>
 
 <!-- Runtime native library: choose exactly one platform classifier. -->
@@ -156,10 +156,10 @@ flowchart TB
 
 ```kotlin
 dependencies {
-    implementation("io.github.kongweiguang:livekit-agents:0.1.0")
+    implementation("io.github.kongweiguang:livekit-agents:0.2.0")
     // Optional provider modules:
-    // implementation("io.github.kongweiguang:livekit-agents-vad-silero:0.1.0")
-    // implementation("io.github.kongweiguang:livekit-agents-eot-smart-turn:0.1.0")
+    // implementation("io.github.kongweiguang:livekit-agents-vad-silero:0.2.0")
+    // implementation("io.github.kongweiguang:livekit-agents-eot-smart-turn:0.2.0")
     runtimeOnly("io.github.kongweiguang:livekit-rtc-natives:0.1.2:windows-x86_64")
 }
 ```
@@ -168,10 +168,10 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'io.github.kongweiguang:livekit-agents:0.1.0'
+    implementation 'io.github.kongweiguang:livekit-agents:0.2.0'
     // Optional provider modules:
-    // implementation 'io.github.kongweiguang:livekit-agents-vad-silero:0.1.0'
-    // implementation 'io.github.kongweiguang:livekit-agents-eot-smart-turn:0.1.0'
+    // implementation 'io.github.kongweiguang:livekit-agents-vad-silero:0.2.0'
+    // implementation 'io.github.kongweiguang:livekit-agents-eot-smart-turn:0.2.0'
     runtimeOnly 'io.github.kongweiguang:livekit-rtc-natives:0.1.2:windows-x86_64'
 }
 ```

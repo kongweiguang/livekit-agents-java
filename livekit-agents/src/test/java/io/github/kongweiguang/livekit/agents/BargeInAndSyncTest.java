@@ -14,6 +14,7 @@ import io.github.kongweiguang.livekit.agents.testing.FakeClock;
 import io.github.kongweiguang.livekit.agents.testing.FakeTextOutput;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedTts;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
@@ -325,7 +326,9 @@ class BargeInAndSyncTest {
             TextOutput text) {
         AgentSession session = PipelineEngineTestSupport.session(
                 SessionOptions.builder()
-                        .turnMode(TurnMode.MANUAL)
+                        .turnHandling(TurnHandlingOptions.builder()
+                                .turnMode(TurnMode.MANUAL)
+                                .build())
                         .tts(tts)
                         .clock(clock)
                         .build(),

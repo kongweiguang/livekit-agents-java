@@ -14,6 +14,8 @@ import io.github.kongweiguang.livekit.agents.testing.FakeClock;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedStt;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedVad;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
+import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
@@ -78,8 +80,10 @@ class InputPumpBarrierTest {
                 stt,
                 null,
                 null,
+                TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build(),
                 TurnMode.MANUAL,
                 EndpointingOptions.defaults(),
+                InterruptionOptions.defaults(),
                 io.github.kongweiguang.livekit.agents.model.Stt.SttOptions.defaults(),
                 io.github.kongweiguang.livekit.agents.model.Tts.TtsOptions.defaults(),
                 null);

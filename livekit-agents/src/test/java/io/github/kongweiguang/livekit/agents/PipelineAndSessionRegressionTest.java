@@ -24,6 +24,7 @@ import io.github.kongweiguang.livekit.agents.testing.ScriptedVad;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
@@ -68,7 +69,7 @@ class PipelineAndSessionRegressionTest {
         SegmentGateTextOutput text = new SegmentGateTextOutput();
         EventRecorder events = new EventRecorder();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).tts(tts).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).tts(tts).clock(clock).build());
         session.onEvent(events::accept);
         session.start(Agent.builder().build(), null, audio, text).join();
 
@@ -99,7 +100,7 @@ class PipelineAndSessionRegressionTest {
                 clock, 24_000, 1, Duration.ZERO, false, CancellationToken.none());
         RecordingTextOutput text = new RecordingTextOutput();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).tts(tts).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).tts(tts).clock(clock).build());
         session.start(Agent.builder().build(), null, audio, text).join();
 
         SpeechHandle old = session.say("old");
@@ -124,7 +125,7 @@ class PipelineAndSessionRegressionTest {
         ScriptedLlm llm = new ScriptedLlm(clock);
         BlockingFirstTextOutput text = new BlockingFirstTextOutput("first");
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).llm(llm).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).llm(llm).clock(clock).build());
         session.start(Agent.builder().build(), null, null, text).join();
 
         SpeechHandle direct = session.say("first");
@@ -146,7 +147,7 @@ class PipelineAndSessionRegressionTest {
     void queuedGenerateReplyAfterReplySeesCommittedAssistant() throws Exception {
         ScriptedLlm llm = new ScriptedLlm(clock);
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).llm(llm).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).llm(llm).clock(clock).build());
         session.start(Agent.builder().build(), null, null,
                 new PipelineEngineTestSupport.ImmediateTextOutput()).join();
 
@@ -176,7 +177,7 @@ class PipelineAndSessionRegressionTest {
         PipelineEngineTestSupport.ImmediateTextOutput output =
                 new PipelineEngineTestSupport.ImmediateTextOutput();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).clock(clock).build());
         session.onEvent(events::accept);
         session.start(Agent.builder()
                 .onUserTurnCompleted((context, chat, message) -> {
@@ -205,9 +206,12 @@ class PipelineAndSessionRegressionTest {
         FakeAudioInput input = new FakeAudioInput(clock, 16_000, 1);
         EventRecorder events = new EventRecorder();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL)
-                .endpointing(EndpointingOptions.fixed(
-                        Duration.ofMillis(20), Duration.ofMillis(500), Duration.ofMillis(100)))
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.MANUAL)
+                        .endpointing(EndpointingOptions.fixed(
+                                Duration.ofMillis(20), Duration.ofMillis(500),
+                                Duration.ofMillis(100)))
+                        .build())
                 .clock(clock)
                 .build());
         session.onEvent(events::accept);
@@ -223,7 +227,12 @@ class PipelineAndSessionRegressionTest {
 
         Agent voice = Agent.builder()
                 .id("voice")
-                .turnMode(TurnMode.VAD)
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.VAD)
+                        .endpointing(EndpointingOptions.fixed(
+                                Duration.ofMillis(20), Duration.ofMillis(500),
+                                Duration.ofMillis(100)))
+                        .build())
                 .vad(vad)
                 .stt(stt)
                 .llm(llm)
@@ -254,7 +263,7 @@ class PipelineAndSessionRegressionTest {
     void updateAgentRollsBackOnExitFailureAndStaysUsable() throws Exception {
         EventRecorder events = new EventRecorder();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).clock(clock).build());
         session.onEvent(events::accept);
         java.util.concurrent.atomic.AtomicInteger exitCalls =
                 new java.util.concurrent.atomic.AtomicInteger();
@@ -295,7 +304,7 @@ class PipelineAndSessionRegressionTest {
     @Test
     void updateAgentRollsBackOnEnterFailureAndStaysUsable() throws Exception {
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).clock(clock).build());
         Agent oldAgent = Agent.builder().id("agent-a").build();
         session.start(oldAgent, null, null,
                 new PipelineEngineTestSupport.ImmediateTextOutput()).join();
@@ -325,7 +334,7 @@ class PipelineAndSessionRegressionTest {
     @Test
     void updateAgentFromOnExitIsRejectedWithoutDeadlock() throws Exception {
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).clock(clock).build());
         Agent agentA = Agent.builder()
                 .id("agent-a")
                 .onExit(context -> context.session().updateAgent(
@@ -352,7 +361,7 @@ class PipelineAndSessionRegressionTest {
         PipelineEngineTestSupport.ImmediateTextOutput output =
                 new PipelineEngineTestSupport.ImmediateTextOutput();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).stt(stt).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).stt(stt).clock(clock).build());
         session.onEvent(events::accept);
         Agent agent = Agent.builder()
                 .onUserTurnCompleted((context, chat, message) -> {
@@ -376,7 +385,7 @@ class PipelineAndSessionRegressionTest {
     void updateAgentFromOnEnterDoesNotDeadlock() throws Exception {
         List<String> order = new CopyOnWriteArrayList<>();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).clock(clock).build());
         Agent agentC = Agent.builder()
                 .id("agent-c")
                 .onEnter(context -> order.add("C-enter"))

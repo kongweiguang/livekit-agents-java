@@ -24,6 +24,7 @@ import io.github.kongweiguang.livekit.agents.testing.ScriptedTts;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedVad;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
@@ -64,7 +65,7 @@ class PipelineEngineTest {
         CountDownLatch opened = new CountDownLatch(1);
         CountDownLatch pushed = new CountDownLatch(1);
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).tts(tts).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).tts(tts).clock(clock).build());
         ImmediateAudioOutput audio = new ImmediateAudioOutput();
         ImmediateTextOutput text = new ImmediateTextOutput();
         session.start(Agent.builder().ttsNode(observeTts(opened, pushed)).build(),
@@ -93,7 +94,7 @@ class PipelineEngineTest {
         CountDownLatch pushed = new CountDownLatch(2);
         AtomicReference<LlmRequest> request = new AtomicReference<>();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).llm(llm).tts(tts).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).llm(llm).tts(tts).clock(clock).build());
         ImmediateAudioOutput audio = new ImmediateAudioOutput();
         ImmediateTextOutput text = new ImmediateTextOutput();
         Agent agent = Agent.builder().instructions("system-rule")
@@ -151,8 +152,10 @@ class PipelineEngineTest {
         EventRecorder events = new EventRecorder();
         AgentSession session = session(SessionOptions.builder()
                 .vad(observeVad(vad, vadOpened, vadPushed)).stt(stt).llm(llm).tts(tts)
-                .endpointing(EndpointingOptions.fixed(Duration.ofMillis(50),
-                        Duration.ofMillis(500), Duration.ofMillis(100)))
+                .turnHandling(TurnHandlingOptions.builder()
+                        .endpointing(EndpointingOptions.fixed(Duration.ofMillis(50),
+                                Duration.ofMillis(500), Duration.ofMillis(100)))
+                        .build())
                 .clock(clock).build());
         session.onEvent(event -> {
             events.accept(event);
@@ -227,9 +230,12 @@ class PipelineEngineTest {
         CountDownLatch speechCreated = new CountDownLatch(1);
         AtomicReference<SpeechHandle> speech = new AtomicReference<>();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.STT).stt(stt).llm(llm).tts(tts)
-                .endpointing(EndpointingOptions.fixed(Duration.ofMillis(20),
-                        Duration.ofMillis(500), Duration.ofMillis(100)))
+                .stt(stt).llm(llm).tts(tts)
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.STT)
+                        .endpointing(EndpointingOptions.fixed(Duration.ofMillis(20),
+                                Duration.ofMillis(500), Duration.ofMillis(100)))
+                        .build())
                 .clock(clock).build());
         session.onEvent(event -> {
             events.accept(event);
@@ -272,7 +278,7 @@ class PipelineEngineTest {
                 CompletableFuture.completedFuture(audioFrame()));
         EventRecorder events = new EventRecorder();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).llm(llm).tts(tts).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).llm(llm).tts(tts).clock(clock).build());
         session.onEvent(events);
         session.start(Agent.builder().build(), null,
                 new ImmediateAudioOutput(), new ImmediateTextOutput()).join();
@@ -293,7 +299,7 @@ class PipelineEngineTest {
         BlockingFirstTextOutput text = new BlockingFirstTextOutput("old");
         EventRecorder events = new EventRecorder();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).llm(unused).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).llm(unused).clock(clock).build());
         session.onEvent(events);
         session.start(Agent.builder().build(), null, null, text).join();
         SpeechHandle old = session.say("old");
@@ -318,7 +324,7 @@ class PipelineEngineTest {
         Llm llm = (request, token) -> llmStream;
         BlockingTts tts = new BlockingTts();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).llm(llm).tts(tts).clock(clock).build());
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).llm(llm).tts(tts).clock(clock).build());
         session.start(Agent.builder().build(), null,
                 new ImmediateAudioOutput(), new ImmediateTextOutput()).join();
         SpeechHandle handle = session.generateReply("go");
@@ -345,9 +351,12 @@ class PipelineEngineTest {
         EventRecorder events = new EventRecorder();
         FakeAudioInput input = new FakeAudioInput(clock, 16_000, 1);
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.STT).stt(stt).llm(llm).tts(tts)
-                .endpointing(EndpointingOptions.fixed(Duration.ofMillis(20),
-                        Duration.ofMillis(500), Duration.ofMillis(100)))
+                .stt(stt).llm(llm).tts(tts)
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.STT)
+                        .endpointing(EndpointingOptions.fixed(Duration.ofMillis(20),
+                                Duration.ofMillis(500), Duration.ofMillis(100)))
+                        .build())
                 .clock(clock).build());
         session.onEvent(events);
         session.start(Agent.builder().sttNode(observeStt(sttOpened, new CountDownLatch(0)))

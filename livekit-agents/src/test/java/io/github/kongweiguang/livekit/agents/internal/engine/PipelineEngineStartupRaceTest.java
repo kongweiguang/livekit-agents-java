@@ -26,6 +26,7 @@ import io.github.kongweiguang.livekit.agents.testing.ScriptedTts;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.lang.reflect.Field;
@@ -117,7 +118,9 @@ class PipelineEngineStartupRaceTest {
         CapturingTextOutput text = new CapturingTextOutput();
         Fixture fixture = new Fixture(
                 SessionOptions.builder()
-                        .turnMode(TurnMode.MANUAL)
+                        .turnHandling(TurnHandlingOptions.builder()
+                                .turnMode(TurnMode.MANUAL)
+                                .build())
                         .tts(tts)
                         .build(),
                 Agent.builder().build(),
@@ -309,7 +312,11 @@ class PipelineEngineStartupRaceTest {
         private final PipelineEngine engine;
 
         private Fixture() {
-            this(SessionOptions.builder().turnMode(TurnMode.MANUAL).build(),
+            this(SessionOptions.builder()
+                            .turnHandling(TurnHandlingOptions.builder()
+                                    .turnMode(TurnMode.MANUAL)
+                                    .build())
+                            .build(),
                     Agent.builder().build(), null, null);
         }
 

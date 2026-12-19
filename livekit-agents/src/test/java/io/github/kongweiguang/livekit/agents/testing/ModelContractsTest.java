@@ -198,6 +198,14 @@ class ModelContractsTest {
             case SessionEvent.UserInputTranscribed transcribed -> transcribed.text();
             case SessionEvent.ConversationItemAdded added -> "item";
             case SessionEvent.SpeechCreated created -> "speech";
+            case SessionEvent.EotPredicted predicted -> "eot:" + predicted.model();
+            case SessionEvent.EotPredictionSkipped skipped -> "eot-skipped:" + skipped.reason();
+            case SessionEvent.FalseInterruptionDetected detected ->
+                    "false-int:" + detected.speechGeneration();
+            case SessionEvent.FalseInterruptionResumed resumed ->
+                    "false-resume:" + resumed.speechGeneration();
+            case SessionEvent.BackchannelDetected backchannel ->
+                    "backchannel:" + backchannel.text();
             case SessionEvent.ErrorOccurred error -> "error";
             case SessionEvent.SessionClosed closed -> "closed";
         };

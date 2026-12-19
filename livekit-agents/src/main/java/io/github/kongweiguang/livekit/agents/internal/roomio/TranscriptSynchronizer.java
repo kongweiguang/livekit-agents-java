@@ -46,6 +46,7 @@ public final class TranscriptSynchronizer {
     private Duration settledEndTime = Duration.ZERO;
     private boolean textEnded;
     private boolean audioEnded;
+    private boolean paused;
     private boolean segmentActive;
     private boolean finished;
     private SynchronizationResult result;
@@ -94,6 +95,7 @@ public final class TranscriptSynchronizer {
             settledEndTime = Duration.ZERO;
             textEnded = false;
             audioEnded = false;
+            paused = false;
             finished = false;
             result = null;
             segmentActive = true;
@@ -207,6 +209,36 @@ public final class TranscriptSynchronizer {
         dispatchOutbound();
     }
 
+    /**
+     * Suspends caption releases during a false-interruption pause window without resetting the
+     * monotonic {@code emittedLength} cursor so resume never duplicates already emitted captions.
+     */
+    public void pause() {
+        lock.lock();
+        try {
+            if (!finished) {
+                paused = true;
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Resumes caption releases from the paused playhead without re-emitting prior captions. */
+    public void resume() {
+        lock.lock();
+        try {
+            if (finished || !paused) {
+                return;
+            }
+            paused = false;
+            releaseLocked(playhead);
+        } finally {
+            lock.unlock();
+        }
+        dispatchOutbound();
+    }
+
     /** Releases the newly visible suffix; stale positions collapse onto the highest playhead. */
     public void advancePlayhead(Duration playedPosition) {
         lock.lock();
@@ -217,6 +249,9 @@ public final class TranscriptSynchronizer {
             ensureActiveLocked();
             Objects.requireNonNull(playedPosition, "playedPosition");
             requireNonNegative(playedPosition, "playedPosition");
+            if (paused) {
+                return;
+            }
             if (playedPosition.compareTo(playhead) > 0) {
                 playhead = playedPosition;
             }
@@ -283,6 +318,9 @@ public final class TranscriptSynchronizer {
 
     /** Emits at most the suffix between the old and new monotonic prefix lengths. */
     private void releaseLocked(Duration position) {
+        if (paused) {
+            return;
+        }
         int requestedLength = targetLengthLocked(position);
         int targetLength = Math.max(emittedLength, safePrefixLengthLocked(requestedLength));
         if (targetLength == emittedLength) {

@@ -12,6 +12,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import io.github.kongweiguang.livekit.agents.Agent;
+import io.github.kongweiguang.livekit.agents.AgentConfigurationException;
 import io.github.kongweiguang.livekit.agents.AgentContext;
 import io.github.kongweiguang.livekit.agents.AgentSession;
 import io.github.kongweiguang.livekit.agents.AgentState;
@@ -22,20 +23,23 @@ import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
 import io.github.kongweiguang.livekit.agents.chat.ChatRole;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
-import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Llm;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmRequest;
+import io.github.kongweiguang.livekit.agents.model.SpeculativeLlm;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.model.Tts.SynthesizedAudio;
 import io.github.kongweiguang.livekit.agents.model.Tts.TimedText;
 import io.github.kongweiguang.livekit.agents.model.Tts.TtsEvent;
+import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadStream;
 import io.github.kongweiguang.livekit.agents.vad.silero.SileroVad;
+import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.io.IOException;
@@ -51,6 +55,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -224,7 +229,9 @@ class ExamplesSmokeTest {
     @Test
     void echoDemoSessionAndToneTtsRunHeadlessly() throws Exception {
         SessionOptions options = EchoVoiceAgentDemo.buildSessionOptions();
-        assertThat(options.turnMode()).isEqualTo(TurnMode.VAD);
+        assertThat(options.turnHandling().turnMode()).isEqualTo(TurnMode.AUTO);
+        assertThat(options.turnHandling().turnDetector()).isEmpty();
+        assertThat(options.turnHandling().interruption().resumeFalseInterruption()).isTrue();
         assertThat(options.vad()).isPresent();
         assertThat(options.stt()).isPresent();
         assertThat(options.llm()).isPresent();
@@ -292,12 +299,19 @@ class ExamplesSmokeTest {
                 URI.create("http://127.0.0.1:9/tts"),
                 null);
         SessionOptions options = example.sessionOptions();
-        assertThat(options.turnMode()).isEqualTo(TurnMode.EOU);
+        assertThat(options.turnHandling().turnMode()).isEqualTo(TurnMode.AUTO);
+        assertThat(options.turnHandling().turnDetector()).isEmpty();
+        assertThat(options.turnHandling().endpointing().mode())
+                .isEqualTo(EndpointingOptions.Mode.DYNAMIC);
+        assertThat(options.turnHandling().endpointing().minDelay())
+                .isEqualTo(Duration.ofMillis(300));
+        assertThat(options.turnHandling().endpointing().maxDelay())
+                .isEqualTo(Duration.ofMillis(2500));
+        assertThat(options.turnHandling().interruption().resumeFalseInterruption()).isTrue();
         assertThat(options.vad()).isPresent();
         assertThat(options.stt()).isPresent();
         assertThat(options.llm()).isPresent();
         assertThat(options.tts()).isPresent();
-        assertThat(options.turnDetector()).isPresent();
         assertThat(options.stt().orElseThrow()).isInstanceOf(Stt.class);
 
         Agent agent = example.agent();
@@ -490,10 +504,12 @@ class ExamplesSmokeTest {
         };
         try (AgentScopeBridgeExample example = new AgentScopeBridgeExample(externalAgent)) {
             SessionOptions options = example.sessionOptions();
-            assertThat(options.turnMode()).isEqualTo(TurnMode.EOU);
+            assertThat(options.turnHandling().turnMode()).isEqualTo(TurnMode.AUTO);
             assertThat(options.vad().orElseThrow()).isInstanceOf(SileroVad.class);
-            assertThat(options.turnDetector().orElseThrow())
-                    .isInstanceOf(HeuristicTurnDetector.class);
+            assertThat(options.llm().orElseThrow()).isNotInstanceOf(SpeculativeLlm.class);
+            assertThat(options.turnHandling().endpointing().mode())
+                    .isEqualTo(EndpointingOptions.Mode.DYNAMIC);
+            assertThat(options.turnHandling().interruption().resumeFalseInterruption()).isTrue();
             AgentScopeBridgeExample.VoiceControls controls =
                     new AgentScopeBridgeExample.VoiceControls();
             AgentSession session = new AgentSession(options);
@@ -524,14 +540,16 @@ class ExamplesSmokeTest {
     }
 
     @Test
-    void agentScopeExampleWiresSileroVadAndHeuristicTurnDetector() throws Exception {
+    void agentScopeExampleWiresSileroVadAndAutoTurnHandling() throws Exception {
         try (AgentScopeBridgeExample example = new AgentScopeBridgeExample(
                 (chatContext, token) -> AsyncStream.of(List.of("ok")))) {
             SessionOptions options = example.sessionOptions();
             Vad vad = options.vad().orElseThrow();
             assertThat(vad).isInstanceOf(SileroVad.class);
-            assertThat(options.turnDetector().orElseThrow())
-                    .isInstanceOf(HeuristicTurnDetector.class);
+            assertThat(((SileroVad) vad).options().minSilenceDuration())
+                    .isEqualTo(Duration.ofMillis(250));
+            assertThat(options.turnHandling().turnMode()).isEqualTo(TurnMode.AUTO);
+            assertThat(options.turnHandling().turnDetector()).isEmpty();
             try (VadStream stream = vad.openStream(CancellationToken.none())) {
                 stream.pushFrame(AudioFrame.create(16_000, 1, 1_024));
                 stream.endInput();
@@ -549,26 +567,99 @@ class ExamplesSmokeTest {
     }
 
     @Test
-    void heuristicTurnDetectorPrefersPunctuationAndHonorsCancellation() {
-        HeuristicTurnDetector detector = new HeuristicTurnDetector();
-        ChatContext incomplete = ChatContext.of(List.of(
-                ChatMessage.system("sys"), ChatMessage.user("I need to check and")));
-        ChatContext complete = ChatContext.of(List.of(
-                ChatMessage.system("sys"), ChatMessage.user("I need to check.")));
-        assertThat(detector.predictEndOfTurn(
-                incomplete, "en", CancellationToken.none())).isLessThan(0.5);
-        assertThat(detector.predictEndOfTurn(
-                complete, "en", CancellationToken.none())).isGreaterThan(0.5);
-        assertThat(detector.predictEndOfTurn(
-                ChatContext.empty(), "en", CancellationToken.none())).isEqualTo(0.5);
-        assertThat(detector.supportsLanguage("zh")).isTrue();
-        assertThat(detector.supportsLanguage(" ")).isTrue();
+    void optionalSmartTurnLoaderReturnsNullWhenUnsetAndTurnModeEotRequiresDetector()
+            throws Exception {
+        assertThat(CustomHttpAgentExample.loadTurnDetector(Map.of())).isNull();
+        assertThat(CustomHttpAgentExample.loadTurnDetector(Map.of("SMART_TURN_MODEL_DIR", "  ")))
+                .isNull();
+        assertThat(AgentScopeBridgeExample.loadTurnDetector(Map.of())).isNull();
+        assertThat(AgentScopeBridgeExample.loadTurnDetector(Map.of("SMART_TURN_MODEL_DIR", "")))
+                .isNull();
 
-        CancellationToken.Source source = CancellationToken.source();
-        source.cancel();
-        assertThatThrownBy(() -> detector.predictEndOfTurn(
-                complete, "en", source.token()))
-                .isInstanceOf(CancellationException.class);
+        assertThatThrownBy(() -> TurnHandlingOptions.builder()
+                .turnMode(TurnMode.EOT)
+                .build())
+                .isInstanceOf(AgentConfigurationException.class)
+                .hasMessageContaining("turnDetector");
+
+        TurnDetector stubDetector = stubStreamingTurnDetector();
+        TurnHandlingOptions eotHandling = TurnHandlingOptions.builder()
+                .turnMode(TurnMode.EOT)
+                .turnDetector(stubDetector)
+                .build();
+        assertThat(eotHandling.turnMode()).isEqualTo(TurnMode.EOT);
+        assertThat(eotHandling.turnDetector()).containsSame(stubDetector);
+        assertThat(eotHandling.endpointing().minDelay()).isEqualTo(Duration.ofMillis(300));
+        assertThat(eotHandling.endpointing().maxDelay()).isEqualTo(Duration.ofMillis(2500));
+
+        CustomHttpAgentExample customWithEot = new CustomHttpAgentExample(
+                URI.create("http://127.0.0.1:9/asr"),
+                URI.create("http://127.0.0.1:9/llm"),
+                URI.create("http://127.0.0.1:9/tts"),
+                null,
+                new EnergyVad(),
+                stubDetector);
+        assertThat(customWithEot.sessionOptions().turnHandling().turnDetector())
+                .containsSame(stubDetector);
+    }
+
+    @Test
+    void agentScopeBridgeIsPlainLlmForSideEffectIsolation() {
+        Llm bridged = AgentScopeBridgeExample.bridge(
+                (chatContext, token) -> AsyncStream.of(List.of("hi")));
+        assertThat(bridged).isNotInstanceOf(SpeculativeLlm.class);
+    }
+
+    private static TurnDetector stubStreamingTurnDetector() {
+        return new TurnDetector() {
+            @Override
+            public Capabilities capabilities() {
+                return new Capabilities(true, false, false, 16_000);
+            }
+
+            @Override
+            public Stream openStream(StreamOptions options, CancellationToken cancellationToken) {
+                return new Stream() {
+                    @Override
+                    public void pushAudio(AudioFrame frame) {
+                    }
+
+                    @Override
+                    public void onUserSpeechStart(SpeechBoundary boundary) {
+                    }
+
+                    @Override
+                    public void onUserSpeechEnd(SpeechBoundary boundary) {
+                    }
+
+                    @Override
+                    public CompletableFuture<Prediction> predict(
+                            PredictionRequest request, CancellationToken token) {
+                        return CompletableFuture.completedFuture(new Prediction(
+                                request.requestId(),
+                                request.turnId(),
+                                request.speechRevision(),
+                                0.9,
+                                OptionalDouble.empty(),
+                                0.5,
+                                Duration.ofMillis(12),
+                                "stub-eot"));
+                    }
+
+                    @Override
+                    public void cancelPrediction(long requestId) {
+                    }
+
+                    @Override
+                    public void reset(long turnId) {
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                };
+            }
+        };
     }
 
     private static List<String> assistantTexts(ChatContext context) {

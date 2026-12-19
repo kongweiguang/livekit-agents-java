@@ -17,6 +17,7 @@ import io.github.kongweiguang.livekit.agents.testing.ScriptedStt;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedVad;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
@@ -62,7 +63,7 @@ class PipelineEngineBoundaryTest {
         AtomicReference<List<ChatMessage>> hookMessages = new AtomicReference<>();
         EventRecorder events = new EventRecorder();
         AgentSession session = PipelineEngineTestSupport.session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL).llm(llm).clock(clock).build(), clock, sessions);
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build()).llm(llm).clock(clock).build(), clock, sessions);
         session.onEvent(events);
         session.start(Agent.builder().onUserTurnCompleted((context, chat, message) -> {
             hookThread.set(Thread.currentThread());
@@ -96,9 +97,12 @@ class PipelineEngineBoundaryTest {
         Tts tts = Tts.adaptWithTokenizer((text, options, token) ->
                 CompletableFuture.completedFuture(audioFrame()));
         AgentSession session = PipelineEngineTestSupport.session(SessionOptions.builder()
-                .turnMode(TurnMode.STT).stt(stt).llm(llm).tts(tts)
-                .endpointing(EndpointingOptions.fixed(Duration.ofMillis(20),
-                        Duration.ofMillis(500), Duration.ofMillis(100)))
+                .stt(stt).llm(llm).tts(tts)
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.STT)
+                        .endpointing(EndpointingOptions.fixed(Duration.ofMillis(20),
+                                Duration.ofMillis(500), Duration.ofMillis(100)))
+                        .build())
                 .clock(clock).build(), clock, sessions);
         session.onEvent(event -> {
             events.accept(event);
@@ -152,7 +156,7 @@ class PipelineEngineBoundaryTest {
         FakeAudioInput input = new FakeAudioInput(clock, 16_000, 1);
         EventRecorder events = new EventRecorder();
         AgentSession session = PipelineEngineTestSupport.session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL)
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
                 .vad(observeVad(vad, vadOpened, vadPushed)).stt(stt).clock(clock).build(),
                 clock, sessions);
         session.onEvent(events);

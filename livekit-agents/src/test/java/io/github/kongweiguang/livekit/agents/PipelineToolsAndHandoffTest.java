@@ -21,6 +21,7 @@ import io.github.kongweiguang.livekit.agents.testing.FakeAudioInput;
 import io.github.kongweiguang.livekit.agents.testing.FakeClock;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedStt;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedVad;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -59,7 +60,7 @@ class PipelineToolsAndHandoffTest {
         Llm llm = (request, token) -> AsyncStream.of(List.of(LlmChunk.text("ok")));
         FakeAudioInput input = new FakeAudioInput(clock, 16_000, 1);
         AgentSession session = PipelineEngineTestSupport.session(SessionOptions.builder()
-                .turnMode(TurnMode.VAD)
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.VAD).build())
                 .vad(vad)
                 .stt(stt1)
                 .llm(llm)
@@ -101,7 +102,7 @@ class PipelineToolsAndHandoffTest {
         };
         Agent agentA = Agent.builder().id("agent-a").instructions("A").build();
         AgentSession session = PipelineEngineTestSupport.session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL)
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
                 .llm(llm)
                 .clock(clock)
                 .build(), clock, sessions);
@@ -109,8 +110,11 @@ class PipelineToolsAndHandoffTest {
                 new PipelineEngineTestSupport.ImmediateTextOutput()).join();
         assertThat(session.generateReply("first").awaitDone().join()).isNull();
 
-        Agent invalid = Agent.builder().id("agent-b").turnMode(TurnMode.EOU).build();
-        assertThatThrownBy(() -> session.updateAgent(invalid))
+        assertThatThrownBy(() -> Agent.builder().id("agent-b")
+                        .turnHandling(TurnHandlingOptions.builder()
+                                .turnMode(TurnMode.EOT)
+                                .build())
+                        .build())
                 .isInstanceOf(AgentConfigurationException.class)
                 .hasMessageContaining("turnDetector");
 

@@ -15,6 +15,7 @@ import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechScheduler;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
+import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import java.util.Objects;
 
 /** Loop-side speech acceptance and automatic-reply fencing for one session. */
@@ -83,24 +84,41 @@ public final class SessionReplyScheduler {
 
     /** Drops stale automatic replies silently when close or handoff wins the race. */
     public void scheduleAutomatic(CommittedTurn turn) {
-        Exceptions.join(loop.submit(() -> {
+        scheduleAutomatic(turn, null);
+    }
+
+    /**
+     * Drops stale automatic replies silently when close or handoff wins the race, closing any
+     * attached speculative LLM stream so rejected turns never leak resources.
+     */
+    public void scheduleAutomatic(CommittedTurn turn, AsyncStream<LlmChunk> speculativeLlmStream) {
+        boolean scheduled = Exceptions.join(loop.submit(() -> {
             if (closeCoordinator.isClosing()
                     || !runtimeState.started()
                     || runtimeState.handoffInProgress()
                     || runtimeState.activityGeneration() != turn.activityGeneration()) {
-                return null;
+                return false;
             }
             DefaultSpeechHandle handle = speechScheduler.schedule(new SpeechRequest(
                     turn.message().content(),
+                    null,
                     0,
                     true,
                     turn.activityGeneration(),
                     true,
                     turn.agent(),
-                    null));
+                    null,
+                    speculativeLlmStream));
             events.emit(new SessionEvent.SpeechCreated(handle));
-            return handle;
+            return true;
         }));
+        if (!scheduled && speculativeLlmStream != null) {
+            try {
+                speculativeLlmStream.close();
+            } catch (Throwable ignored) {
+                // Speculative teardown is best-effort.
+            }
+        }
     }
 
     private void ensureScheduleAllowed(Long expectedActivityGeneration) {

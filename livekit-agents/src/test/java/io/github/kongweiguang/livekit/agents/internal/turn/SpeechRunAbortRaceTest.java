@@ -20,6 +20,7 @@ import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
@@ -132,7 +133,7 @@ class SpeechRunAbortRaceTest {
 
     private SpeechRun newRun(Agent agent, String text) {
         SessionOptions options = SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL)
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
                 .stt(agent.stt().orElse(null))
                 .llm(agent.llm().orElse(null))
                 .tts(agent.tts().orElse(null))

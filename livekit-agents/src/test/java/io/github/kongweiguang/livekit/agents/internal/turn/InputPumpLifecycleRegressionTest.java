@@ -24,6 +24,8 @@ import io.github.kongweiguang.livekit.agents.testing.ScriptedStt;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedVad;
 import io.github.kongweiguang.livekit.agents.voice.AudioInput;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
+import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
@@ -294,8 +296,10 @@ class InputPumpLifecycleRegressionTest {
                 stt,
                 null,
                 null,
+                TurnHandlingOptions.builder().turnMode(mode).build(),
                 mode,
                 EndpointingOptions.defaults(),
+                InterruptionOptions.defaults(),
                 SttOptions.defaults(),
                 TtsOptions.defaults(),
                 null);

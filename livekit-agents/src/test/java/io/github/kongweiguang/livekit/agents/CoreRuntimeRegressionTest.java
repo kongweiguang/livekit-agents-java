@@ -17,6 +17,7 @@ import io.github.kongweiguang.livekit.agents.model.Tts.TtsOptions;
 import io.github.kongweiguang.livekit.agents.testing.FakeClock;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedLlm;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedStt;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -83,7 +84,7 @@ class CoreRuntimeRegressionTest {
         PipelineEngineTestSupport.ImmediateTextOutput text = new PipelineEngineTestSupport.ImmediateTextOutput();
         PipelineEngineTestSupport.ImmediateAudioOutput audio = new PipelineEngineTestSupport.ImmediateAudioOutput();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL)
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
                 .tts(immediateTts())
                 .clock(clock)
                 .build());
@@ -112,7 +113,7 @@ class CoreRuntimeRegressionTest {
         PipelineEngineTestSupport.ImmediateTextOutput text = new PipelineEngineTestSupport.ImmediateTextOutput();
         PipelineEngineTestSupport.ImmediateAudioOutput audio = new PipelineEngineTestSupport.ImmediateAudioOutput();
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.STT)
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.STT).build())
                 .stt(new ScriptedStt(clock))
                 .tts(immediateTts())
                 .clock(clock)
@@ -142,7 +143,7 @@ class CoreRuntimeRegressionTest {
     @Test
     void onUserTurnCompletedHookStartsWithoutLlmProvider() {
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.STT)
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.STT).build())
                 .stt(new ScriptedStt(clock))
                 .tts(immediateTts())
                 .clock(clock)
@@ -166,7 +167,7 @@ class CoreRuntimeRegressionTest {
             return AsyncStream.of(List.of("Welcome back"));
         });
         AgentSession session = session(SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL)
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
                 .llm(llm)
                 .tts(immediateTts())
                 .clock(clock)

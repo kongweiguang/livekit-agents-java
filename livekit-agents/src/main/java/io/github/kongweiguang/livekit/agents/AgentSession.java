@@ -24,6 +24,7 @@ import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechScheduler;
 import io.github.kongweiguang.livekit.agents.internal.turn.SessionReplyScheduler;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
+import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Vad;
@@ -76,7 +77,7 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /** Internal deterministic-test seam; the timer type never enters the public API. */
-    public AgentSession(SessionOptions options, TimerScheduler timers) {
+    AgentSession(SessionOptions options, TimerScheduler timers) {
         this.options = Objects.requireNonNull(options, "options");
         if (options.turnHandling().turnMode() == TurnMode.EOT
                 && options.turnHandling().turnDetector().isEmpty()) {
@@ -455,8 +456,9 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /** Delegates automatic reply acceptance after the engine switch and runtime are initialized. */
-    private void scheduleAutomaticReply(CommittedTurn turn) {
-        replies.scheduleAutomatic(turn);
+    private void scheduleAutomaticReply(
+            CommittedTurn turn, AsyncStream<LlmChunk> speculativeLlmStream) {
+        replies.scheduleAutomatic(turn, speculativeLlmStream);
     }
 
     /** Finds the most recent committed user message without modifying the immutable snapshot. */
@@ -564,7 +566,10 @@ public final class AgentSession implements AutoCloseable {
         return result;
     }
 
-    /** Runs the serialized commit phase: fence, barrier drain, onExit, engine/state swap. */
+    /**
+     * Runs the serialized commit phase: fence, barrier drain, fresh post-interrupt baseline (B24),
+     * onExit, and engine/state swap.
+     */
     private HandoffResult runHandoffCommit(Agent nextAgent) {
         HandoffStart start = Exceptions.join(loop.submit(() -> beginHandoff(nextAgent)));
         try {
@@ -573,26 +578,30 @@ public final class AgentSession implements AutoCloseable {
             rollbackBeforeSwap(start);
             throw Exceptions.propagate(failure);
         }
+        // B24: Capture the rollback baseline after active speech interruption commits its played
+        // prefix and transitions away from stale SPEAKING/THINKING state.
+        HandoffSnapshot baseline = Exceptions.join(loop.submit(runtimeState::snapshotForHandoff));
+        HandoffStart baselinedStart = new HandoffStart(baseline, start.interruption());
         try {
-            Agent previous = start.snapshot().agent();
+            Agent previous = baseline.agent();
             Exceptions.join(hookExecutor.invokeOrFail(
                     previous,
-                    start.snapshot().chatContext(),
+                    baseline.chatContext(),
                     previous.onExit().orElse(null),
                     "onExit"));
         } catch (Throwable failure) {
-            rollbackBeforeSwap(start);
+            rollbackBeforeSwap(baselinedStart);
             throw Exceptions.propagate(failure);
         }
         try {
             HandoffCommit committed = Exceptions.join(
-                    loop.submit(() -> commitHandoffSwap(nextAgent, start)));
+                    loop.submit(() -> commitHandoffSwap(nextAgent, baselinedStart)));
             return new HandoffResult(
-                    start.snapshot(),
+                    baseline,
                     committed.chatContext(),
                     committed.activityGeneration());
         } catch (Throwable failure) {
-            rollbackFailedSwap(start, nextAgent);
+            rollbackFailedSwap(baselinedStart, nextAgent);
             throw Exceptions.propagate(failure);
         }
     }
@@ -643,18 +652,19 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
-    /** Restores the pre-swap snapshot and engine binding when the swap itself fails. */
+    /** Restores the post-interrupt baseline under a new monotonic generation when swap fails (B25). */
     private void rollbackFailedSwap(HandoffStart start, Agent nextAgent) {
         try {
             Exceptions.join(loop.submit(() -> {
                 HandoffSnapshot snapshot = start.snapshot();
                 if (runtimeState.matchesHandoff(nextAgent, snapshot.activityGeneration() + 1)) {
                     runtimeState.restoreHandoffSnapshot(snapshot);
-                }
-                try {
-                    engine.onAgentChanged(snapshot.agent(), snapshot.activityGeneration());
-                } catch (Throwable ignored) {
-                    // The engine's own transactional rollback keeps the previous provider binding.
+                    long restoredGeneration = runtimeState.activityGeneration();
+                    try {
+                        engine.onAgentChanged(snapshot.agent(), restoredGeneration);
+                    } catch (Throwable ignored) {
+                        // The engine's own transactional rollback keeps the previous provider binding.
+                    }
                 }
                 runtimeState.abortHandoff();
                 engine.onHandoffAborted();
@@ -667,8 +677,8 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /**
-     * Rolls back a committed handoff when onEnter fails, but only while no newer handoff owns the
-     * session; a nested successful handoff must not be clobbered by the outer hook's failure.
+     * Rolls back a committed handoff when onEnter fails using a newly incremented monotonic
+     * activity generation (B25), only while no newer handoff owns the session.
      */
     private void rollbackAfterEnterFailure(HandoffResult handoff, Agent nextAgent) {
         try {
@@ -689,10 +699,9 @@ public final class AgentSession implements AutoCloseable {
             Exceptions.join(loop.submit(() -> {
                 if (runtimeState.matchesHandoff(nextAgent, handoff.generation())) {
                     runtimeState.restoreHandoffSnapshot(handoff.snapshot());
+                    long restoredGeneration = runtimeState.activityGeneration();
                     try {
-                        engine.onAgentChanged(
-                                handoff.snapshot().agent(),
-                                handoff.snapshot().activityGeneration());
+                        engine.onAgentChanged(handoff.snapshot().agent(), restoredGeneration);
                     } catch (Throwable ignored) {
                         // Keep the previous binding supplied by the engine's transaction.
                     }

@@ -18,8 +18,9 @@ model, tools, memory, and ReAct loop, and plug into the voice runtime through a 
 bridge: `Llm.of(...)`, `AsyncStream.channel(...)`, and streaming `session.say(AsyncStream<String>)`.
 
 The `livekit-agents` core has **zero third-party runtime dependencies beyond `livekit-rtc` and
-`slf4j-api`**. Optional companion modules add a bundled Silero VAD v5 ONNX model and a Qwen2 ONNX
-end-of-turn detector when you want them.
+`slf4j-api`**. Optional companion modules add a bundled **Silero VAD v5** ONNX model and a local
+streaming audio end-of-turn detector backed by **Smart Turn v3** (`smart-turn-v3.2-cpu.onnx`,
+8.7 MB, `BSD-2-Clause`).
 
 [Quick Start](#quick-start) · [Modules](#modules) · [Examples](#examples) · [SPI Recipes](#spi-integration-recipes) · [Wire Compatibility](#livekit-frontend-wire-compatibility) · [Runtime Invariants](#runtime--concurrency-invariants) · [Building & Testing](#building--testing) · [CI & Release](#continuous-integration--release)
 
@@ -29,9 +30,9 @@ end-of-turn detector when you want them.
 
 | Option | Best for |
 | --- | --- |
-| `livekit-rtc` alone | Realtime media, data streams and RPC building blocks without an agent runtime |
+| `livekit-rtc` alone | Realtime media, data streams, and RPC building blocks without an agent runtime |
 | Python / Node agents | Multi-runtime shops with a Python or Node backend process |
-| **`livekit-agents-java`** | **Single-JVM Java services that need a streaming, interruptible voice pipeline directly over a `livekit-rtc` Room, with an external Java Agent framework owning the intelligence** |
+| **`livekit-agents-java`** | **Single-JVM Java services needing a low-latency, interruptible voice pipeline directly over a `livekit-rtc` Room, with external Java Agent frameworks owning intelligence and tools** |
 
 ## Architecture
 
@@ -39,63 +40,82 @@ end-of-turn detector when you want them.
 flowchart TB
     subgraph External["External Agent Framework (AgentScope Java / Spring AI / LangChain4j)"]
         AgentLogic["Tools · Memory · ReAct loop"]
-        Bridge["1-lambda streaming bridge (Llm.of + AsyncStream.channel)"]
+        Bridge["Plain Llm bridge (no SpeculativeLlm -> zero speculative side effects)"]
     end
 
-    subgraph Voice["Realtime Voice Runtime (livekit-agents)"]
-        Session["AgentSession + SessionLoop (lifecycle, events, history)"]
-        Turn["TurnController (VAD/STT/EOU endpointing + barge-in)"]
-        Pipeline["PipelineEngine (STT -> bridge LLM -> sentence TTS)"]
-        Speech["SpeechScheduler + ParticipantAudioOutput FIFO actor"]
-        Sync["TranscriptSynchronizer (played prefix = captions = history)"]
-    end
-
-    subgraph Providers["Provider SPIs"]
-        Vad["VAD (SileroVad / custom)"]
-        Stt["STT"]
-        Tts["TTS"]
-        Eou["TurnDetector (Heuristic / OnnxTurnDetector)"]
-    end
-
-    subgraph Transport["Transport (Direct Room mode)"]
-        RoomIO["RoomIO (participant binding, resampling, lk.agent.state / lk.transcription / lk.chat)"]
+    subgraph Input["1. Unified Input & Audio Foundation"]
         RTC["livekit-rtc (Room, AudioStream, AudioSource, TextStream)"]
+        RoomIO["RoomIO (trackEpoch, ordered chat, lk.agent.state / lk.transcription / lk.chat)"]
+        Ring["AudioFormatNormalizer + AudioTimeline + bounded PcmRingBuffer"]
     end
 
+    subgraph Detect["2. Shared Detection Layer (200 ms silence speculative EOT)"]
+        Vad["Shared Silero VAD v5 (250 ms default silence, sampleIndex + rawAccumulatedSilence)"]
+        Stt["Streaming STT / Batch STT (exact AudioSegment slicing)"]
+        Eot["Smart Turn v3 audio EOT (8.7 MB ONNX, 16 kHz / 8 s Whisper Log-Mel)"]
+    end
+
+    subgraph Control["3. Serial Control Plane (SessionLoop)"]
+        Turn["TurnController (IDLE/SPEAKING/PAUSING/ENDPOINTING/COMMITTING + revision triad)"]
+        Ep["Dynamic EMA Endpointing (anchored at last speech end)"]
+        Int["InterruptionPolicy (resumeFalseInterruption + Backchannel suppression)"]
+    end
+
+    subgraph Output["4. Playback Consistency & Side-Effect Isolation"]
+        Spec["SpeculativeLlm (opt-in, zero side effects)"]
+        Sched["SpeechScheduler + ReplayableAudioBuffer + PlaybackSegment"]
+        Out["ParticipantAudioOutput FIFO actor (playhead decoupled from lk.transcription)"]
+    end
+
+    RTC <--> RoomIO
+    RoomIO --> Ring
+    Ring --> Vad
+    Ring --> Stt
+    Ring --> Eot
+    Vad -->|AudioSegment| Stt
+    Vad --> Turn
+    Stt --> Turn
+    Eot --> Turn
+    Turn --> Ep
+    Turn --> Int
+    Ep --> Spec
     AgentLogic --> Bridge
-    Bridge --> Pipeline
-    Providers --> Pipeline
-    Session <--> Turn
-    Session <--> Speech
-    Pipeline --> Speech
-    Speech --> Sync
-    Sync --> RoomIO
-    RoomIO <--> RTC
+    Bridge --> Sched
+    Spec --> Sched
+    Int --> Sched
+    Sched --> Out
+    Out --> RoomIO
 ```
 
-- **`SessionLoop`** — one serial control plane per session owns agent/user state, `ChatContext`,
-  active `SpeechHandle`, and generation counters. External provider I/O and user hooks never run on
-  this loop.
-- **`PipelineEngine`** — one unified engine runs streaming LLM and sentence-level TTS workers on
-  virtual threads with bounded channels; results return to the loop padded by activity/turn/speech
-  generation fences.
-- **`ParticipantAudioOutput`** — a single-threaded FIFO actor owns native audio submission, playhead
-  reporting, clear barriers, and playout waits so concurrent speech cannot reorder or race output.
-- **`RoomIO`** — binds a remote participant, pumps audio input, publishes the `roomio_audio` track,
-  and synchronizes LiveKit frontend wire attributes/streams.
-- **Public API** lives under `io.github.kongweiguang.livekit.agents` (`model`, `voice`, `chat`,
-  `roomio`). Only `AudioFrame` crosses the model SPI boundary from `livekit-rtc`; implementation
-  details live under `.internal.*`. Core deliberately has **no built-in tool-calling engine and no
-  Jackson dependency** — tools, memory, and the ReAct loop belong to the external Agent framework.
+### v2 Highlights
+
+- **Streaming audio EOT with 200 ms preemptive trigger** — when `rawAccumulatedSilence` reaches
+  `200 ms`, `TurnController` launches `TurnDetector.Stream.predict()` directly from audio without
+  waiting for STT final transcripts. If the user resumes speaking, `speechRevision` increments and
+  the in-flight prediction is cancelled immediately.
+- **Zero double-waiting** — `AudioTimeline` anchors endpointing deadlines to the exact last speech
+  sample emitted by VAD instead of wall-clock arrival time. Silero VAD defaults to `250 ms`
+  `minSilenceDuration`, and optional `EndpointingOptions.dynamic(minDelay, maxDelay)` adapts delay
+  with a bounded EMA clamped to `[minDelay, maxDelay]`.
+- **False-interruption pause & resume** — with `resumeFalseInterruption(true)`, ambiguous overlap
+  pauses playout and retains unplayed PCM in `ReplayableAudioBuffer`. If silence returns before
+  `falseInterruptionTimeout` (default `2 s`) or a backchannel is detected, audio and captions resume
+  from the exact paused sample with zero duplication.
+- **Side-effect-isolated speculative generation** — `preemptiveGeneration(true)` runs **only** for
+  providers implementing `SpeculativeLlm`. External Agent bridges return plain `Llm` so tools,
+  memory, and state mutations never execute before a user turn is formally committed.
+- **Unified `TurnHandlingOptions`** — `SessionOptions` and `Agent` expose one authoritative entry
+  point `.turnHandling(...)` covering `TurnMode` (`AUTO`, `VAD`, `STT`, `EOT`, `MANUAL`),
+  `TurnDetector`, `EndpointingOptions`, `InterruptionOptions`, and speculative generation.
 
 ## Modules
 
 | Module | Maven coordinate | Purpose |
 | --- | --- | --- |
-| `livekit-agents` | `io.github.kongweiguang:livekit-agents:0.1.0` | Core realtime voice runtime. Runtime deps: `livekit-rtc` + `slf4j-api` only. |
-| `livekit-agents-vad-silero` | `io.github.kongweiguang:livekit-agents-vad-silero:0.1.0` | Optional Silero VAD v5 ONNX plugin; bundles the 2.3 MB MIT `silero_vad.onnx` model and uses ONNX Runtime. |
-| `livekit-agents-eou-onnx` | `io.github.kongweiguang:livekit-agents-eou-onnx:0.1.0` | Optional Qwen2 ONNX `OnnxTurnDetector` plus OkHttp `TurnDetectorModelDownloader` with HuggingFace mirror support. |
-| `livekit-agents-examples` | local sample module (not published) | Runnable `EchoVoiceAgentDemo`, `AgentScopeBridgeExample`, `CustomHttpAgentExample`, `EnergyVad`, and `DevAccessToken`. Uses OkHttp, Jackson, Silero VAD, and ONNX EOU. |
+| `livekit-agents` | `io.github.kongweiguang:livekit-agents:0.1.0` | Core realtime voice runtime: unified audio timeline, explicit turn state machine, playback consistency, and vendor-neutral SPIs. Runtime deps: `livekit-rtc` + `slf4j-api` only. |
+| `livekit-agents-vad-silero` | `io.github.kongweiguang:livekit-agents-vad-silero:0.1.0` | Optional Silero VAD v5 ONNX plugin; bundles the 2.3 MB MIT `silero_vad.onnx`, defaults to `250 ms` `minSilenceDuration`, exposes full `VadEvent` timing fields, and removes the redundant 60 s internal buffer copy. |
+| `livekit-agents-eot-smart-turn` | `io.github.kongweiguang:livekit-agents-eot-smart-turn:0.1.0` | Optional local streaming audio EOT plugin backed by `pipecat-ai/smart-turn-v3` (`smart-turn-v3.2-cpu.onnx`, 8.7 MB, `BSD-2-Clause`, 23 languages). Includes concurrency-safe `SmartTurnModelDownloader` with SHA-256 verification. |
+| `livekit-agents-examples` | local sample module (not published) | Runnable `EchoVoiceAgentDemo`, `AgentScopeBridgeExample`, `CustomHttpAgentExample`, `EnergyVad`, and `DevAccessToken`. Uses OkHttp, Jackson, Silero VAD, and Smart Turn v3. |
 
 ## Installation
 
@@ -108,17 +128,17 @@ flowchart TB
   <version>0.1.0</version>
 </dependency>
 
-<!-- Optional: bundled Silero VAD v5 ONNX model. -->
+<!-- Optional: bundled Silero VAD v5 ONNX model (250 ms default silence). -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>livekit-agents-vad-silero</artifactId>
   <version>0.1.0</version>
 </dependency>
 
-<!-- Optional: Qwen2 ONNX turn detector + OkHttp model downloader. -->
+<!-- Optional: local streaming audio EOT (Smart Turn v3.2 CPU ONNX, BSD-2-Clause). -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
-  <artifactId>livekit-agents-eou-onnx</artifactId>
+  <artifactId>livekit-agents-eot-smart-turn</artifactId>
   <version>0.1.0</version>
 </dependency>
 
@@ -139,7 +159,7 @@ dependencies {
     implementation("io.github.kongweiguang:livekit-agents:0.1.0")
     // Optional provider modules:
     // implementation("io.github.kongweiguang:livekit-agents-vad-silero:0.1.0")
-    // implementation("io.github.kongweiguang:livekit-agents-eou-onnx:0.1.0")
+    // implementation("io.github.kongweiguang:livekit-agents-eot-smart-turn:0.1.0")
     runtimeOnly("io.github.kongweiguang:livekit-rtc-natives:0.1.2:windows-x86_64")
 }
 ```
@@ -151,7 +171,7 @@ dependencies {
     implementation 'io.github.kongweiguang:livekit-agents:0.1.0'
     // Optional provider modules:
     // implementation 'io.github.kongweiguang:livekit-agents-vad-silero:0.1.0'
-    // implementation 'io.github.kongweiguang:livekit-agents-eou-onnx:0.1.0'
+    // implementation 'io.github.kongweiguang:livekit-agents-eot-smart-turn:0.1.0'
     runtimeOnly 'io.github.kongweiguang:livekit-rtc-natives:0.1.2:windows-x86_64'
 }
 ```
@@ -164,32 +184,35 @@ Native classifiers match `livekit-rtc`: `windows-x86_64`, `linux-x86_64`, `linux
 
 - **JDK 21+** — compiled with `--release 21`; **no `--enable-preview`** flags are required.
 - **Core runtime dependencies** — only `livekit-rtc` 0.1.2 and `slf4j-api` 2.0.16. Add your own
-  SLF4J binding (for example `logback-classic`). The optional Silero/EOU modules bring ONNX
-  Runtime, OkHttp, and Jackson only when you add them.
+  SLF4J binding (for example `logback-classic`). The optional Silero and Smart Turn modules bring
+  ONNX Runtime (and OkHttp in the downloader) only when you add them.
 - **An LLM bridge plus STT and TTS providers** per session — use your own SPI implementations, the
   batch HTTP adapters below, or the deterministic demo providers in `livekit-agents-examples`.
 
 ## Quick Start
 
-### 1. Bridge AgentScope Java with Silero VAD
+### 1. Bridge AgentScope Java with unified `TurnHandlingOptions`
 
-The external framework owns tools, memory, and the ReAct loop. The voice runtime only needs a
-stream of text deltas. This example combines that bridge with the bundled Silero VAD and the
-zero-dependency heuristic EOU detector:
+The external framework owns tools, memory, and the ReAct loop. Because it may trigger tool side
+effects, the bridge intentionally returns a plain `Llm` (not `SpeculativeLlm`) so it never runs on
+speculative pre-generation:
 
 ```java
 import io.github.kongweiguang.livekit.agents.Agent;
 import io.github.kongweiguang.livekit.agents.AgentSession;
 import io.github.kongweiguang.livekit.agents.SessionOptions;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
-import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Llm;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.vad.silero.SileroVad;
+import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
+import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
+import java.time.Duration;
 
-// Adapt this one call to AgentScope Java / Spring AI / LangChain4j.
+// Plain Llm (not SpeculativeLlm): external Agent frameworks may perform tool side effects.
 Llm agentBridge = Llm.of((chatContext, token) -> {
     AsyncStream.Channel<String> out = AsyncStream.channel(32);
     var registration = token.onCancel(out::close);
@@ -213,14 +236,24 @@ Llm agentBridge = Llm.of((chatContext, token) -> {
     return out;
 });
 
-try (SileroVad vad = SileroVad.load()) {
+try (SileroVad vad = SileroVad.load()) { // 250 ms default minSilenceDuration
     SessionOptions options = SessionOptions.builder()
-            .turnMode(TurnMode.EOU)
             .vad(vad)
-            .stt(Stt.adaptWithVad(myBatchStt, vad))
+            .stt(Stt.adaptWithVad(myBatchStt, vad)) // shared VAD pass inside InputPump
             .llm(agentBridge)
             .tts(Tts.adaptWithTokenizer(myBatchTts))
-            .turnDetector(new HeuristicTurnDetector())
+            .turnHandling(TurnHandlingOptions.builder()
+                    .turnMode(TurnMode.AUTO) // uses EOT when turnDetector != null, else VAD
+                    .endpointing(EndpointingOptions.dynamic(
+                            Duration.ofMillis(300), Duration.ofMillis(2500)))
+                    .interruption(InterruptionOptions.builder()
+                            .enabled(true)
+                            .minDuration(Duration.ofMillis(500))
+                            .resumeFalseInterruption(true)
+                            .falseInterruptionTimeout(Duration.ofSeconds(2))
+                            .backchannelBoundary(Duration.ofSeconds(1), Duration.ofSeconds(1))
+                            .build())
+                    .build())
             .build();
 
     Agent agent = Agent.builder()
@@ -240,17 +273,15 @@ Proactive announcements and tool progress can also stream directly into TTS, and
 control voice in-JVM (`controls` is the attached `AgentScopeBridgeExample.VoiceControls`):
 
 ```java
-// Stream announcement/tool-progress tokens without buffering a full response.
 AsyncStream.Channel<String> progress = AsyncStream.channel(8);
 session.say(progress);
 progress.trySend("Checking order 42. ");
 progress.complete();
 
-// AgentScopeBridgeExample.VoiceControls exposes the same operations to external tools:
-controls.say("Order 42 shipped.");   // session.say(...)
+controls.say("Order 42 shipped.");
 controls.say(AgentScopeBridgeExample.streamTokens(List.of("Tool ", "progress.")));
-controls.interrupt();                // session.interrupt()
-controls.close();                    // session.close()
+controls.interrupt();
+controls.close();
 ```
 
 > **Close & ownership:** `AgentSession.close()` is idempotent and bounds owned-task drainage with
@@ -259,61 +290,76 @@ controls.close();                    // session.close()
 > are owned and closed by a successfully started session. For clean process shutdown, close the
 > session, disconnect/close the `Room`, then call `LiveKitRtc.shutdown()` once at application exit.
 
-### 2. Add Qwen2 ONNX end-of-turn detection (EOU)
+### 2. Add local audio EOT with Smart Turn v3 (`SmartTurnDetector`)
 
-`TurnMode.EOU` requires a `TurnDetector`. Keep the zero-dependency `HeuristicTurnDetector` from the
-previous step, or swap in the on-device Qwen2 model. Create and start the session inside either
-try-with-resources block so the detector stays open until the session closes:
+`SmartTurnDetector` runs `pipecat-ai/smart-turn-v3` (`smart-turn-v3.2-cpu.onnx`, **8.7 MB**,
+**BSD-2-Clause**, 23 languages) directly on 16 kHz mono audio (8 s Whisper Log-Mel window). One
+detector instance shares a single thread-safe ONNX session across concurrent sessions, while each
+stream owns an isolated ring buffer and cancellation state.
 
 ```java
 import io.github.kongweiguang.livekit.agents.AgentSession;
 import io.github.kongweiguang.livekit.agents.SessionOptions;
-import io.github.kongweiguang.livekit.agents.eou.onnx.ModelType;
-import io.github.kongweiguang.livekit.agents.eou.onnx.OnnxTurnDetector;
-import io.github.kongweiguang.livekit.agents.eou.onnx.TurnDetectorModelDownloader;
+import io.github.kongweiguang.livekit.agents.eot.smartturn.SmartTurnDetector;
+import io.github.kongweiguang.livekit.agents.eot.smartturn.SmartTurnModelDownloader;
+import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
+import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import java.nio.file.Path;
+import java.time.Duration;
 
-// In a method that throws IOException.
-// Option A: model files already on disk (onnx/model_q8.onnx, tokenizer.json, languages.json).
-try (OnnxTurnDetector detector =
-        OnnxTurnDetector.fromDirectory(Path.of("models/turn-detector"));
+// Option A: load smart-turn-v3.2-cpu.onnx from a local directory.
+try (SmartTurnDetector detector = SmartTurnDetector.fromDirectory(Path.of("models/smart-turn"));
      AgentSession session = new AgentSession(SessionOptions.builder()
-            .turnMode(TurnMode.EOU)
-            .turnDetector(detector)
-            // .vad(...), .stt(...), .llm(...), .tts(...)
-            .build())) {
+             // .vad(SileroVad.load()), .stt(...), .llm(...), .tts(...)
+             .turnHandling(TurnHandlingOptions.builder()
+                     .turnMode(TurnMode.AUTO) // or TurnMode.EOT to require turnDetector
+                     .turnDetector(detector)
+                     .endpointing(EndpointingOptions.dynamic(
+                             Duration.ofMillis(300), Duration.ofMillis(2500)))
+                     .interruption(InterruptionOptions.builder()
+                             .enabled(true)
+                             .minDuration(Duration.ofMillis(500))
+                             .resumeFalseInterruption(true)
+                             .falseInterruptionTimeout(Duration.ofSeconds(2))
+                             .backchannelBoundary(Duration.ofSeconds(1), Duration.ofSeconds(1))
+                             .build())
+                     .preemptiveGeneration(true) // activates only for SpeculativeLlm
+                     .build())
+             .build())) {
     // session.start(agent, room).join();
 }
 
-// Option B: download once from HuggingFace (or a mirror) and load from the local cache.
-TurnDetectorModelDownloader downloader = TurnDetectorModelDownloader.builder()
+// Option B: load an explicit .onnx file path.
+try (SmartTurnDetector detector =
+        SmartTurnDetector.fromModelFile(Path.of("models/smart-turn/smart-turn-v3.2-cpu.onnx"))) {
+    // ...
+}
+
+// Option C: download once (with lock + atomic move + optional SHA-256 check) and load from cache.
+SmartTurnModelDownloader downloader = SmartTurnModelDownloader.builder()
         .baseUrl("https://hf-mirror.com") // omit for https://huggingface.co
+        // .expectedSha256("<64-hex-sha256>") // recommended for pinned deployments
         .build();
-Path cacheDir = TurnDetectorModelDownloader.defaultCacheDirectory(ModelType.MULTILINGUAL);
-try (OnnxTurnDetector detector = OnnxTurnDetector.downloadAndLoad(
-        ModelType.MULTILINGUAL, cacheDir, downloader);
-     AgentSession session = new AgentSession(SessionOptions.builder()
-            .turnMode(TurnMode.EOU)
-            .turnDetector(detector)
-            // .vad(...), .stt(...), .llm(...), .tts(...)
-            .build())) {
-    // session.start(agent, room).join();
+Path cacheDir = SmartTurnModelDownloader.defaultCacheDirectory();
+try (SmartTurnDetector detector = SmartTurnDetector.downloadAndLoad(cacheDir, downloader)) {
+    // ...
 }
 ```
 
-`ModelType.EN` (`v1.2.2-en`) and `ModelType.MULTILINGUAL` (`v0.4.1-intl`) pin the official LiveKit
-Turn Detector revisions. Downloads are atomic, skip existing files, honor cancellation, and can use
-any HuggingFace-compatible mirror through `TurnDetectorModelDownloader.builder().baseUrl(...)`.
+When `TurnMode.AUTO` is selected and no `TurnDetector` is supplied (for example when
+`SMART_TURN_MODEL_DIR` is unset), the runtime falls back cleanly to VAD turn detection.
+`TurnMode.EOT` validates at build time that a `TurnDetector` is present.
 
 ### 3. Run the examples
 
 | Class | Purpose |
 | --- | --- |
-| `EchoVoiceAgentDemo` | Zero-API-key full-duplex barge-in demo using `EnergyVad`, `Stt.adaptWithVad`, a streaming echo `Llm`, and tone-synthesizing `Tts.adaptWithTokenizer` |
-| `AgentScopeBridgeExample` | Clean external-Agent bridge: `Llm.of` + `AsyncStream.channel`, streaming `session.say(AsyncStream<String>)`, direct `VoiceControls`, `SileroVad.load()`, and `HeuristicTurnDetector` with a commented one-line `OnnxTurnDetector.fromDirectory(...)` swap |
-| `CustomHttpAgentExample` | Enterprise reference wiring OkHttp batch ASR/TTS and SSE LLM adapters, Jackson request/response JSON, `AsyncStream.channel` streaming, immediate `Call.cancel()` on barge-in, `SileroVad`, optional `OnnxTurnDetector` via `EOU_MODEL_DIR`, hooks, and Direct Room events |
-| `EnergyVad` | Lightweight pure-Java RMS energy VAD — **demo/testing only**; trailing quiet frames are excluded from `speechDuration` so they cannot trigger false barge-in |
+| `EchoVoiceAgentDemo` | Zero-API-key full-duplex barge-in demo using `EnergyVad`, `Stt.adaptWithVad`, a streaming echo `Llm`, tone-synthesizing `Tts.adaptWithTokenizer`, and `TurnHandlingOptions` with `resumeFalseInterruption(true)` |
+| `AgentScopeBridgeExample` | Clean external-Agent bridge: plain `Llm.of` (not `SpeculativeLlm`) + `AsyncStream.channel`, streaming `session.say(AsyncStream<String>)`, direct `VoiceControls`, `SileroVad.load()`, dynamic EMA endpointing, and optional `SmartTurnDetector` via `SMART_TURN_MODEL_DIR` |
+| `CustomHttpAgentExample` | Enterprise reference wiring OkHttp batch ASR/TTS and SSE LLM adapters, Jackson request/response JSON, immediate `Call.cancel()` on barge-in, `SileroVad.load()`, optional `SmartTurnDetector` via `SMART_TURN_MODEL_DIR`, dynamic EMA endpointing, false-interruption pause/resume, hooks, and Direct Room events |
+| `EnergyVad` | Lightweight pure-Java RMS energy VAD — **demo/testing only**; excludes trailing quiet frames from `speechDuration` |
 | `DevAccessToken` | Pure-JDK HS256 JWT generator for local `livekit-server --dev` (`devkey` / `secret`) |
 
 ```powershell
@@ -325,25 +371,21 @@ any HuggingFace-compatible mirror through `TurnDetectorModelDownloader.builder()
 # External Agent bridge example. LIVEKIT_URL is required; LIVEKIT_TOKEN is optional
 # for a local dev server (when omitted, a devkey/secret token is minted).
 $env:LIVEKIT_URL = "ws://localhost:7880"
-# $env:LIVEKIT_TOKEN = "..." # Uncomment for an existing deployment.
+# $env:SMART_TURN_MODEL_DIR = "C:\models\smart-turn" # Optional local Smart Turn v3 dir.
 .\mvnw.cmd -pl livekit-agents-examples exec:java `
   "-Dexec.mainClass=io.github.kongweiguang.livekit.agents.examples.AgentScopeBridgeExample"
 
-# OkHttp + Jackson custom HTTP provider example; uses the same URL and optional token.
+# OkHttp + Jackson custom HTTP provider example; uses the same URL and optional env vars.
 .\mvnw.cmd -pl livekit-agents-examples exec:java `
   "-Dexec.mainClass=io.github.kongweiguang.livekit.agents.examples.CustomHttpAgentExample"
 ```
 
 ```bash
-# All room examples require a reachable livekit-ffi native library
-# (-Dlivekit.ffi.path or LIVEKIT_LIB_PATH).
 # Echo demo against a local dev server
 ./mvnw -pl livekit-agents-examples exec:java -Dexec.args="--dev --room voice-demo"
 
-# The bridge and custom HTTP examples require LIVEKIT_URL. LIVEKIT_TOKEN is optional
-# for a local dev server (when omitted, a devkey/secret token is minted).
 export LIVEKIT_URL=ws://localhost:7880
-# export LIVEKIT_TOKEN=... # Uncomment for an existing deployment.
+# export SMART_TURN_MODEL_DIR=/path/to/smart-turn # Optional local Smart Turn v3 dir.
 
 # External Agent bridge example
 ./mvnw -pl livekit-agents-examples exec:java \
@@ -361,18 +403,12 @@ export LIVEKIT_URL=ws://localhost:7880
 | `--identity <id>` | Participant identity for `EchoVoiceAgentDemo` (default: `java-agent`) |
 | `--verbose` | Show diagnostic failures for `EchoVoiceAgentDemo` |
 | `LIVEKIT_URL` | WebSocket URL. Required by the bridge/custom HTTP examples; optional URL override for Echo `--dev`. |
-| `LIVEKIT_TOKEN` | Existing-deployment token. Required by Echo unless `--dev` is used; optional for bridge/custom HTTP examples, which mint a local dev token when it is absent. Real credentials take precedence over `--dev`. |
-| `LIVEKIT_ROOM` | Room used by the bridge/custom HTTP examples when minting a local dev token. When `LIVEKIT_TOKEN` is supplied, its room claim wins and this is only a display label. Echo uses `--room` instead. |
-| `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` / `LIVEKIT_IDENTITY` | Optional overrides for locally minted tokens in the bridge/custom HTTP examples (defaults `devkey` / `secret` / example identity) |
+| `LIVEKIT_TOKEN` | Existing-deployment token. Required by Echo unless `--dev` is used; optional for bridge/custom HTTP examples, which mint a local dev token when absent. |
+| `LIVEKIT_ROOM` | Room used by the bridge/custom HTTP examples when minting a local dev token (default room claim label only when `LIVEKIT_TOKEN` is supplied). |
+| `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` / `LIVEKIT_IDENTITY` | Optional overrides for locally minted tokens in the bridge/custom HTTP examples |
 | `ASR_ENDPOINT` / `LLM_ENDPOINT` / `TTS_ENDPOINT` | `CustomHttpAgentExample` HTTP provider endpoints |
 | `HTTP_AGENT_API_KEY` | Optional bearer token for `CustomHttpAgentExample` HTTP calls |
-| `EOU_MODEL_DIR` | Optional local Qwen2 ONNX model directory for `CustomHttpAgentExample`; unset selects `HeuristicTurnDetector` |
-
-`CustomHttpAgentExample` uses OkHttp for raw PCM16LE ASR, UTF-8 text TTS, and SSE LLM streaming.
-Cancellation cancels the active OkHttp `Call` immediately, the SSE reader feeds the public
-`AsyncStream.channel(...)`, and Jackson serializes request JSON so quotes and control characters
-are escaped correctly. Its SSE parser treats each `data:` payload as a text delta; adapt
-`decodeDelta` to your vendor envelope.
+| `SMART_TURN_MODEL_DIR` | Optional directory containing `smart-turn-v3.2-cpu.onnx` for `CustomHttpAgentExample` and `AgentScopeBridgeExample`; when unset, `TurnMode.AUTO` falls back cleanly to VAD mode |
 
 ## SPI Integration Recipes
 
@@ -384,123 +420,53 @@ WebSockets, and streams promptly.
 ### Streaming vs Batch ASR (`Stt`)
 
 - **Streaming**: implement `Stt.openStream(SttOptions, CancellationToken)` returning a
-  `Stt.SttStream` with `pushFrame`, `flush`, `endInput`, and `events()`. Emit
-  `SpeechEvent.startOfSpeech()`, `SpeechEvent.interim(...)`, `SpeechEvent.finalTranscript(...)`,
-  and `SpeechEvent.endOfSpeech()`.
-- **Batch HTTP**: implement the single-method `Stt.BatchStt` and wrap it with the VAD adapter:
+  `Stt.SttStream` with `pushFrame`, `flush`, `endInput`, and `events()`.
+- **Batch HTTP**: implement `Stt.BatchStt` and wrap it with `Stt.adaptWithVad(batchStt, vad)`:
 
 ```java
-import io.github.kongweiguang.livekit.agents.model.Stt;
-import java.util.concurrent.CompletableFuture;
-
 Stt stt = Stt.adaptWithVad(
-        (audio, options, token) -> {
-            // Replace with your HTTP ASR request; token.onCancel(...) aborts it on barge-in/close.
-            return CompletableFuture.completedFuture(new Stt.SpeechData("hello", 0.95));
-        },
+        (audio, options, token) -> CompletableFuture.completedFuture(
+                new Stt.SpeechData("hello", 0.95)),
         myVad);
 ```
 
-The adapter forwards frames to the VAD, emits speech boundaries, combines every frame captured for
-one detected utterance, transcribes that utterance as one batch call, and publishes the final
-transcript. Cancellation aborts the returned future and closes the owned VAD stream.
+Inside a session configured with the same VAD, `InputPump` runs **one shared VAD pass** and slices
+immutable `AudioSegment` windows directly from the bounded `PcmRingBuffer`, preventing duplicate
+VAD inference and cross-utterance audio bleeding.
 
 ### Streaming vs Batch TTS (`Tts`)
 
-- **Streaming**: implement `Tts.openStream(TtsOptions, CancellationToken)` returning a
-  `Tts.TtsStream` emitting `TimedText` and `SynthesizedAudio` events; declare `sampleRate()` and
-  `numChannels()` matching the PCM geometry.
-- **Batch HTTP**: implement `Tts.BatchTts` and wrap it with the built-in CJK/English
-  `SentenceTokenizer` adapter:
+- **Streaming**: implement `Tts.openStream(TtsOptions, CancellationToken)` emitting `TimedText` and
+  `SynthesizedAudio` events.
+- **Batch HTTP**: implement `Tts.BatchTts` and wrap it with `Tts.adaptWithTokenizer(batchTts)` for
+  built-in CJK/English sentence chunking.
 
-```java
-import io.github.kongweiguang.livekit.agents.model.Tts;
-import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
-import java.util.concurrent.CompletableFuture;
+### `Llm` vs `SpeculativeLlm` (Side-Effect Isolation)
 
-Tts tts = Tts.adaptWithTokenizer(new Tts.BatchTts() {
-    @Override
-    public CompletableFuture<AudioFrame> synthesize(
-            String text, Tts.TtsOptions options,
-            io.github.kongweiguang.livekit.agents.CancellationToken token) {
-        // Replace with your HTTP TTS request returning 24 kHz mono PCM16.
-        return CompletableFuture.completedFuture(
-                AudioFrame.fromPcm16(new short[480], 24_000, 1));
-    }
+- Implement plain `Llm` (or `Llm.of(...)`) for external Agent frameworks or any call that executes
+  tools, writes memory, or triggers side effects.
+- Implement `SpeculativeLlm` **only** for pure, cancellable, side-effect-free completions. When
+  `TurnHandlingOptions.preemptiveGeneration(true)` is enabled, only `SpeculativeLlm` providers run
+  preemptively before the user turn is formally committed; plain `Llm` providers wait until commit.
 
-    @Override
-    public int sampleRate() {
-        return 24_000;
-    }
+### Streaming Audio EOT (`TurnDetector`)
 
-    @Override
-    public int numChannels() {
-        return 1;
-    }
-});
-```
-
-### Streaming LLM Bridge (`Llm`)
-
-Implement `Llm.chat(LlmRequest, CancellationToken)` returning an `AsyncStream<LlmChunk>`, or adapt
-an external framework with `Llm.of(...)`. `LlmChunk` carries text deltas (`text()` /
-`deltaText()`) and optional `Usage`; tool calls, memory, and the ReAct loop stay in the external
-Agent framework.
-
-```java
-Llm llm = Llm.of((chatContext, cancellationToken) -> {
-    AsyncStream.Channel<String> out = AsyncStream.channel(32);
-    // Push tokens from your framework callback/thread, then out.complete() or out.fail(...).
-    return out;
-});
-```
-
-The runtime consumes the stream with backpressure and closes it on barge-in or session close.
-`AgentSession.say(AsyncStream<String>)` accepts the same kind of stream for proactive speech that
-does not come from a user turn.
-
-### EOU Turn Detector (`TurnDetector`)
-
-`TurnMode.EOU` asks a `TurnDetector` for the probability that the current transcript is a complete
-turn. It runs off-loop bounded by `EndpointingOptions.maxDelay()`, with automatic fixed-delay
-fallback on timeout, invalid values, exceptions, or unsupported languages:
-
-```java
-import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
-import io.github.kongweiguang.livekit.agents.model.TurnDetector;
-
-TurnDetector heuristic = new HeuristicTurnDetector();
-// Or: TurnDetector detector = OnnxTurnDetector.fromDirectory(Path.of("models/turn-detector"));
-
-SessionOptions eouOptions = SessionOptions.builder()
-        .turnMode(io.github.kongweiguang.livekit.agents.voice.TurnMode.EOU)
-        .turnDetector(heuristic)
-        // Also configure vad, stt, llm, and tts on the session or agent.
-        .build();
-```
+`TurnDetector` is a single streaming-audio SPI shared across sessions. Each session opens an
+isolated `TurnDetector.Stream` that ingests 16 kHz PCM via `pushAudio(AudioFrame)`, tracks turn
+boundaries (`onUserSpeechStart` / `onUserSpeechEnd`), runs cancellable predictions via
+`predict(PredictionRequest, CancellationToken)` once silence reaches `eotMinSilenceDuration`
+(default `200 ms`), and cancels stale predictions via `cancelPrediction(requestId)` on speech
+resumption. `PredictionRequest` and `Prediction` reserve optional `ChatContext` and
+`OptionalDouble backchannelProbability` fields for future multimodal or cloud implementations.
 
 ### VAD (`Vad`)
 
-Implement `Vad.openStream(CancellationToken)` returning a `Vad.VadStream`. Emit events in frame
-order: `START_OF_SPEECH`, optional `INFERENCE_DONE` progress updates, and `END_OF_SPEECH` with the
-accumulated utterance frames already delivered to `pushFrame`. For production rooms use
-`SileroVad.load()` from `livekit-agents-vad-silero` (bundled MIT ONNX model) or another
-noise-robust plugin; `EnergyVad` in the examples module is demo/testing only.
-
-## External Agent Bridges
-
-The runtime intentionally does not prescribe an Agent framework. A typical split is:
-
-```text
-External framework: model choice, tools, memory, ReAct loop, business policy
-livekit-agents-java: RoomIO -> VAD -> STT -> EOU/barge-in -> streaming text bridge -> TTS
-                     -> synchronized transcript and LiveKit frontend wire state
-```
-
-Use `AgentScopeBridgeExample.bridge(ExternalAgent)` or the inline `Llm.of(...)` pattern above.
-External tools can receive `AgentScopeBridgeExample.VoiceControls` to call `session.say(...)`,
-`session.say(AsyncStream<String>)`, `session.interrupt()`, or `session.close()` directly in the
-same JVM. Non-tool-driven agent swaps remain available through `AgentSession.updateAgent(...)`.
+`VadStream` emits sample-indexed `VadEvent` records carrying `sampleIndex`, `timestamp`,
+`probability`, `speaking`, `speechDuration`, `silenceDuration`, `rawAccumulatedSpeech`,
+`rawAccumulatedSilence`, and `inferenceDuration`. `Vad.Capabilities(streaming,
+inferenceDoneEvents, rawSilenceTracking)` explicitly advertises raw silence tracking so the runtime
+never confuses unsupported fields with `0 ms` silence. For production rooms use `SileroVad.load()`
+(default `250 ms` `minSilenceDuration`).
 
 ## LiveKit Frontend Wire Compatibility
 
@@ -509,53 +475,39 @@ transcription UI, and text chat):
 
 | Surface | Wire contract | Runtime behavior |
 | --- | --- | --- |
-| **Agent state** | `lk.agent.state` participant attribute | `AgentState` maps to `initializing`, `listening` (`IDLE`/`LISTENING`), `thinking`, and `speaking`; `CLOSED` stops updates. Writes are serialized; state updates require a connected room. |
-| **Live transcription** | Text stream topic `lk.transcription` with `lk.segment_id`, `lk.transcription_final`, and `lk.transcribed_track_id` attributes | Assistant deltas stream through `TextStreamWriter` and close with final trailer attributes; user transcription uses whole-text snapshots. Segments rotate at committed user boundaries and track changes; barge-in truncation uses the same played prefix for captions and `ChatContext`. |
-| **Chat text input** | Text stream topic `lk.chat` | Incoming text from the linked/configured participant identity is read and passed to `session.generateReply(text)`. Disable with `RoomOptions.builder().textInputEnabled(false)`. |
-| **Agent audio track** | Local audio track named `roomio_audio` | Published at `RoomOptions.outputSampleRate` / `outputChannels` (default 48 kHz mono); input defaults to 48 kHz mono with 20 ms framing and optional resampling/APM noise cancellation. |
-
-`RoomOptions` also supports explicit `participantIdentity`, `participantKinds` filtering,
-`transcriptionEnabled`, `syncTranscription`, and `closeOnDisconnect(false)`.
+| **Agent state** | `lk.agent.state` participant attribute | `AgentState` maps to `initializing`, `listening` (`IDLE`/`LISTENING`), `thinking`, and `speaking`; `CLOSED` stops updates. |
+| **Live transcription** | Text stream topic `lk.transcription` with `lk.segment_id`, `lk.transcription_final`, and `lk.transcribed_track_id` | Assistant deltas stream and close with final trailer attributes; playback playhead ledger is always enabled independently of `syncTranscription` so barge-in truncation stays accurate even when captions are disabled. |
+| **Chat text input** | Text stream topic `lk.chat` | Incoming messages are sequence-ordered per participant with `participantEpoch` verification and passed to `session.generateReply(text)`. Disable with `RoomOptions.builder().textInputEnabled(false)`. |
+| **Agent audio track** | Local audio track named `roomio_audio` | Published at `RoomOptions.outputSampleRate` / `outputChannels` (default 48 kHz mono); input tracks carry `trackEpoch` fencing across hot swaps. |
 
 ## Runtime & Concurrency Invariants
 
-- **Single-JVM virtual threads** — all pipeline I/O and provider streams run on owned JDK 21
-  virtual threads managed by `TaskGroup`; no `--enable-preview` APIs are used.
-- **Serial control plane** — `SessionLoop` owns authoritative agent/user state, `ChatContext`,
-  active `SpeechHandle`, and generation counters. Async results validate activity, turn, and speech
-  generations before mutating state; cancellation reduces waste, generation fencing guarantees
-  correctness.
-- **Unified pipeline** — one `PipelineEngine` coordinates streaming LLM/bridge output, sentence TTS,
-  and turn/input lifecycle instead of parallel engine implementations.
-- **Single-threaded FIFO audio actor** — `ParticipantAudioOutput` serializes native submissions,
-  clear barriers, playhead reporting, and playout waits on one owner thread.
-- **Output barrier** — interruption snapshots the played sample cursor **before** `clearQueue()`,
-  waits a bounded time for in-flight native submissions to settle, performs a confirming secondary
-  clear, then releases new speech. Transcript and history truncation use that exact same playhead
-  cursor.
-- **EOS draining** — `AudioStream.isEnded()` signals terminal state, not queue drainage. Consumers
-  always `pollFrame`/`poll` first and only stop when the queue is empty **and** `isEnded()` is true.
-- **Bounded channels & explicit cancellation** — internal channels and the public
-  `AsyncStream.channel(int)` are bounded and wake blocked producers/consumers on
-  complete/fail/abort. SPI work receives `CancellationToken` with `onCancel(Runnable)` hooks rather
-  than relying on thread interruption.
-- **No virtual-thread monitor pinning** — internal lock/conditions use `ReentrantLock`
-  (`synchronized` monitor paths were removed from the main runtime); native `AudioSource` calls are
-  isolated on the FIFO owner thread. `JfrVirtualThreadPinningTest` records `jdk.VirtualThreadPinned`
-  at a 1 ms threshold under 16 concurrent full-cycle sessions and asserts zero events originate
-  from `io.github.kongweiguang.livekit.agents.*`.
-- **Close guarantees** — `AgentSession.close()`, `SpeechHandle.interrupt()`, and
-  `AgentSession.interrupt()` are idempotent. Every accepted `SpeechHandle` reaches exactly one
-  terminal state; a 16-session concurrent soak test verifies history/event isolation, barge-in, and
-  clean `CLOSED` teardown.
+- **Single-JVM virtual threads** — pipeline I/O and provider streams run on owned JDK 21 virtual
+  threads managed by `TaskGroup`; no `--enable-preview` flags are required.
+- **Serial control plane (`SessionLoop`)** — owns authoritative state, `ChatContext`, active
+  `SpeechHandle`, and monotonically advancing lifecycle generations (never rolled back on handoff
+  failure).
+- **Explicit turn state machine** — `IDLE -> SPEAKING -> PAUSING -> ENDPOINTING -> COMMITTING -> IDLE`
+  with `(turnId, speechRevision, transcriptRevision)` fencing guarantees each `turnId` commits at
+  most once regardless of VAD/STT/EOT callback order.
+- **Per-run playback cursors** — `ParticipantAudioOutput` tracks a global monotonic sample cursor
+  while each `SpeechRun` uses an isolated `PlaybackSegment(startSample)` so playhead values never
+  leak across replies.
+- **Three-stage speech finalization** — `SpeechScheduler` releases a run only after provider work,
+  output barrier, and `ChatContext` commit all complete; subtitle I/O failures never swallow
+  committed conversation history.
+- **Recoverable native output** — control commands (`clear`/`abort`/`close`) bypass subscriber
+  blocking, and native `captureFrame` timeouts trigger output recovery instead of wedging the
+  session.
+- **No virtual-thread monitor pinning** — internal locks use `ReentrantLock` rather than
+  `synchronized`, verified by `JfrVirtualThreadPinningTest` under concurrent full-cycle sessions.
 - **Deterministic offline testing** — unit tests use `FakeClock`, scripted providers, and explicit
-  barriers; there is no `Thread.sleep` in unit tests.
+  barriers rather than timing-dependent sleeps.
 
 ## Building & Testing
 
-JDK 21 and the Maven Wrapper are sufficient for unit tests; no LiveKit server or native FFI
-library is required. Maven must be able to resolve `livekit-rtc` 0.1.2 and the other declared
-dependencies:
+JDK 21 and the Maven Wrapper are sufficient for offline verification; no LiveKit server or native
+FFI library is required:
 
 ```powershell
 .\mvnw.cmd clean verify
@@ -565,21 +517,15 @@ dependencies:
 ./mvnw clean verify
 ```
 
-Offline `verify` runs the full unit-test suite across all four modules (including
-`JfrVirtualThreadPinningTest`, `MultiSessionSoakTest`, `PublicApiContainmentTest`, real ONNX
-Runtime inference with the bundled `silero_vad.onnx`, EOU plugin tests, and the examples tests)
-and builds main, sources, and Javadoc JARs. Failsafe ITs (`RoomIoIT`, `VoicePipelineIT`) skip
-cleanly when `-Dlivekit.url` (or `LIVEKIT_URL`) is absent.
+Offline `verify` compiles, runs unit tests across all four modules (`livekit-agents`,
+`livekit-agents-vad-silero`, `livekit-agents-eot-smart-turn`, and `livekit-agents-examples`), and
+builds main, sources, and Javadoc JARs. Failsafe ITs (`RoomIoIT`, `VoicePipelineIT`) skip cleanly
+when `-Dlivekit.url` (or `LIVEKIT_URL`) is absent.
 
 ### WSL `livekit-server --dev` E2E
 
-Start a dev server (`livekit-server --dev` on `ws://localhost:7880`), then pass the native FFI
-library and connection properties to the forked failsafe JVMs. The parent POM explicitly forwards
-`livekit.ffi.path`, `livekit.url`, `livekit.apiKey`, and `livekit.apiSecret` via
-`systemPropertyVariables`.
-
 ```powershell
-# Terminal 1 — start the dev server (adapt distro name as needed)
+# Terminal 1 — start the dev server
 wsl -d Ubuntu-22.04 -- bash -lc "livekit-server --dev --bind 0.0.0.0"
 
 # Terminal 2 — run unit tests + live Direct Room / voice pipeline ITs
@@ -598,23 +544,17 @@ wsl -d Ubuntu-22.04 -- bash -lc "livekit-server --dev --bind 0.0.0.0"
   -Dlivekit.apiSecret=secret
 ```
 
-The live ITs verify two-client Direct Room mode: `lk.agent.state` transitions, `lk.chat` input,
-`lk.transcription` final trailer attributes and track attribution, and real `AudioSource` /
-`AudioStream` round-trip through the voice pipeline.
-
 ## Continuous Integration & Release
 
-- **CI** (`.github/workflows/ci.yml`) runs `verify` on Ubuntu, Windows, and macOS with JDK 21. The
-  full unit suite includes real ONNX Runtime tests with the bundled Silero model; `RoomIoIT` and
-  `VoicePipelineIT` skip cleanly when `livekit.url` is not set.
+- **CI** (`.github/workflows/ci.yml`) runs `verify` on Ubuntu, Windows, and macOS with JDK 21.
+  Live ITs skip cleanly when `livekit.url` is not set.
 - **Release** (`.github/workflows/publish.yml`) runs for `v*` tags or manual dispatch (dry-run by
-  default). It verifies that the tag matches the POM version, refuses `-SNAPSHOT` versions, runs
-  `verify`, deploys signed artifacts with `-Possrh`, and creates a GitHub Release. Manual publishing
-  must be dispatched against the matching tag with dry-run disabled.
+  default), verifies tag/POM alignment, rejects `-SNAPSHOT`, deploys signed artifacts with `-Possrh`,
+  and creates a GitHub Release.
 
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution of
-LiveKit, Inc. software included through the `livekit-rtc` dependency and its prebuilt
-`livekit-ffi` v0.18.0 native libraries from `livekit/rust-sdks`, the bundled MIT-licensed Silero
-VAD v5 ONNX model, ONNX Runtime, and the optionally downloaded LiveKit Turn Detector model.
+LiveKit, Inc. software (`livekit-rtc` and `livekit-ffi` v0.18.0), the bundled MIT-licensed Silero
+VAD v5 ONNX model, ONNX Runtime (MIT), and Smart Turn v3 (`pipecat-ai/smart-turn-v3`,
+`smart-turn-v3.2-cpu.onnx`, `BSD-2-Clause`).

@@ -25,10 +25,13 @@ import io.github.kongweiguang.livekit.agents.testing.ScriptedTts;
 import io.github.kongweiguang.livekit.agents.testing.ScriptedVad;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
 import java.util.List;
+import java.util.OptionalDouble;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
@@ -64,27 +67,65 @@ class OptionsAndLanguageWiringTest {
         List<String> detectorLanguages = new CopyOnWriteArrayList<>();
         TurnDetector detector = new TurnDetector() {
             @Override
-            public double predictEndOfTurn(
-                    ChatContext chatContext,
-                    String language,
-                    CancellationToken cancellationToken) {
-                detectorLanguages.add(language);
-                return 0.95;
+            public Capabilities capabilities() {
+                return new Capabilities(true, false, false, 16_000);
             }
 
             @Override
-            public boolean supportsLanguage(String language) {
-                return language != null && !language.isBlank();
+            public Stream openStream(StreamOptions options, CancellationToken cancellationToken) {
+                return new Stream() {
+                    @Override
+                    public void pushAudio(AudioFrame frame) {
+                    }
+
+                    @Override
+                    public void onUserSpeechStart(SpeechBoundary boundary) {
+                    }
+
+                    @Override
+                    public void onUserSpeechEnd(SpeechBoundary boundary) {
+                    }
+
+                    @Override
+                    public CompletableFuture<Prediction> predict(
+                            PredictionRequest request, CancellationToken token) {
+                        detectorLanguages.add(request.language());
+                        return CompletableFuture.completedFuture(new Prediction(
+                                request.requestId(),
+                                request.turnId(),
+                                request.speechRevision(),
+                                0.95,
+                                OptionalDouble.empty(),
+                                0.5,
+                                Duration.ofMillis(5),
+                                "test-eot"));
+                    }
+
+                    @Override
+                    public void cancelPrediction(long requestId) {
+                    }
+
+                    @Override
+                    public void reset(long turnId) {
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                };
             }
         };
         SessionOptions options = SessionOptions.builder()
-                .turnMode(TurnMode.VAD)
                 .vad(vad)
                 .stt(stt)
                 .llm(llm)
                 .tts(tts)
-                .endpointing(EndpointingOptions.fixed(
-                        Duration.ofMillis(50), Duration.ofMillis(500), Duration.ofMillis(100)))
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.VAD)
+                        .endpointing(EndpointingOptions.fixed(
+                                Duration.ofMillis(50), Duration.ofMillis(500),
+                                Duration.ofMillis(100)))
+                        .build())
                 .clock(clock)
                 .build();
         AgentSession session = session(options);
@@ -95,8 +136,13 @@ class OptionsAndLanguageWiringTest {
             }
         });
         Agent agent = Agent.builder()
-                .turnMode(TurnMode.EOU)
-                .turnDetector(detector)
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.EOT)
+                        .turnDetector(detector)
+                        .endpointing(EndpointingOptions.fixed(
+                                Duration.ofMillis(50), Duration.ofMillis(500),
+                                Duration.ofMillis(100)))
+                        .build())
                 .sttOptions(new SttOptions("zh", true))
                 .ttsOptions(new TtsOptions("zh", "voice-z"))
                 .onUserTurnCompleted((context, chat, message) -> {
@@ -140,7 +186,7 @@ class OptionsAndLanguageWiringTest {
     void agentTtsOptionsOverrideReachTtsOpenStream() throws Exception {
         ScriptedTts tts = new ScriptedTts(clock, 24_000, 1, 16);
         SessionOptions options = SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL)
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
                 .ttsOptions(new TtsOptions("en", "session-voice"))
                 .tts(tts)
                 .clock(clock)

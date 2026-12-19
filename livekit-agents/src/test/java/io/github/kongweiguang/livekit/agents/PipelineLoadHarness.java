@@ -26,6 +26,7 @@ import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
@@ -104,20 +105,22 @@ final class PipelineLoadHarness implements AutoCloseable {
                 .instructions("Main instructions for " + tag)
                 .build();
         SessionOptions options = SessionOptions.builder()
-                .turnMode(TurnMode.EOU)
                 .vad(vad)
                 .stt(stt)
                 .llm(llm)
                 .tts(tts)
-                .turnDetector(detector)
-                .endpointing(EndpointingOptions.fixed(
-                        Duration.ofMillis(20),
-                        Duration.ofSeconds(1),
-                        Duration.ofMillis(300)))
-                .interruption(InterruptionOptions.builder()
-                        .enabled(true)
-                        .minDuration(Duration.ZERO)
-                        .minWords(0)
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.EOT)
+                        .turnDetector(detector)
+                        .endpointing(EndpointingOptions.fixed(
+                                Duration.ofMillis(20),
+                                Duration.ofSeconds(1),
+                                Duration.ofMillis(300)))
+                        .interruption(InterruptionOptions.builder()
+                                .enabled(true)
+                                .minDuration(Duration.ZERO)
+                                .minWords(0)
+                                .build())
                         .build())
                 .userAwayTimeout(Duration.ofSeconds(60))
                 .sessionCloseTimeout(CLOSE_WAIT)
@@ -1042,25 +1045,57 @@ final class PipelineLoadHarness implements AutoCloseable {
         }
     }
 
-    /** Immediate heuristic EOU detector that always commits at the min delay. */
+    /** Immediate streaming EOT detector that always commits at the min delay. */
     private static final class TestTurnDetector implements TurnDetector {
         @Override
-        public double predictEndOfTurn(
-                ChatContext chatContext, String language, CancellationToken cancellationToken) {
-            cancellationToken.throwIfCancelled();
-            String text = null;
-            for (int index = chatContext.items().size() - 1; index >= 0; index--) {
-                if (chatContext.items().get(index) instanceof ChatMessage message
-                        && message.role() == ChatRole.USER) {
-                    text = message.content();
-                    break;
+        public Capabilities capabilities() {
+            return new Capabilities(true, false, false, 16_000);
+        }
+
+        @Override
+        public Stream openStream(StreamOptions options, CancellationToken cancellationToken) {
+            return new Stream() {
+                @Override
+                public void pushAudio(AudioFrame frame) {
                 }
-            }
-            cancellationToken.throwIfCancelled();
-            if (text != null && text.endsWith("...")) {
-                return 0.2;
-            }
-            return 0.92;
+
+                @Override
+                public void onUserSpeechStart(SpeechBoundary boundary) {
+                }
+
+                @Override
+                public void onUserSpeechEnd(SpeechBoundary boundary) {
+                }
+
+                @Override
+                public CompletableFuture<Prediction> predict(
+                        PredictionRequest request, CancellationToken token) {
+                    if (token.isCancelled()) {
+                        return CompletableFuture.failedFuture(new CancellationException());
+                    }
+                    return CompletableFuture.completedFuture(new Prediction(
+                            request.requestId(),
+                            request.turnId(),
+                            request.speechRevision(),
+                            0.92,
+                            java.util.OptionalDouble.empty(),
+                            0.5,
+                            Duration.ofMillis(5),
+                            "harness-eot"));
+                }
+
+                @Override
+                public void cancelPrediction(long requestId) {
+                }
+
+                @Override
+                public void reset(long turnId) {
+                }
+
+                @Override
+                public void close() {
+                }
+            };
         }
     }
 

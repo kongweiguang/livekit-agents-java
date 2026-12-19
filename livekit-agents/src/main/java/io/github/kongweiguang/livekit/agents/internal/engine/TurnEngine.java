@@ -114,6 +114,16 @@ public interface TurnEngine extends AutoCloseable {
         default CompletableFuture<Void> interruptCurrentSpeech() {
             return CompletableFuture.completedFuture(null);
         }
+
+        /** Non-destructively pauses active speech for false-interruption recovery. */
+        default boolean pauseCurrentSpeech() {
+            return false;
+        }
+
+        /** Resumes paused active speech back to running state. */
+        default boolean resumeCurrentSpeech() {
+            return false;
+        }
     }
 
     /** Immutable user-turn data captured for an off-loop agent hook. */

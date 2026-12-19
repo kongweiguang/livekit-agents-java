@@ -13,9 +13,8 @@ import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
 import io.github.kongweiguang.livekit.agents.chat.ChatRole;
-import io.github.kongweiguang.livekit.agents.eou.onnx.OnnxTurnDetector;
+import io.github.kongweiguang.livekit.agents.eot.smartturn.SmartTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
-import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Llm;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Stt.SpeechData;
@@ -23,10 +22,12 @@ import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.vad.silero.SileroVad;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.LiveKitRtc;
 import io.github.kongweiguang.livekit.rtc.Room;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -50,7 +51,7 @@ import org.slf4j.LoggerFactory;
  * <ul>
  *   <li><strong>External agent framework</strong> — owns its model, tools, memory, and ReAct loop.</li>
  *   <li><strong>{@code livekit-agents-java}</strong> — owns only the realtime voice path:
- *       {@code RoomIO -> SileroVad -> Stt -> EOU/barge-in -> external agent bridge -> Tts ->
+ *       {@code RoomIO -> SileroVad -> Stt -> audio EOT/barge-in -> external agent bridge -> Tts ->
  *       synchronized transcript}.</li>
  * </ul>
  *
@@ -65,6 +66,7 @@ public final class AgentScopeBridgeExample implements AutoCloseable {
     private static final int BRIDGE_CHANNEL_CAPACITY = 32;
     private static final String DEFAULT_ROOM = "agentscope-bridge-demo";
     private static final String DEFAULT_IDENTITY = "agentscope-agent";
+    private static final String SMART_TURN_MODEL_DIR_ENV = "SMART_TURN_MODEL_DIR";
 
     /**
      * Minimal streaming surface an AgentScope Java / Spring AI / LangChain4j adapter implements.
@@ -125,27 +127,34 @@ public final class AgentScopeBridgeExample implements AutoCloseable {
     private final TurnDetector turnDetector;
 
     /**
-     * Loads the bundled Silero VAD v5 ONNX model and defaults to the zero-dependency heuristic EOU.
-     * The caller owns this instance and closes it after the session, releasing the ONNX handle.
+     * Loads the bundled Silero VAD v5 ONNX model (250 ms default silence) and optionally loads
+     * {@link SmartTurnDetector} when {@code SMART_TURN_MODEL_DIR} is set. The caller owns this
+     * instance and closes it after the session to release ONNX handles.
      */
     public AgentScopeBridgeExample(ExternalAgent externalAgent) {
         this.externalAgent = Objects.requireNonNull(externalAgent, "externalAgent");
-        this.vad = SileroVad.load();
-        this.turnDetector = loadTurnDetector();
+        SileroVad loadedVad = SileroVad.load();
+        try {
+            this.turnDetector = loadTurnDetector(System.getenv());
+        } catch (IOException failure) {
+            loadedVad.close();
+            throw new IllegalStateException(
+                    "Failed to load Smart Turn detector from " + SMART_TURN_MODEL_DIR_ENV, failure);
+        }
+        this.vad = loadedVad;
     }
 
     /**
-     * Defaults to heuristic EOU. To use a local Qwen2 ONNX model, replace the return statement
-     * with {@code return OnnxTurnDetector.fromDirectory(Path.of("models/turn-detector"));} — the
-     * broad catch keeps that one-line swap source-compatible without changing the constructor.
+     * Loads local Smart Turn v3 audio EOT when {@code SMART_TURN_MODEL_DIR} is configured; returns
+     * {@code null} otherwise so {@link TurnMode#AUTO} falls back cleanly to VAD mode.
      */
-    private static TurnDetector loadTurnDetector() {
-        try {
-            // One-line swap: return OnnxTurnDetector.fromDirectory(Path.of("models/turn-detector"));
-            return new HeuristicTurnDetector();
-        } catch (Exception failure) {
-            throw new IllegalStateException("Failed to load turn detector", failure);
+    static TurnDetector loadTurnDetector(Map<String, String> environment) throws IOException {
+        Objects.requireNonNull(environment, "environment");
+        String directory = env(environment, SMART_TURN_MODEL_DIR_ENV);
+        if (directory == null) {
+            return null;
         }
+        return SmartTurnDetector.fromDirectory(Path.of(directory.strip()));
     }
 
     /** Releases the bundled Silero ONNX session and an optional ONNX turn detector. */
@@ -162,7 +171,12 @@ public final class AgentScopeBridgeExample implements AutoCloseable {
     }
 
     /**
-     * The idiomatic bridge: adapts any external streaming agent into the core {@link Llm} SPI.
+     * The idiomatic bridge: adapts any external streaming agent into the plain core {@link Llm}
+     * SPI.
+     *
+     * <p>This intentionally returns a plain {@link Llm} rather than {@code SpeculativeLlm}:
+     * external Agent frameworks may invoke tools or mutate memory/state, so they must not run on
+     * speculative preemptive generation before a user turn is formally committed.
      *
      * <p>A bounded channel decouples the framework's thread/callback model from the runtime's
      * single-consumer stream contract; cancellation closes the channel immediately so the engine
@@ -170,6 +184,7 @@ public final class AgentScopeBridgeExample implements AutoCloseable {
      */
     public static Llm bridge(ExternalAgent externalAgent) {
         Objects.requireNonNull(externalAgent, "externalAgent");
+        // Plain Llm (not SpeculativeLlm): external Agent frameworks may trigger tool side effects.
         return Llm.of((chatContext, cancellationToken) -> {
             AsyncStream.Channel<String> out = AsyncStream.channel(BRIDGE_CHANNEL_CAPACITY);
             CancellationToken.Registration registration = cancellationToken.onCancel(out::close);
@@ -197,23 +212,29 @@ public final class AgentScopeBridgeExample implements AutoCloseable {
         });
     }
 
-    /** Builds EOU session options using Silero VAD, the external bridge, and heuristic EOU. */
+    /**
+     * Builds session options using unified {@link TurnHandlingOptions}, Silero VAD (250 ms default
+     * silence), optional Smart Turn audio EOT, and the side-effect-safe external agent bridge.
+     */
     public SessionOptions sessionOptions() {
         return SessionOptions.builder()
-                .turnMode(TurnMode.EOU)
                 .vad(vad)
                 .stt(Stt.adaptWithVad(new DemoBatchStt(), vad))
                 .llm(bridge(externalAgent))
                 .tts(EchoVoiceAgentDemo.echoToneTts())
-                .turnDetector(turnDetector)
-                .endpointing(EndpointingOptions.fixed(
-                        Duration.ofMillis(350),
-                        Duration.ofSeconds(2),
-                        Duration.ofMillis(600)))
-                .interruption(InterruptionOptions.builder()
-                        .enabled(true)
-                        .minDuration(Duration.ofMillis(350))
-                        .minWords(1)
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.AUTO)
+                        .turnDetector(turnDetector)
+                        .endpointing(EndpointingOptions.dynamic(
+                                Duration.ofMillis(300), Duration.ofMillis(2500)))
+                        .interruption(InterruptionOptions.builder()
+                                .enabled(true)
+                                .minDuration(Duration.ofMillis(350))
+                                .minWords(1)
+                                .resumeFalseInterruption(true)
+                                .falseInterruptionTimeout(Duration.ofSeconds(2))
+                                .backchannelBoundary(Duration.ofSeconds(1), Duration.ofSeconds(1))
+                                .build())
                         .build())
                 .sessionCloseTimeout(Duration.ofSeconds(5))
                 .build();
@@ -394,6 +415,21 @@ public final class AgentScopeBridgeExample implements AutoCloseable {
                     LOGGER.debug("conversation item: {}", added.item());
             case SessionEvent.SpeechCreated created ->
                     LOGGER.debug("speech created: {}", created.speech().id());
+            case SessionEvent.EotPredicted predicted ->
+                    LOGGER.debug("eot predicted: model={}, p={}, threshold={}, duration={}ms",
+                            predicted.model(), predicted.probability(), predicted.threshold(),
+                            predicted.inferenceDuration().toMillis());
+            case SessionEvent.EotPredictionSkipped skipped ->
+                    LOGGER.debug("eot skipped: reason={}, language={}",
+                            skipped.reason(), skipped.language());
+            case SessionEvent.FalseInterruptionDetected detected ->
+                    LOGGER.debug("false interruption candidate: speechGen={}",
+                            detected.speechGeneration());
+            case SessionEvent.FalseInterruptionResumed resumed ->
+                    LOGGER.debug("false interruption resumed: speechGen={}",
+                            resumed.speechGeneration());
+            case SessionEvent.BackchannelDetected backchannel ->
+                    LOGGER.debug("backchannel detected: text={}", backchannel.text());
             case SessionEvent.ErrorOccurred error ->
                     LOGGER.warn("Session error", error.error());
             case SessionEvent.SessionClosed closed ->

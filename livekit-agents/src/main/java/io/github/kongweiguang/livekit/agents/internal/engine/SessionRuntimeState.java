@@ -324,6 +324,18 @@ public final class SessionRuntimeState implements TurnEngine.Context {
         return interruption;
     }
 
+    @Override
+    public boolean pauseCurrentSpeech() {
+        ensureLoop();
+        return speechScheduler.pauseActive();
+    }
+
+    @Override
+    public boolean resumeCurrentSpeech() {
+        ensureLoop();
+        return speechScheduler.resumeActive();
+    }
+
     /** Prevents accidental mutation from engine execution threads or event listeners. */
     private void ensureLoop() {
         if (!loop.isOnLoop()) {

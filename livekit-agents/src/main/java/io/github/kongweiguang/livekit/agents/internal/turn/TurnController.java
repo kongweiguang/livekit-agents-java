@@ -24,7 +24,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -190,36 +189,6 @@ public final class TurnController implements AutoCloseable {
         this.eotCoordinator = eotCoordinator;
     }
 
-    /**
-     * Bridge for Wave 3 compilation; Wave 4 replaces this with {@link #setEotCoordinator}.
-     *
-     * @deprecated Use {@link #setEotCoordinator(EotCoordinator)} with streaming audio EOT.
-     */
-    @Deprecated(forRemoval = true)
-    public void setEouEvaluator(EouEvaluator eouEvaluator) {
-        ensureLoopAndOpen();
-        Objects.requireNonNull(eouEvaluator, "eouEvaluator");
-        this.eotCoordinator = (request, callback) -> {
-            String transcript = buffer.currentText();
-            String safeText = transcript == null ? "" : transcript;
-            String safeLang = request.language() == null ? "auto" : request.language();
-            EouRequest legacy = new EouRequest(
-                    request.requestId(), safeText, safeLang, request.maxWait());
-            return eouEvaluator.start(legacy, (generation, action) -> {
-                double prob = action == EouAction.EXTEND_TO_MAX_DELAY ? 0.0 : 1.0;
-                callback.accept(EotOutcome.completed(new TurnDetector.Prediction(
-                        request.requestId(),
-                        request.turnId(),
-                        request.speechRevision(),
-                        prob,
-                        OptionalDouble.empty(),
-                        0.5,
-                        Duration.ZERO,
-                        "legacy-eou")));
-            });
-        };
-    }
-
     /** Replaces turn policy after a handoff while cancelling any pending turn work. */
     public void reconfigure(TurnMode mode, EndpointingOptions endpointing, boolean sttEnabled) {
         ensureLoopAndOpen();
@@ -350,13 +319,19 @@ public final class TurnController implements AutoCloseable {
      * explicitly through this method.
      */
     public Optional<String> commitUserTurn() {
+        return commitUserTurnWithId().map(CompletedTurn::text);
+    }
+
+    /** Commits the buffered turn once, preserving its monotonic {@code turnId} for hook ordering. */
+    public Optional<CompletedTurn> commitUserTurnWithId() {
         ensureLoopAndOpen();
         String text = buffer.currentText();
         if (!isTurnActive() || text == null) {
             return Optional.empty();
         }
+        long committedTurnId = turnId;
         completeTurn(text, false);
-        return Optional.of(text);
+        return Optional.of(new CompletedTurn(committedTurnId, text));
     }
 
     /** Discards all uncommitted interim/final text and cancels pending endpointing/EOT work. */
@@ -932,6 +907,7 @@ public final class TurnController implements AutoCloseable {
         tracker.cancelEotTimeout();
         boolean notify = automatic && text != null;
         boolean sawStart = sawStartBoundary;
+        long completedTurnId = turnId;
         resetTurnState();
         state = State.IDLE;
         transitionUserState(UserState.LISTENING);
@@ -943,7 +919,7 @@ public final class TurnController implements AutoCloseable {
                     () -> lateFinalFenceActive = false);
         }
         if (notify) {
-            bargeInTracker.dispatchTurn(text);
+            bargeInTracker.dispatchTurn(completedTurnId, text);
         }
         bargeInTracker.end();
     }
@@ -1119,6 +1095,11 @@ public final class TurnController implements AutoCloseable {
 
         void onTurnCompleted(String text);
 
+        /** Delivers a completed automatic turn alongside its monotonic {@code turnId} (B26). */
+        default void onTurnCompleted(long turnId, String text) {
+            onTurnCompleted(text);
+        }
+
         /** Requests interruption of the supplied active speech generation. */
         default void onBargeIn(long speechGeneration) {
         }
@@ -1247,36 +1228,21 @@ public final class TurnController implements AutoCloseable {
             String language) {
     }
 
+    /** Committed manual turn preserving its monotonic {@code turnId}. */
+    public record CompletedTurn(long turnId, String text) {
+        public CompletedTurn {
+            if (turnId < 0) {
+                throw new IllegalArgumentException("turnId must not be negative");
+            }
+            Objects.requireNonNull(text, "text");
+        }
+    }
+
     /** Invalidation trigger emitted when interim transcript diverges from an earlier preflight. */
     public record PreemptiveStaleEvent(
             long turnId,
             long speechRevision,
             long transcriptRevision,
             String transcript) {
-    }
-
-    /** @deprecated Legacy bridge retained until Wave 4 upgrades {@code PipelineEngine}. */
-    @Deprecated(forRemoval = true)
-    public record EouRequest(
-            long generation, String transcript, String language, Duration maxWait) {
-        public EouRequest {
-            Objects.requireNonNull(transcript, "transcript");
-            Objects.requireNonNull(language, "language");
-            Objects.requireNonNull(maxWait, "maxWait");
-        }
-    }
-
-    /** @deprecated Legacy bridge retained until Wave 4 upgrades {@code PipelineEngine}. */
-    @Deprecated(forRemoval = true)
-    public enum EouAction {
-        COMMIT_AT_MIN_DELAY,
-        EXTEND_TO_MAX_DELAY
-    }
-
-    /** @deprecated Legacy bridge retained until Wave 4 upgrades {@code PipelineEngine}. */
-    @Deprecated(forRemoval = true)
-    @FunctionalInterface
-    public interface EouEvaluator {
-        AutoCloseable start(EouRequest request, BiConsumer<Long, EouAction> decision);
     }
 }

@@ -22,6 +22,7 @@ import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.LiveKitRtc;
 import io.github.kongweiguang.livekit.rtc.Room;
@@ -126,7 +127,13 @@ class VoicePipelineIT {
                     .get(20, TimeUnit.SECONDS);
 
             session = new AgentSession(SessionOptions.builder()
-                    .turnMode(TurnMode.VAD)
+                    .turnHandling(TurnHandlingOptions.builder()
+                            .turnMode(TurnMode.VAD)
+                            .endpointing(EndpointingOptions.fixed(
+                                    Duration.ofMillis(100),
+                                    Duration.ofSeconds(2),
+                                    Duration.ofMillis(500)))
+                            .build())
                     .vad(new TwoFrameVad())
                     .stt(new TwoFrameStt())
                     .llm((request, token) -> AsyncStream.of(List.of(
@@ -134,10 +141,6 @@ class VoicePipelineIT {
                     .tts(Tts.adaptWithTokenizer((text, options, token) ->
                             CompletableFuture.completedFuture(AudioFrame.fromPcm16(
                                     new short[480], 24_000, 1))))
-                    .endpointing(EndpointingOptions.fixed(
-                            Duration.ofMillis(100),
-                            Duration.ofSeconds(2),
-                            Duration.ofMillis(500)))
                     .sessionCloseTimeout(Duration.ofSeconds(5))
                     .build());
             session.start(Agent.builder().instructions("Reply briefly").build(),

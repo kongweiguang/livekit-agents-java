@@ -11,6 +11,7 @@ import io.github.kongweiguang.livekit.agents.AgentSession;
 import io.github.kongweiguang.livekit.agents.SessionOptions;
 import io.github.kongweiguang.livekit.agents.internal.roomio.LiveKitWire;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.LiveKitRtc;
 import io.github.kongweiguang.livekit.rtc.Room;
@@ -112,7 +113,7 @@ class RoomIoIT {
             userRoom.connect(livekitUrl, userToken).get(20, TimeUnit.SECONDS);
             agentRoom.connect(livekitUrl, agentToken).get(20, TimeUnit.SECONDS);
             session = new AgentSession(SessionOptions.builder()
-                    .turnMode(TurnMode.MANUAL)
+                    .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
                     .sessionCloseTimeout(Duration.ofSeconds(5))
                     .build());
             session.start(

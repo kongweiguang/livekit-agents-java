@@ -19,9 +19,8 @@ import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.AgentHandoffItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
 import io.github.kongweiguang.livekit.agents.chat.ChatRole;
-import io.github.kongweiguang.livekit.agents.eou.onnx.OnnxTurnDetector;
+import io.github.kongweiguang.livekit.agents.eot.smartturn.SmartTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
-import io.github.kongweiguang.livekit.agents.model.HeuristicTurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Llm;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import io.github.kongweiguang.livekit.agents.model.Llm.LlmRequest;
@@ -34,6 +33,7 @@ import io.github.kongweiguang.livekit.agents.vad.silero.SileroVad;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.LiveKitRtc;
 import io.github.kongweiguang.livekit.rtc.Room;
@@ -68,8 +68,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Enterprise reference example for wiring custom HTTP ASR, streaming SSE LLM, EOU, TTS, lifecycle
- * hooks, and Direct Room output around {@code livekit-agents}.
+ * Enterprise reference example for wiring custom HTTP ASR, streaming SSE LLM, audio EOT, TTS,
+ * lifecycle hooks, and Direct Room output around {@code livekit-agents}.
  *
  * <p>All HTTP providers share one {@link OkHttpClient} and one Jackson {@link ObjectMapper}.
  * Cancellation is cooperative and immediate: barge-in or session close invokes
@@ -77,10 +77,11 @@ import org.slf4j.LoggerFactory;
  * SSE response instead of waiting for its read timeout. The SSE bridge forwards deltas through the
  * public {@link AsyncStream#channel(int)} so backpressure and abort semantics match the runtime.
  *
- * <p>{@link #main(String[])} uses the bundled {@link SileroVad} model, selects
- * {@link HeuristicTurnDetector} by default, and swaps in {@link OnnxTurnDetector} when
- * {@code EOU_MODEL_DIR} points at a local model directory. The explicit-constructor overloads keep
- * lightweight {@link EnergyVad} wiring available for tests and custom hosts.
+ * <p>{@link #main(String[])} uses the bundled {@link SileroVad} model (250 ms default silence) and
+ * optionally loads {@link SmartTurnDetector} when {@code SMART_TURN_MODEL_DIR} points at a local
+ * directory containing {@code smart-turn-v3.2-cpu.onnx}. When unset, {@link TurnMode#AUTO} falls
+ * back cleanly to VAD turn detection. The explicit-constructor overloads keep lightweight
+ * {@link EnergyVad} wiring available for tests and custom hosts.
  */
 public final class CustomHttpAgentExample {
     private static final Logger LOGGER = LoggerFactory.getLogger(CustomHttpAgentExample.class);
@@ -89,6 +90,7 @@ public final class CustomHttpAgentExample {
     private static final int TTS_CHANNELS = 1;
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(30);
     private static final String DEFAULT_DEV_ROOM = "http-agent-demo";
+    private static final String SMART_TURN_MODEL_DIR_ENV = "SMART_TURN_MODEL_DIR";
 
     private final URI asrEndpoint;
     private final URI llmEndpoint;
@@ -99,27 +101,24 @@ public final class CustomHttpAgentExample {
     private final OkHttpClient httpClient;
 
     /**
-     * Creates a lightweight reference wiring with {@link EnergyVad} and
-     * {@link HeuristicTurnDetector} for tests or hosts without an ONNX model directory.
+     * Creates a lightweight reference wiring with {@link EnergyVad} and no audio EOT model so
+     * {@link TurnMode#AUTO} runs in VAD mode.
      */
     public CustomHttpAgentExample(
             URI asrEndpoint, URI llmEndpoint, URI ttsEndpoint, String apiKey) {
-        this(
-                asrEndpoint,
-                llmEndpoint,
-                ttsEndpoint,
-                apiKey,
-                new EnergyVad(),
-                new HeuristicTurnDetector());
+        this(asrEndpoint, llmEndpoint, ttsEndpoint, apiKey, new EnergyVad(), null);
     }
 
-    /** Creates the reference wiring with a caller-supplied VAD and heuristic turn detector. */
+    /** Creates the reference wiring with a caller-supplied VAD and no audio EOT model. */
     public CustomHttpAgentExample(
             URI asrEndpoint, URI llmEndpoint, URI ttsEndpoint, String apiKey, Vad vad) {
-        this(asrEndpoint, llmEndpoint, ttsEndpoint, apiKey, vad, new HeuristicTurnDetector());
+        this(asrEndpoint, llmEndpoint, ttsEndpoint, apiKey, vad, null);
     }
 
-    /** Creates the reference wiring with explicit VAD and EOU providers owned by the caller. */
+    /**
+     * Creates the reference wiring with explicit VAD and optional streaming audio
+     * {@link TurnDetector} owned by the caller.
+     */
     public CustomHttpAgentExample(
             URI asrEndpoint,
             URI llmEndpoint,
@@ -132,7 +131,7 @@ public final class CustomHttpAgentExample {
         this.ttsEndpoint = Objects.requireNonNull(ttsEndpoint, "ttsEndpoint");
         this.apiKey = apiKey == null || apiKey.isBlank() ? null : apiKey;
         this.vad = Objects.requireNonNull(vad, "vad");
-        this.turnDetector = Objects.requireNonNull(turnDetector, "turnDetector");
+        this.turnDetector = turnDetector;
         this.httpClient = new OkHttpClient.Builder()
                 .connectTimeout(Duration.ofSeconds(5))
                 .readTimeout(HTTP_TIMEOUT)
@@ -204,34 +203,48 @@ public final class CustomHttpAgentExample {
         return new Connection(url, devToken, room, true);
     }
 
-    /** Uses the local ONNX EOU directory when configured, otherwise the zero-dependency heuristic. */
-    private static TurnDetector loadTurnDetector() throws IOException {
-        String directory = System.getenv("EOU_MODEL_DIR");
-        if (directory == null || directory.isBlank()) {
-            return new HeuristicTurnDetector();
+    /**
+     * Loads {@link SmartTurnDetector} from {@code SMART_TURN_MODEL_DIR} when configured; returns
+     * {@code null} otherwise so {@link TurnMode#AUTO} falls back cleanly to VAD mode.
+     */
+    static TurnDetector loadTurnDetector(Map<String, String> environment) throws IOException {
+        Objects.requireNonNull(environment, "environment");
+        String directory = env(environment, SMART_TURN_MODEL_DIR_ENV);
+        if (directory == null) {
+            return null;
         }
-        return OnnxTurnDetector.fromDirectory(Path.of(directory));
+        return SmartTurnDetector.fromDirectory(Path.of(directory.strip()));
     }
 
-    /** Builds the EOU session options with HTTP batch ASR/TTS adapted into streaming providers. */
+    private static TurnDetector loadTurnDetector() throws IOException {
+        return loadTurnDetector(System.getenv());
+    }
+
+    /**
+     * Builds session options using unified {@link TurnHandlingOptions} with dynamic EMA
+     * endpointing, false-interruption pause/resume recovery, and HTTP batch ASR/TTS adapters.
+     */
     public SessionOptions sessionOptions() {
         return SessionOptions.builder()
-                .turnMode(TurnMode.EOU)
                 .vad(vad)
                 .stt(Stt.adaptWithVad(
                         new HttpBatchStt(httpClient, asrEndpoint, apiKey), vad))
                 .llm(new StreamingHttpLlm(httpClient, llmEndpoint, apiKey))
                 .tts(Tts.adaptWithTokenizer(
                         new HttpBatchTts(httpClient, ttsEndpoint, apiKey)))
-                .turnDetector(turnDetector)
-                .endpointing(EndpointingOptions.fixed(
-                        Duration.ofMillis(350),
-                        Duration.ofSeconds(2),
-                        Duration.ofMillis(600)))
-                .interruption(InterruptionOptions.builder()
-                        .enabled(true)
-                        .minDuration(Duration.ofMillis(400))
-                        .minWords(2)
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.AUTO)
+                        .turnDetector(turnDetector)
+                        .endpointing(EndpointingOptions.dynamic(
+                                Duration.ofMillis(300), Duration.ofMillis(2500)))
+                        .interruption(InterruptionOptions.builder()
+                                .enabled(true)
+                                .minDuration(Duration.ofMillis(400))
+                                .minWords(2)
+                                .resumeFalseInterruption(true)
+                                .falseInterruptionTimeout(Duration.ofSeconds(2))
+                                .backchannelBoundary(Duration.ofSeconds(1), Duration.ofSeconds(1))
+                                .build())
                         .build())
                 .sessionCloseTimeout(Duration.ofSeconds(5))
                 .build();
@@ -373,6 +386,21 @@ public final class CustomHttpAgentExample {
                     LOGGER.debug("conversation item added: {}", added.item());
             case SessionEvent.SpeechCreated created ->
                     LOGGER.debug("speech created: {}", created.speech().id());
+            case SessionEvent.EotPredicted predicted ->
+                    LOGGER.debug("eot predicted: model={}, p={}, threshold={}, duration={}ms",
+                            predicted.model(), predicted.probability(), predicted.threshold(),
+                            predicted.inferenceDuration().toMillis());
+            case SessionEvent.EotPredictionSkipped skipped ->
+                    LOGGER.debug("eot skipped: reason={}, language={}",
+                            skipped.reason(), skipped.language());
+            case SessionEvent.FalseInterruptionDetected detected ->
+                    LOGGER.debug("false interruption candidate: speechGen={}",
+                            detected.speechGeneration());
+            case SessionEvent.FalseInterruptionResumed resumed ->
+                    LOGGER.debug("false interruption resumed: speechGen={}",
+                            resumed.speechGeneration());
+            case SessionEvent.BackchannelDetected backchannel ->
+                    LOGGER.debug("backchannel detected: text={}", backchannel.text());
             case SessionEvent.ErrorOccurred error ->
                     LOGGER.warn("Session error", error.error());
             case SessionEvent.SessionClosed closed ->

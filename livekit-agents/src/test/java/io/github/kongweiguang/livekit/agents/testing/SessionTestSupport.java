@@ -9,6 +9,7 @@ import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
 import io.github.kongweiguang.livekit.agents.chat.ChatRole;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import java.time.Duration;
 import java.util.List;
@@ -30,7 +31,7 @@ final class SessionTestSupport {
     /** Creates a provider-free manual session with a short real close bound. */
     static SessionOptions manualOptions() {
         return SessionOptions.builder()
-                .turnMode(TurnMode.MANUAL)
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
                 .sessionCloseTimeout(Duration.ofSeconds(1))
                 .build();
     }

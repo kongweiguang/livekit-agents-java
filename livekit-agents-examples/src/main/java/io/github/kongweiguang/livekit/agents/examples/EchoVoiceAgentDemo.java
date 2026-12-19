@@ -20,6 +20,7 @@ import io.github.kongweiguang.livekit.agents.model.Tts;
 import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.LiveKitRtc;
 import io.github.kongweiguang.livekit.rtc.Room;
@@ -97,23 +98,26 @@ public final class EchoVoiceAgentDemo {
         }
     }
 
-    /** Builds the complete local session configuration using only built-in demo providers. */
+    /** Builds the complete local session configuration using unified {@link TurnHandlingOptions}. */
     public static SessionOptions buildSessionOptions() {
         Vad vad = new EnergyVad();
         return SessionOptions.builder()
-                .turnMode(TurnMode.VAD)
                 .vad(vad)
                 .stt(Stt.adaptWithVad(new EnergyEchoBatchStt(), vad))
                 .llm(echoLlm())
                 .tts(echoToneTts())
-                .endpointing(EndpointingOptions.fixed(
-                        Duration.ofMillis(350),
-                        Duration.ofSeconds(2),
-                        Duration.ofMillis(700)))
-                .interruption(InterruptionOptions.builder()
-                        .enabled(true)
-                        .minDuration(Duration.ofMillis(350))
-                        .minWords(1)
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.AUTO)
+                        .endpointing(EndpointingOptions.fixed(
+                                Duration.ofMillis(350),
+                                Duration.ofSeconds(2),
+                                Duration.ofMillis(700)))
+                        .interruption(InterruptionOptions.builder()
+                                .enabled(true)
+                                .minDuration(Duration.ofMillis(350))
+                                .minWords(1)
+                                .resumeFalseInterruption(true)
+                                .build())
                         .build())
                 .sessionCloseTimeout(Duration.ofSeconds(3))
                 .build();
@@ -335,6 +339,21 @@ public final class EchoVoiceAgentDemo {
                     LOGGER.debug("conversation item: {}", added.item());
             case SessionEvent.SpeechCreated created ->
                     LOGGER.debug("speech created: {}", created.speech().id());
+            case SessionEvent.EotPredicted predicted ->
+                    LOGGER.debug("eot predicted: model={}, p={}, threshold={}, duration={}ms",
+                            predicted.model(), predicted.probability(), predicted.threshold(),
+                            predicted.inferenceDuration().toMillis());
+            case SessionEvent.EotPredictionSkipped skipped ->
+                    LOGGER.debug("eot skipped: reason={}, language={}",
+                            skipped.reason(), skipped.language());
+            case SessionEvent.FalseInterruptionDetected detected ->
+                    LOGGER.debug("false interruption candidate: speechGen={}",
+                            detected.speechGeneration());
+            case SessionEvent.FalseInterruptionResumed resumed ->
+                    LOGGER.debug("false interruption resumed: speechGen={}",
+                            resumed.speechGeneration());
+            case SessionEvent.BackchannelDetected backchannel ->
+                    LOGGER.debug("backchannel detected: text={}", backchannel.text());
             case SessionEvent.ErrorOccurred error ->
                     LOGGER.warn("Session error", error.error());
             case SessionEvent.SessionClosed closed ->

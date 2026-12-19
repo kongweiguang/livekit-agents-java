@@ -258,14 +258,19 @@ final class BargeInTracker {
 
     /** Dispatches a completed user turn directly or behind the oldest pending barrier. */
     void dispatchTurn(String text) {
+        dispatchTurn(0L, text);
+    }
+
+    /** Dispatches a turn carrying its monotonic id directly or behind the oldest pending barrier. */
+    void dispatchTurn(long turnId, String text) {
         if (closed) {
             return;
         }
         confirmPendingPauseCandidate();
         if (!pendingTurns.isEmpty() || !interruptionCompletion.isDone()) {
-            deferTurn(text);
+            deferTurn(turnId, text);
         } else {
-            callbacks.onTurnCompleted(text);
+            callbacks.onTurnCompleted(turnId, text);
         }
     }
 
@@ -414,9 +419,9 @@ final class BargeInTracker {
         return current;
     }
 
-    private void deferTurn(String text) {
+    private void deferTurn(long turnId, String text) {
         CompletableFuture<Void> completion = interruptionCompletion;
-        PendingAutomaticTurn pending = new PendingAutomaticTurn(text, completion);
+        PendingAutomaticTurn pending = new PendingAutomaticTurn(turnId, text, completion);
         pendingTurns.addLast(pending);
         completion.whenComplete((ignored, failure) -> {
             try {
@@ -431,7 +436,7 @@ final class BargeInTracker {
         while (!pendingTurns.isEmpty() && pendingTurns.peekFirst().completion().isDone()) {
             PendingAutomaticTurn pending = pendingTurns.removeFirst();
             if (!closed) {
-                callbacks.onTurnCompleted(pending.text());
+                callbacks.onTurnCompleted(pending.turnId(), pending.text());
             }
         }
     }
@@ -562,6 +567,7 @@ final class BargeInTracker {
         return cleaned.isEmpty() ? null : cleaned;
     }
 
-    private record PendingAutomaticTurn(String text, CompletableFuture<Void> completion) {
+    private record PendingAutomaticTurn(
+            long turnId, String text, CompletableFuture<Void> completion) {
     }
 }

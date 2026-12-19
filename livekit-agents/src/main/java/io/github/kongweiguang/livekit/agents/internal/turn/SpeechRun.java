@@ -17,6 +17,7 @@ import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer;
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer.SynchronizationResult;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
+import io.github.kongweiguang.livekit.agents.internal.speech.PlaybackResult;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.Llm;
@@ -65,18 +66,20 @@ public final class SpeechRun implements AutoCloseable {
     private final List<TaskGroup.Task> workers = new CopyOnWriteArrayList<>();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final AtomicBoolean finalizationClaimed = new AtomicBoolean();
-    private final CompletableFuture<SynchronizationResult> finalization = new CompletableFuture<>();
-    private final AtomicReference<SynchronizationResult> finalResult = new AtomicReference<>();
+    private final CompletableFuture<PlaybackResult> finalization = new CompletableFuture<>();
+    private final AtomicReference<PlaybackResult> finalResult = new AtomicReference<>();
     private final StringBuilder assistantText = new StringBuilder();
     private final ReentrantLock streamLock = new ReentrantLock();
     private final TranscriptSynchronizer synchronizer;
 
     private volatile AsyncStream<String> textStream;
+    private AsyncStream<LlmChunk> pendingSpeculativeStream;
     private TtsStream ttsStream;
     private AsyncStream<LlmChunk> llmStream;
     private volatile AutoCloseable playheadRegistration;
     private volatile boolean normalCompletion;
     private volatile boolean aborted;
+    private volatile boolean paused;
     private volatile boolean segmentStarted;
     private boolean ttsEnabled;
     private boolean inputFinished;
@@ -97,12 +100,16 @@ public final class SpeechRun implements AutoCloseable {
         this.agent = Objects.requireNonNull(agent, "agent");
         this.providers = ProviderSet.from(agent, environment.options());
         this.speechContext = Objects.requireNonNull(speechContext, "speechContext");
+        // B30: Keep playhead ledger/synchronizer active whenever playhead reporting is supported,
+        // even when remote caption output (textOutput) is disabled.
         this.synchronizer = providers.tts() != null
                 && environment.audioOutput() != null
                 && environment.audioOutput().supportsPlayheadReporting()
-                ? new TranscriptSynchronizer(environment.textOutput())
+                ? new TranscriptSynchronizer(
+                        environment.textOutput(), environment.errorReporter())
                 : null;
         this.textStream = request.textStream();
+        this.pendingSpeculativeStream = request.speculativeLlmStream();
         this.parentRegistration = parent.onCancel(this::abort);
     }
 
@@ -137,7 +144,9 @@ public final class SpeechRun implements AutoCloseable {
         try {
             beginSynchronizedSegment();
             startTtsWorkers();
-            if (providers.llm() == null && agent.llmNode().isEmpty()) {
+            if (providers.llm() == null
+                    && agent.llmNode().isEmpty()
+                    && request.speculativeLlmStream() == null) {
                 emitDirectText(request.text());
                 return finishSpeech();
             }
@@ -210,8 +219,12 @@ public final class SpeechRun implements AutoCloseable {
         }
     }
 
-    /** Opens one streaming completion and registers it only if interruption has not already won. */
+    /** Opens one streaming completion or reuses a verified pre-generated speculative stream. */
     private AsyncStream<LlmChunk> openLlmStream(ChatContext context) {
+        AsyncStream<LlmChunk> speculative = detachSpeculativeStream();
+        if (speculative != null) {
+            return registerLlmStream(speculative);
+        }
         LlmRequest llmRequest = buildLlmRequest(agent, context, cancellation);
         AsyncStream<LlmChunk> stream;
         if (agent.llmNode().isPresent()) {
@@ -227,6 +240,17 @@ public final class SpeechRun implements AutoCloseable {
         AsyncStream<LlmChunk> opened =
                 Objects.requireNonNull(stream, "llm.chat() returned null");
         return registerLlmStream(opened);
+    }
+
+    private AsyncStream<LlmChunk> detachSpeculativeStream() {
+        streamLock.lock();
+        try {
+            AsyncStream<LlmChunk> stream = pendingSpeculativeStream;
+            pendingSpeculativeStream = null;
+            return stream;
+        } finally {
+            streamLock.unlock();
+        }
     }
 
     /** Streams one model delta concurrently into TTS and the streaming transcript lane. */
@@ -262,19 +286,62 @@ public final class SpeechRun implements AutoCloseable {
                 : normalResult().committedText();
     }
 
-    /** Starts a fresh publisher/synchronizer segment and subscribes to monotonic playhead snapshots. */
+    /** Starts a fresh output/synchronizer segment so playhead cursors always begin at zero (B14). */
     private void beginSynchronizedSegment() {
         if (synchronizer == null) {
             return;
         }
+        // B14: Reset segment playhead accounting before subscribing to playhead snapshots.
+        environment.audioOutput().beginSegment();
         if (environment.textOutput() != null) {
             await(environment.textOutput().startSegment(), cancellation);
             cancellation.throwIfCancelled();
         }
         synchronizer.beginSegment();
         segmentStarted = true;
-        playheadRegistration = environment.audioOutput().onPlayhead(
-                position -> synchronizer.advancePlayhead(position));
+        playheadRegistration = environment.audioOutput().onPlayhead(position -> {
+            if (!paused) {
+                synchronizer.advancePlayhead(position);
+            }
+        });
+    }
+
+    /** Returns whether the attached audio output supports non-destructive pause and resume. */
+    public boolean supportsPauseResume() {
+        AudioOutput output = environment.audioOutput();
+        return output != null && output.supportsPauseResume();
+    }
+
+    /**
+     * Pauses audio playout and freezes caption releases without destroying buffered unplayed audio.
+     */
+    public CompletableFuture<PlaybackFinishedEvent> pausePlayout() {
+        AudioOutput output = environment.audioOutput();
+        if (output == null || !output.supportsPauseResume()) {
+            return CompletableFuture.failedFuture(
+                    new UnsupportedOperationException("AudioOutput does not support pause/resume"));
+        }
+        paused = true;
+        if (synchronizer != null) {
+            synchronizer.pause();
+        }
+        return output.pausePlayout();
+    }
+
+    /** Resumes playout and caption progression from the exact paused offset without duplicates. */
+    public CompletableFuture<Void> resumePlayout() {
+        AudioOutput output = environment.audioOutput();
+        if (output == null || !output.supportsPauseResume()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        paused = false;
+        CompletableFuture<Void> resumed = output.resumePlayout();
+        resumed.whenComplete((ignored, failure) -> {
+            if (failure == null && !aborted && synchronizer != null) {
+                synchronizer.resume();
+            }
+        });
+        return resumed;
     }
 
     /** Opens TTS off-loop and starts feeder/audio consumers before producing text. */
@@ -423,7 +490,7 @@ public final class SpeechRun implements AutoCloseable {
         return new PlaybackFinishedEvent(0, Duration.ZERO, false);
     }
 
-    /** Claims normal completion before publishing it, then flushes the full generated transcript. */
+    /** Claims normal completion and materializes {@link PlaybackResult} before caption waiting (B18). */
     private void finishNormal(PlaybackFinishedEvent playout) {
         if (!handle.markCompleted()) {
             throw new CancellationException("Speech generation is stale");
@@ -439,8 +506,9 @@ public final class SpeechRun implements AutoCloseable {
             return;
         }
         try {
-            SynchronizationResult result = synchronizer.finish(playout.playedDuration(), false);
-            synchronizer.awaitOutput();
+            SynchronizationResult synced = synchronizer.finish(playout.playedDuration(), false);
+            PlaybackResult result = PlaybackResult.completed(
+                    synced.committedText(), synced.playedPosition(), playout.playedSamples());
             finalResult.set(result);
             normalCompletion = true;
             finalization.complete(result);
@@ -451,12 +519,11 @@ public final class SpeechRun implements AutoCloseable {
     }
 
     /**
-     * Finishes an interrupted segment from the exact post-barrier playhead. Repeated callers share
-     * one result, and a normal completion that already won is never truncated or committed twice.
-     * An interruption that lands before {@code beginSegment()} finalizes an empty interrupted
-     * result instead of asking the synchronizer to finish a non-existent segment.
+     * Finishes an interrupted segment from the exact post-barrier playhead. Materializes the
+     * authoritative {@link PlaybackResult} before waiting on caption I/O so caption transport
+     * errors can never discard committed history (B18).
      */
-    public SynchronizationResult finishInterrupted(PlaybackFinishedEvent playout) {
+    public PlaybackResult finishInterruptedPlayback(PlaybackFinishedEvent playout) {
         if (synchronizer == null) {
             return null;
         }
@@ -471,8 +538,7 @@ public final class SpeechRun implements AutoCloseable {
             return awaitFinalization();
         }
         if (!segmentStarted) {
-            SynchronizationResult empty =
-                    new SynchronizationResult("", true, Duration.ZERO);
+            PlaybackResult empty = PlaybackResult.interrupted("", Duration.ZERO, 0L);
             finalResult.set(empty);
             finalization.complete(empty);
             return empty;
@@ -480,9 +546,11 @@ public final class SpeechRun implements AutoCloseable {
         Duration position = playout == null
                 ? environment.audioOutput().playedDuration()
                 : playout.playedDuration();
+        long playedSamples = playout == null ? 0L : playout.playedSamples();
         try {
-            SynchronizationResult result = synchronizer.finish(position, true);
-            synchronizer.awaitOutput();
+            SynchronizationResult synced = synchronizer.finish(position, true);
+            PlaybackResult result = PlaybackResult.interrupted(
+                    synced.committedText(), synced.playedPosition(), playedSamples);
             finalResult.set(result);
             finalization.complete(result);
             return result;
@@ -492,15 +560,50 @@ public final class SpeechRun implements AutoCloseable {
         }
     }
 
+    /** Compatibility wrapper returning the legacy synchronization record for interrupted runs. */
+    public SynchronizationResult finishInterrupted(PlaybackFinishedEvent playout) {
+        PlaybackResult result = finishInterruptedPlayback(playout);
+        if (result == null) {
+            return null;
+        }
+        awaitCaptionOutput();
+        return new SynchronizationResult(
+                result.committedText(), result.interrupted(), result.playedDuration());
+    }
+
+    /**
+     * Waits bounded for caption output after history has already been committed; failures are
+     * isolated via the non-fatal error reporter and never thrown (B18).
+     */
+    public void awaitCaptionOutput() {
+        if (synchronizer == null) {
+            return;
+        }
+        try {
+            synchronizer.awaitOutput();
+        } catch (Throwable failure) {
+            environment.errorReporter().accept(Exceptions.unwrap(failure));
+        }
+    }
+
     /** Joins the single shared finalization outcome created by normal or interrupted completion. */
-    private SynchronizationResult awaitFinalization() {
+    private PlaybackResult awaitFinalization() {
         return finalization.join();
     }
 
-    /** Returns the normal result only after its full transcript has been flushed. */
-    public SynchronizationResult normalResult() {
-        SynchronizationResult result = finalResult.get();
+    /** Returns the authoritative normal {@link PlaybackResult} once finalized. */
+    public PlaybackResult normalPlaybackResult() {
+        PlaybackResult result = finalResult.get();
         return normalCompletion ? result : null;
+    }
+
+    /** Returns the normal result only after normal completion won. */
+    public SynchronizationResult normalResult() {
+        PlaybackResult result = normalPlaybackResult();
+        return result == null
+                ? null
+                : new SynchronizationResult(
+                        result.committedText(), result.interrupted(), result.playedDuration());
     }
 
     /** Returns whether this run uses authoritative playhead-synchronized captions and history. */
@@ -545,6 +648,7 @@ public final class SpeechRun implements AutoCloseable {
         try {
             first = !aborted;
             aborted = true;
+            paused = false;
         } finally {
             streamLock.unlock();
         }
@@ -575,7 +679,7 @@ public final class SpeechRun implements AutoCloseable {
 
     /** Atomically detaches and closes every provider stream registered on this run. */
     private void closeStreams() {
-        List<AutoCloseable> closing = new ArrayList<>(3);
+        List<AutoCloseable> closing = new ArrayList<>(4);
         streamLock.lock();
         try {
             if (ttsStream != null) {
@@ -585,6 +689,10 @@ public final class SpeechRun implements AutoCloseable {
             if (llmStream != null) {
                 closing.add(llmStream);
                 llmStream = null;
+            }
+            if (pendingSpeculativeStream != null) {
+                closing.add(pendingSpeculativeStream);
+                pendingSpeculativeStream = null;
             }
             if (textStream != null) {
                 closing.add(textStream);

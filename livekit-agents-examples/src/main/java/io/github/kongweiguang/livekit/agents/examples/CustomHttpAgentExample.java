@@ -207,7 +207,7 @@ public final class CustomHttpAgentExample {
         String apiKey = envOrDefault(environment, "LIVEKIT_API_KEY", "devkey");
         String apiSecret = envOrDefault(environment, "LIVEKIT_API_SECRET", "secret");
         String identity = envOrDefault(environment, "LIVEKIT_IDENTITY", "java-agent");
-        String devToken = DevAccessToken.generate(apiKey, apiSecret, room, identity);
+        String devToken = DevAccessToken.generateAgent(apiKey, apiSecret, room, identity);
         return new Connection(url, devToken, room, true);
     }
 

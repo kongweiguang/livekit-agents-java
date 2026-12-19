@@ -476,7 +476,7 @@ public final class EchoVoiceAgentDemo {
                         "Set LIVEKIT_URL and LIVEKIT_TOKEN, or pass --dev for a local server");
             }
             String url = envUrl == null ? DEFAULT_DEV_URL : envUrl;
-            String token = DevAccessToken.generate(
+            String token = DevAccessToken.generateAgent(
                     DEFAULT_DEV_API_KEY,
                     DEFAULT_DEV_API_SECRET,
                     room,

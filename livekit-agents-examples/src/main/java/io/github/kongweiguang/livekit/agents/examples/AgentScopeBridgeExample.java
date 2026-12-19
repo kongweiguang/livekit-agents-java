@@ -348,7 +348,7 @@ public final class AgentScopeBridgeExample implements AutoCloseable {
         String room = configuredRoom == null ? DEFAULT_ROOM : configuredRoom;
         String token = env(environment, "LIVEKIT_TOKEN");
         if (token == null) {
-            token = DevAccessToken.generate(
+            token = DevAccessToken.generateAgent(
                     envOrDefault(environment, "LIVEKIT_API_KEY", "devkey"),
                     envOrDefault(environment, "LIVEKIT_API_SECRET", "secret"),
                     room,

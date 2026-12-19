@@ -33,6 +33,16 @@ public final class DevAccessToken {
         return generate(apiKey, apiSecret, roomName, identity, identity);
     }
 
+    /**
+     * Generates a dev token marked as {@code ParticipantKind.AGENT} so official LiveKit React
+     * frontends ({@code useVoiceAssistant}, session state orbs) recognize the Java agent.
+     */
+    public static String generateAgent(
+            String apiKey, String apiSecret, String roomName, String identity) {
+        return generate(apiKey, apiSecret, roomName, identity, identity,
+                true, true, true, true, DEFAULT_TTL_SECONDS);
+    }
+
     /** Generates a dev token with the given display name and default grants. */
     public static String generate(
             String apiKey,
@@ -93,6 +103,25 @@ public final class DevAccessToken {
             boolean canSubscribe,
             boolean canPublishData,
             long ttlSeconds) {
+        return generate(apiKey, apiSecret, roomName, identity, name,
+                canPublish, canSubscribe, canPublishData, false, ttlSeconds);
+    }
+
+    /**
+     * Validates all security- and routing-sensitive inputs before signing and optionally marks the
+     * token as a LiveKit agent participant ({@code kind: "agent"} and {@code video.agent: true}).
+     */
+    public static String generate(
+            String apiKey,
+            String apiSecret,
+            String roomName,
+            String identity,
+            String name,
+            boolean canPublish,
+            boolean canSubscribe,
+            boolean canPublishData,
+            boolean agent,
+            long ttlSeconds) {
         apiKey = requireNonBlank(apiKey, "apiKey");
         apiSecret = requireNonBlank(apiSecret, "apiSecret");
         roomName = requireNonBlank(roomName, "room");
@@ -114,12 +143,18 @@ public final class DevAccessToken {
         if (name != null && !name.isEmpty()) {
             payload.append("\"name\":\"").append(escape(name)).append("\",");
         }
+        if (agent) {
+            payload.append("\"kind\":\"agent\",");
+        }
         payload.append("\"nbf\":").append(now - 5).append(',')
                 .append("\"exp\":").append(expiresAt).append(',')
                 .append("\"video\":{")
                 .append("\"room\":\"").append(escape(roomName)).append("\",")
-                .append("\"roomJoin\":true,")
-                .append("\"canPublish\":").append(canPublish).append(',')
+                .append("\"roomJoin\":true,");
+        if (agent) {
+            payload.append("\"agent\":true,");
+        }
+        payload.append("\"canPublish\":").append(canPublish).append(',')
                 .append("\"canSubscribe\":").append(canSubscribe).append(',')
                 .append("\"canPublishData\":").append(canPublishData).append(',')
                 .append("\"canUpdateOwnMetadata\":true")

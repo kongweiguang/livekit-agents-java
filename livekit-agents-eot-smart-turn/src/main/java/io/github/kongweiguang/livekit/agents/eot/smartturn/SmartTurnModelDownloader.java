@@ -10,6 +10,7 @@ import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -122,10 +123,33 @@ public final class SmartTurnModelDownloader {
         return new Builder();
     }
 
-    /** Returns the default user-home cache directory for Smart Turn v3 models. */
+    /** Returns the default user-home cache directory for the official Smart Turn v3 model. */
     public static Path defaultCacheDirectory() {
         String home = System.getProperty("user.home", ".");
         return Path.of(home, ".cache", "livekit-agents", "smart-turn", DEFAULT_REVISION);
+    }
+
+    /**
+     * Returns the default cache directory for the given {@code repoId} and {@code revision}.
+     *
+     * <p>Official defaults ({@value #DEFAULT_REPO_ID} at {@value #DEFAULT_REVISION}) reuse {@link
+     * #defaultCacheDirectory()} to stay compatible with existing caches. Custom repositories or
+     * revisions are isolated under sanitized path segments with a short SHA-256 suffix so distinct
+     * inputs (such as {@code feature/a} vs {@code feature_a}) cannot collide or escape the cache
+     * root.
+     */
+    public static Path cacheDirectoryFor(String repoId, String revision) {
+        String cleanRepo = Builder.requireNonBlank(repoId, "repoId");
+        String cleanRevision = Builder.requireNonBlank(revision, "revision");
+        Path base = defaultCacheDirectory();
+        if (DEFAULT_REPO_ID.equals(cleanRepo) && DEFAULT_REVISION.equals(cleanRevision)) {
+            return base;
+        }
+        Path cacheRoot = base.getParent() != null ? base.getParent() : base;
+        return cacheRoot
+                .resolve("custom")
+                .resolve(safePathSegment(cleanRepo))
+                .resolve(safePathSegment(cleanRevision));
     }
 
     /** Returns the resolved download URL configured on this downloader. */
@@ -183,9 +207,12 @@ public final class SmartTurnModelDownloader {
         return downloadToFile(destination, cancellationToken);
     }
 
-    /** Downloads into the default user cache directory and returns the ONNX file path. */
+    /**
+     * Downloads into the cache directory derived from this downloader's repository and revision
+     * ({@link #cacheDirectoryFor(String, String)}) and returns the ONNX file path.
+     */
     public Path downloadToDefaultCache(CancellationToken cancellationToken) throws IOException {
-        return download(defaultCacheDirectory(), cancellationToken);
+        return download(cacheDirectoryFor(repoId, revision), cancellationToken);
     }
 
     /**
@@ -486,6 +513,22 @@ public final class SmartTurnModelDownloader {
         }
     }
 
+    private static String safePathSegment(String raw) {
+        String sanitized = raw.replaceAll("[^A-Za-z0-9._-]", "_");
+        while (sanitized.startsWith(".")) {
+            sanitized = "_" + sanitized.substring(1);
+        }
+        if (sanitized.isEmpty()) {
+            sanitized = "id";
+        }
+        if (sanitized.length() > 64) {
+            sanitized = sanitized.substring(0, 64);
+        }
+        byte[] digest = newSha256Digest().digest(raw.getBytes(StandardCharsets.UTF_8));
+        String hash = HexFormat.of().formatHex(digest).substring(0, 12);
+        return sanitized + "-" + hash;
+    }
+
     private static void moveIntoPlace(Path temp, Path destination) throws IOException {
         try {
             Files.move(
@@ -532,9 +575,10 @@ public final class SmartTurnModelDownloader {
         }
 
         /**
-         * Sets the repository revision segment used in the download URL. Note that callers using
-         * custom revisions should supply a matching directory to {@link #download(Path)} because
-         * {@link #defaultCacheDirectory()} is keyed only to {@value #DEFAULT_REVISION}.
+         * Sets the repository revision segment used in the download URL. {@link
+         * #downloadToDefaultCache(CancellationToken)} isolates custom revisions via {@link
+         * #cacheDirectoryFor(String, String)} so identical filenames never collide with {@value
+         * #DEFAULT_REVISION}.
          */
         public Builder revision(String revision) {
             this.revision = revision;

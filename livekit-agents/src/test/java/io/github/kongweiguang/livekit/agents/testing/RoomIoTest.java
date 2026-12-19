@@ -689,6 +689,60 @@ class RoomIoTest {
         roomIO.close();
     }
 
+    /** P1-F: RoomOptions exposes outputSubscriberTimeout (default ZERO) and wires it to RoomIO. */
+    @Test
+    void roomOptionsConfiguresOutputSubscriberTimeoutAndBackwardCompatConstructor()
+            throws Exception {
+        RoomOptions defaults = RoomOptions.defaults();
+        assertThat(defaults.outputSubscriberTimeout()).isEqualTo(Duration.ZERO);
+
+        RoomOptions compat = new RoomOptions(
+                defaults.participantIdentity(),
+                defaults.participantKinds(),
+                defaults.inputSampleRate(),
+                defaults.inputChannels(),
+                defaults.inputFrameSizeMs(),
+                defaults.outputSampleRate(),
+                defaults.outputChannels(),
+                defaults.noiseCancellation(),
+                defaults.textInputEnabled(),
+                defaults.transcriptionEnabled(),
+                defaults.syncTranscription(),
+                defaults.closeOnDisconnect());
+        assertThat(compat.outputSubscriberTimeout()).isEqualTo(Duration.ZERO);
+
+        RoomOptions configured = RoomOptions.builder()
+                .outputSubscriberTimeout(Duration.ofMillis(60))
+                .build();
+        assertThat(configured.toBuilder().build().outputSubscriberTimeout())
+                .isEqualTo(Duration.ofMillis(60));
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> RoomOptions.builder().outputSubscriberTimeout(Duration.ofMillis(-1)))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        FakeTransport transport = new FakeTransport();
+        transport.subscription = new CompletableFuture<>();
+        FakeHooks hooks = new FakeHooks();
+        RoomIO roomIO = new RoomIO(transport, configured, hooks);
+        List<io.github.kongweiguang.livekit.agents.voice.AudioOutput.RecoveryOutcome> outcomes =
+                new CopyOnWriteArrayList<>();
+        CountDownLatch negativeOutcome = new CountDownLatch(1);
+        roomIO.audioOutput().onRecoveryOutcome(outcome -> {
+            outcomes.add(outcome);
+            if (!outcome.recovered()) {
+                negativeOutcome.countDown();
+            }
+        });
+        roomIO.start().join();
+        assertThat(negativeOutcome.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(outcomes).singleElement().satisfies(outcome -> {
+            assertThat(outcome.epoch()).isZero();
+            assertThat(outcome.recovered()).isFalse();
+            assertThat(outcome.cause()).isInstanceOf(java.util.concurrent.TimeoutException.class);
+        });
+        roomIO.close();
+    }
+
     private static void awaitLatch(CountDownLatch latch) {
         try {
             if (!latch.await(2, TimeUnit.SECONDS)) {

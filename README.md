@@ -488,24 +488,38 @@ transcription UI, and text chat):
   `SpeechHandle`, and monotonically advancing lifecycle generations (never rolled back on handoff
   failure).
 - **Explicit turn state machine** — `IDLE -> SPEAKING -> PAUSING -> ENDPOINTING -> COMMITTING -> IDLE`
-  with `(turnId, speechRevision, transcriptRevision)` fencing ensures each `turnId` commits at most
-  once under normal event flows.
+  with `(turnId, speechRevision, transcriptRevision)` fencing and segment `audioEndSample`
+  attribution so delayed finals from earlier utterances do not append to or finalize a newer speech
+  revision. Each `turnId` commits at most once under normal event flows, and the first accepted
+  event's detected language is retained across turn initialization.
 - **Per-run playback cursors & generation fencing** — `ParticipantAudioOutput` tracks a global
   monotonic sample cursor while each `SpeechRun` uses an isolated `PlaybackSegment(startSample)`
-  and monotonic segment generation token so revoked TTS workers cannot leak post-clear audio.
+  and monotonic segment generation token. Custom `AudioOutput` implementations are wrapped by a
+  lock-serialized runtime generation gate so revoked TTS workers cannot submit post-clear frames.
 - **Three-stage speech finalization** — `SpeechScheduler` releases a run only after provider work,
-  output barrier, and `ChatContext` commit all complete; synchronized and unsynchronized caption
-  I/O route through bounded `TranscriptOutputTail` isolation so caption failures never swallow
-  committed conversation history. `RoomOptions.syncTranscription` controls caption pacing
-  independently of playhead-accurate barge-in truncation, and `InterruptionOptions.backchannelBoundaryEnd()`
-  suppresses late-turn backchannels using remaining queued output duration.
-- **Recoverable native output** — control commands (`clear`/`abort`/`close`) bypass subscriber
-  blocking, native `captureFrame` timeouts trigger output recovery wired to `SpeechScheduler`, and
-  unrecoverable failures emit `ErrorOccurred` and close the session instead of wedging it.
-- **Dedicated EOT actor & ordered VAD delivery** — streaming EOT runs on a dedicated single
-  virtual-thread actor with immediate off-lock cancellation so stalled provider calls never block
-  `SessionLoop` or `close()`. VAD progress coalescing seals trailing progress batches before speech
-  boundaries to preserve causal order.
+  output barrier, and `ChatContext` commit all complete, and unconditionally disposes unclaimed
+  request streams if cancelled before execution begins. Caption initialization runs asynchronously
+  and synchronized/unsynchronized caption I/O route through bounded `TranscriptOutputTail` isolation
+  so hanging, cancelled, or throwing captions never block TTS startup or swallow committed history.
+  `RoomOptions.syncTranscription` controls caption pacing independently of playhead-accurate
+  barge-in truncation, and `InterruptionOptions.backchannelBoundaryEnd()` suppresses late-turn
+  backchannels using remaining queued output duration.
+- **Epoch-reconciled recoverable output** — control commands (`clear`/`abort`/`close`) bypass
+  subscriber blocking; native `captureFrame` timeouts trigger output recovery tagged with the
+  output-source epoch so `SpeechScheduler` ignores stale barrier failures from an already-recovered
+  epoch regardless of callback order. Unrecoverable failures emit `ErrorOccurred` and close the
+  session cleanly.
+- **Dedicated EOT actor, canonical sample clock & ordered VAD delivery** — streaming EOT runs on a
+  dedicated single virtual-thread actor that preserves FIFO ordering across queued PCM audio and
+  speech/predict commands while keeping cancellation/close out-of-band with asynchronous off-loop
+  provider-token revocation. VAD boundary coordinates normalize to canonical 16 kHz session sample
+  origins (including shared-VAD handoffs and 8 kHz detectors) with discontinuity-aware wall-clock
+  anchoring, and VAD progress coalescing seals trailing progress batches before speech boundaries to
+  preserve causal order.
+- **Lifecycle-fenced hooks & reentrancy** — failed-enter handoff rollbacks invalidate the failed
+  agent's queued hooks before restoring the previous agent, and reentrant `generateReply(...)`
+  calls inside `onUserTurnCompleted` commit and schedule directly without recursively re-invoking
+  the hook.
 - **No virtual-thread monitor pinning (core offline harness)** — internal locks use `ReentrantLock`
   rather than `synchronized`, verified for core offline flows by `JfrVirtualThreadPinningTest`
   (native FFI libraries and external third-party providers are outside offline JFR test scope).

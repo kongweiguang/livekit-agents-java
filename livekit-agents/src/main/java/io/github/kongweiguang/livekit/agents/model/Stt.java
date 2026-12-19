@@ -73,15 +73,28 @@ public interface Stt {
         }
     }
 
-    /** A recognition transition or transcript update. */
-    record SpeechEvent(Type type, SpeechData data) {
+    /**
+     * A recognition transition or transcript update.
+     *
+     * <p>{@code audioEndSample} carries the exclusive canonical sample end of the recognized
+     * segment when supplied by the stream/adapter, or {@code -1} when unknown.
+     */
+    record SpeechEvent(Type type, SpeechData data, long audioEndSample) {
         public SpeechEvent {
             Objects.requireNonNull(type, "type");
             Objects.requireNonNull(data, "data");
+            if (audioEndSample < -1L) {
+                throw new IllegalArgumentException(
+                        "audioEndSample must be >= -1: " + audioEndSample);
+            }
+        }
+
+        public SpeechEvent(Type type, SpeechData data) {
+            this(type, data, -1L);
         }
 
         public SpeechEvent(Type type) {
-            this(type, new SpeechData("", 0.0));
+            this(type, new SpeechData("", 0.0), -1L);
         }
 
         public static SpeechEvent interim(String text) {

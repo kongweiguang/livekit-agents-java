@@ -40,6 +40,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -128,20 +129,54 @@ public final class AgentScopeBridgeExample implements AutoCloseable {
 
     /**
      * Loads the bundled Silero VAD v5 ONNX model (250 ms default silence) and optionally loads
-     * {@link SmartTurnDetector} when {@code SMART_TURN_MODEL_DIR} is set. The caller owns this
-     * instance and closes it after the session to release ONNX handles.
+     * {@link SmartTurnDetector} when {@code SMART_TURN_MODEL_DIR} is set. Failures loading the
+     * optional turn detector log a warning and fall back to VAD mode ({@code null}); any unexpected
+     * failure during construction closes the loaded VAD before propagating.
      */
     public AgentScopeBridgeExample(ExternalAgent externalAgent) {
+        this(
+                externalAgent,
+                System.getenv(),
+                SileroVad::load,
+                AgentScopeBridgeExample::loadTurnDetector);
+    }
+
+    /** Package-private constructor seam for verifying optional-EOT fallback and VAD cleanup. */
+    AgentScopeBridgeExample(
+            ExternalAgent externalAgent,
+            Map<String, String> environment,
+            Supplier<SileroVad> vadSupplier,
+            TurnDetectorLoader turnDetectorLoader) {
         this.externalAgent = Objects.requireNonNull(externalAgent, "externalAgent");
-        SileroVad loadedVad = SileroVad.load();
+        Objects.requireNonNull(environment, "environment");
+        Objects.requireNonNull(vadSupplier, "vadSupplier");
+        Objects.requireNonNull(turnDetectorLoader, "turnDetectorLoader");
+        SileroVad loadedVad = Objects.requireNonNull(vadSupplier.get(), "vad");
+        boolean initialized = false;
         try {
-            this.turnDetector = loadTurnDetector(System.getenv());
-        } catch (IOException failure) {
-            loadedVad.close();
-            throw new IllegalStateException(
-                    "Failed to load Smart Turn detector from " + SMART_TURN_MODEL_DIR_ENV, failure);
+            TurnDetector loadedTurnDetector;
+            try {
+                loadedTurnDetector = turnDetectorLoader.load(environment);
+            } catch (Exception failure) {
+                LOGGER.warn(
+                        "Failed to load SmartTurnDetector from {}; falling back to VAD mode",
+                        SMART_TURN_MODEL_DIR_ENV,
+                        unwrap(failure));
+                loadedTurnDetector = null;
+            }
+            this.turnDetector = loadedTurnDetector;
+            this.vad = loadedVad;
+            initialized = true;
+        } finally {
+            if (!initialized) {
+                loadedVad.close();
+            }
         }
-        this.vad = loadedVad;
+    }
+
+    @FunctionalInterface
+    interface TurnDetectorLoader {
+        TurnDetector load(Map<String, String> environment) throws IOException;
     }
 
     /**

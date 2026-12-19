@@ -18,6 +18,7 @@ import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.engine.AgentHookExecutor.HookOutcome;
 import io.github.kongweiguang.livekit.agents.internal.engine.AgentHookExecutor.UserTurnReservation;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
+import io.github.kongweiguang.livekit.agents.internal.roomio.ParticipantAudioOutput;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
 import io.github.kongweiguang.livekit.agents.internal.speech.PlaybackResult;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
@@ -54,8 +55,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 
 /**
  * Single streaming/manual voice engine coordinating loop-confined turns, streaming audio EOT,
@@ -80,7 +83,7 @@ public final class PipelineEngine implements TurnEngine {
     private final ConcurrentHashMap<Long, SpeechExecutionSlot> speechSlots =
             new ConcurrentHashMap<>();
     private volatile ActiveSpeechPolicy activePolicy;
-    private volatile Runnable outputBarrierRecovery = () -> { };
+    private volatile LongConsumer outputBarrierRecovery = ignored -> { };
     private volatile boolean syncTranscription = true;
 
     private Context context;
@@ -154,9 +157,18 @@ public final class PipelineEngine implements TurnEngine {
         this.preemptiveGeneration = new PreemptiveGeneration(tasks);
     }
 
-    /** Installs the loop-confined callback that lifts the scheduler output barrier after recovery (P0-01). */
-    public void setOutputBarrierRecovery(Runnable recoveryCallback) {
-        this.outputBarrierRecovery = recoveryCallback == null ? () -> { } : recoveryCallback;
+    /**
+     * Installs the epoch-aware loop-confined callback that lifts the scheduler output barrier after
+     * recovery (P0-01 / P0-A / B17).
+     */
+    public void setOutputBarrierRecovery(LongConsumer recoveryCallback) {
+        this.outputBarrierRecovery = recoveryCallback == null ? ignored -> { } : recoveryCallback;
+    }
+
+    /** Returns the active output source's monotonic recovery epoch, or {@code 0L} when absent. */
+    public long currentOutputEpoch() {
+        AudioOutput output = audioOutput;
+        return output == null ? 0L : output.currentOutputEpoch();
     }
 
     /** Sets whether captions pace against playhead (from {@code RoomOptions.syncTranscription}). */
@@ -176,7 +188,8 @@ public final class PipelineEngine implements TurnEngine {
         ensureLoop();
         this.agent = Objects.requireNonNull(agent, "agent");
         this.audioInput = audioInput;
-        this.audioOutput = audioOutput;
+        AudioOutput effectiveOutput = wrapAudioOutput(audioOutput);
+        this.audioOutput = effectiveOutput;
         this.activityGeneration = context.activityGeneration();
         this.handoffTransition = false;
         this.speakingGeneration = -1L;
@@ -188,20 +201,21 @@ public final class PipelineEngine implements TurnEngine {
         this.speechEnvironment = new SpeechRun.Environment(
                 options,
                 tasks,
-                audioOutput,
+                effectiveOutput,
                 textOutput,
                 this::transitionSpeechState,
                 this::reportProviderFailure,
-                syncTranscription);
+                syncTranscription,
+                context::chatContext);
         if (this.hookExecutor == null) {
             this.hookExecutor = new AgentHookExecutor(
                     session, tasks, context.events(), userdata);
         }
         // P0-01: Wire end-to-end audio recovery outcomes into scheduler fence & fatal termination.
         closeQuietly(this.recoveryRegistration);
-        this.recoveryRegistration = audioOutput == null
+        this.recoveryRegistration = effectiveOutput == null
                 ? null
-                : audioOutput.onRecoveryOutcome(this::onAudioRecoveryOutcome);
+                : effectiveOutput.onRecoveryOutcome(this::onAudioRecoveryOutcome);
         if (audioInput != null && InputPump.needsInput(effective)) {
             this.inputPump = newInputPump();
             inputPump.start(agent, effective);
@@ -583,7 +597,7 @@ public final class PipelineEngine implements TurnEngine {
                     return;
                 }
                 if (outcome.recovered()) {
-                    outputBarrierRecovery.run();
+                    outputBarrierRecovery.accept(outcome.epoch());
                 } else {
                     Throwable cause = outcome.cause() == null
                             ? new IllegalStateException("Audio output recovery failed")
@@ -1214,6 +1228,206 @@ public final class PipelineEngine implements TurnEngine {
             } finally {
                 lock.unlock();
             }
+        }
+    }
+
+    /** Wraps custom outputs with a lock-serialized segment generation fence (P0-E). */
+    private static AudioOutput wrapAudioOutput(AudioOutput raw) {
+        if (raw == null
+                || raw instanceof ParticipantAudioOutput
+                || raw instanceof GenerationFencedAudioOutput) {
+            return raw;
+        }
+        return new GenerationFencedAudioOutput(raw);
+    }
+
+    /**
+     * Runtime-owned generation gate for custom {@link AudioOutput} implementations that do not
+     * enforce segment generations natively (P0-E). Serializes frame/flush admission with clear
+     * revocation under a single {@link ReentrantLock} so suspended old TTS workers cannot submit
+     * post-clear audio.
+     */
+    private static final class GenerationFencedAudioOutput implements AudioOutput {
+        private final AudioOutput delegate;
+        private final ReentrantLock gateLock = new ReentrantLock();
+        private long activeGeneration;
+        private long activeDelegateGeneration;
+        private long lastRevokedGeneration = -1L;
+
+        private GenerationFencedAudioOutput(AudioOutput delegate) {
+            this.delegate = Objects.requireNonNull(delegate, "delegate");
+        }
+
+        @Override
+        public int sampleRate() {
+            return delegate.sampleRate();
+        }
+
+        @Override
+        public int numChannels() {
+            return delegate.numChannels();
+        }
+
+        @Override
+        public long currentOutputEpoch() {
+            return delegate.currentOutputEpoch();
+        }
+
+        @Override
+        public CompletableFuture<Void> captureFrame(
+                io.github.kongweiguang.livekit.rtc.audio.AudioFrame frame) {
+            gateLock.lock();
+            try {
+                if (activeGeneration <= lastRevokedGeneration) {
+                    return rejectedFuture(activeGeneration);
+                }
+                return delegate.captureFrame(frame, activeDelegateGeneration);
+            } finally {
+                gateLock.unlock();
+            }
+        }
+
+        @Override
+        public CompletableFuture<Void> captureFrame(
+                io.github.kongweiguang.livekit.rtc.audio.AudioFrame frame, long generation) {
+            gateLock.lock();
+            try {
+                if (generation != activeGeneration || generation <= lastRevokedGeneration) {
+                    return rejectedFuture(generation);
+                }
+                return delegate.captureFrame(frame, activeDelegateGeneration);
+            } finally {
+                gateLock.unlock();
+            }
+        }
+
+        @Override
+        public CompletableFuture<Void> flush() {
+            gateLock.lock();
+            try {
+                if (activeGeneration <= lastRevokedGeneration) {
+                    return rejectedFuture(activeGeneration);
+                }
+                return delegate.flush(activeDelegateGeneration);
+            } finally {
+                gateLock.unlock();
+            }
+        }
+
+        @Override
+        public CompletableFuture<Void> flush(long generation) {
+            gateLock.lock();
+            try {
+                if (generation != activeGeneration || generation <= lastRevokedGeneration) {
+                    return rejectedFuture(generation);
+                }
+                return delegate.flush(activeDelegateGeneration);
+            } finally {
+                gateLock.unlock();
+            }
+        }
+
+        @Override
+        public CompletableFuture<Void> clearQueue() {
+            gateLock.lock();
+            try {
+                lastRevokedGeneration = Math.max(lastRevokedGeneration, activeGeneration);
+            } finally {
+                gateLock.unlock();
+            }
+            return delegate.clearQueue();
+        }
+
+        @Override
+        public CompletableFuture<PlaybackFinishedEvent> clearBufferAndWait() {
+            gateLock.lock();
+            try {
+                lastRevokedGeneration = Math.max(lastRevokedGeneration, activeGeneration);
+            } finally {
+                gateLock.unlock();
+            }
+            return delegate.clearBufferAndWait();
+        }
+
+        @Override
+        public CompletableFuture<PlaybackFinishedEvent> waitForPlayout() {
+            return delegate.waitForPlayout();
+        }
+
+        @Override
+        public void beginSegment() {
+            long delegateGen = delegate.beginSegmentGeneration();
+            gateLock.lock();
+            try {
+                activeGeneration = Math.max(activeGeneration + 1L, Math.max(0L, delegateGen));
+                activeDelegateGeneration = delegateGen;
+            } finally {
+                gateLock.unlock();
+            }
+        }
+
+        @Override
+        public long beginSegmentGeneration() {
+            long delegateGen = delegate.beginSegmentGeneration();
+            gateLock.lock();
+            try {
+                activeGeneration = Math.max(activeGeneration + 1L, Math.max(0L, delegateGen));
+                activeDelegateGeneration = delegateGen;
+                return activeGeneration;
+            } finally {
+                gateLock.unlock();
+            }
+        }
+
+        @Override
+        public boolean supportsPauseResume() {
+            return delegate.supportsPauseResume();
+        }
+
+        @Override
+        public CompletableFuture<PlaybackFinishedEvent> pausePlayout() {
+            return delegate.pausePlayout();
+        }
+
+        @Override
+        public CompletableFuture<Void> resumePlayout() {
+            return delegate.resumePlayout();
+        }
+
+        @Override
+        public boolean supportsPlayheadReporting() {
+            return delegate.supportsPlayheadReporting();
+        }
+
+        @Override
+        public Duration playedDuration() {
+            return delegate.playedDuration();
+        }
+
+        @Override
+        public Duration queuedDuration() {
+            return delegate.queuedDuration();
+        }
+
+        @Override
+        public AutoCloseable onPlayhead(Consumer<Duration> listener) {
+            return delegate.onPlayhead(listener);
+        }
+
+        @Override
+        public AutoCloseable onRecoveryOutcome(Consumer<RecoveryOutcome> listener) {
+            return delegate.onRecoveryOutcome(listener);
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
+
+        private static CompletableFuture<Void> rejectedFuture(long generation) {
+            return CompletableFuture.failedFuture(
+                    new CancellationException(
+                            "Audio output segment generation revoked: " + generation));
         }
     }
 

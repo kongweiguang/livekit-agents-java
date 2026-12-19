@@ -16,6 +16,7 @@ import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -39,20 +40,37 @@ public final class SpeechScheduler implements AutoCloseable {
     private final SessionLoop loop;
     private final TaskGroup tasks;
     private final TurnEngine engine;
+    private final LongSupplier currentOutputEpochSupplier;
     private final PriorityQueue<PendingSpeech> pending = new PriorityQueue<>(ORDER);
 
     private ActiveSpeech active;
     private long nextGeneration;
     private long speechGeneration;
     private long nextSequence;
+    private long lastRecoveredEpoch = -1L;
+    private long latestFailedEpoch = -1L;
     private boolean closed;
     private boolean outputBarrierFailed;
 
     /** Creates a scheduler whose mutable state is owned exclusively by the supplied loop. */
     public SpeechScheduler(SessionLoop loop, TaskGroup tasks, TurnEngine engine) {
+        this(loop, tasks, engine, () -> 0L);
+    }
+
+    /**
+     * Creates a scheduler reading the authoritative output-source epoch so barrier failures and
+     * asynchronous recovery outcomes reconcile regardless of delivery order (P0-A / B17).
+     */
+    public SpeechScheduler(
+            SessionLoop loop,
+            TaskGroup tasks,
+            TurnEngine engine,
+            LongSupplier currentOutputEpochSupplier) {
         this.loop = Objects.requireNonNull(loop, "loop");
         this.tasks = Objects.requireNonNull(tasks, "tasks");
         this.engine = Objects.requireNonNull(engine, "engine");
+        this.currentOutputEpochSupplier = Objects.requireNonNull(
+                currentOutputEpochSupplier, "currentOutputEpochSupplier");
     }
 
     /**
@@ -126,16 +144,28 @@ public final class SpeechScheduler implements AutoCloseable {
     }
 
     /**
-     * Clears the failed output-barrier fence after the audio output recovers from a transient
-     * native timeout or device reset, and resumes pumping queued speech if the slot is free.
+     * Clears the failed output-barrier fence for the latest failed output epoch and resumes pumping
+     * queued speech if the slot is free.
      */
     public void recoverOutputBarrier() {
         ensureLoop();
-        if (!outputBarrierFailed) {
-            return;
+        recoverOutputBarrier(latestFailedEpoch);
+    }
+
+    /**
+     * Records successful recovery for {@code recoveredEpoch} even if {@link #isOutputBarrierFailed()}
+     * is currently {@code false}, preventing an in-flight barrier failure from the same or earlier
+     * epoch from permanently relatching the scheduler once it finishes finalizing (P0-A / B17).
+     */
+    public void recoverOutputBarrier(long recoveredEpoch) {
+        ensureLoop();
+        if (recoveredEpoch > lastRecoveredEpoch) {
+            lastRecoveredEpoch = recoveredEpoch;
         }
-        outputBarrierFailed = false;
-        if (!closed && active == null) {
+        if (outputBarrierFailed && latestFailedEpoch <= lastRecoveredEpoch) {
+            outputBarrierFailed = false;
+        }
+        if (!outputBarrierFailed && !closed && active == null) {
             pump();
         }
     }
@@ -245,14 +275,19 @@ public final class SpeechScheduler implements AutoCloseable {
                 try {
                     token.throwIfCancelled();
                     engine.executeSpeech(handle, next.request(), token);
+                    next.request().disposeUnclaimedResources();
                     if (!handle.isDone()) {
                         handle.complete();
                     }
                 } catch (CancellationException cancelled) {
+                    next.request().disposeUnclaimedResources();
                     handle.interrupt();
                 } catch (Throwable failure) {
+                    next.request().disposeUnclaimedResources();
                     handle.fail(failure);
                 } finally {
+                    // P0-D: Always release unclaimed request streams even if cancelled before SpeechRun.
+                    next.request().disposeUnclaimedResources();
                     onTaskFinishedAsync(execution);
                 }
             });
@@ -303,6 +338,7 @@ public final class SpeechScheduler implements AutoCloseable {
     /** Runs handle interruption, engine output barrier, and interrupted prefix commit off-loop. */
     private void executeInterruptBarrier(ActiveSpeech execution) {
         Throwable barrierFailure = null;
+        long failureEpoch = safeCurrentOutputEpoch();
         try {
             execution.handle().interrupt();
             if (execution.handle().isInterrupted()) {
@@ -316,7 +352,15 @@ public final class SpeechScheduler implements AutoCloseable {
             barrierFailure = Exceptions.unwrap(failure);
             execution.handle().failPlayout(barrierFailure);
         }
-        onBarrierFinishedAsync(execution, barrierFailure);
+        onBarrierFinishedAsync(execution, barrierFailure, failureEpoch);
+    }
+
+    private long safeCurrentOutputEpoch() {
+        try {
+            return Math.max(0L, currentOutputEpochSupplier.getAsLong());
+        } catch (Throwable ignored) {
+            return 0L;
+        }
     }
 
     /** Captures all accepted handles before clearing queues so close cannot strand a handle. */
@@ -405,13 +449,15 @@ public final class SpeechScheduler implements AutoCloseable {
     }
 
     /** Reports completion of the interruption output barrier and prefix history commit to the loop. */
-    private void onBarrierFinishedAsync(ActiveSpeech execution, Throwable barrierFailure) {
+    private void onBarrierFinishedAsync(
+            ActiveSpeech execution, Throwable barrierFailure, long failureEpoch) {
         try {
             loop.execute(() -> {
                 execution.outputBarrierFinished = true;
                 execution.historyFinalized = true;
                 if (barrierFailure != null && execution.barrierFailure == null) {
                     execution.barrierFailure = barrierFailure;
+                    execution.outputEpoch = failureEpoch;
                 }
                 tryFinalizeActive(execution);
             });
@@ -421,6 +467,7 @@ public final class SpeechScheduler implements AutoCloseable {
                 execution.historyFinalized = true;
                 if (barrierFailure != null && execution.barrierFailure == null) {
                     execution.barrierFailure = barrierFailure;
+                    execution.outputEpoch = failureEpoch;
                 }
             }
             finishExecutionOffLoop(execution);
@@ -459,8 +506,14 @@ public final class SpeechScheduler implements AutoCloseable {
         engine.onSpeechFinalized(execution.handle().generation());
         Throwable failure = execution.barrierFailure;
         if (failure != null && !closed) {
-            outputBarrierFailed = true;
-            cancelQueued(drainPending());
+            latestFailedEpoch = Math.max(latestFailedEpoch, execution.outputEpoch);
+            if (execution.outputEpoch > lastRecoveredEpoch) {
+                outputBarrierFailed = true;
+                cancelQueued(drainPending());
+            } else {
+                // Recovery already succeeded for this or a newer output epoch (P0-A / B17).
+                pump();
+            }
         } else if (failure == null) {
             if (execution.outputBarrierStarted && outputBarrierFailed) {
                 outputBarrierFailed = false;
@@ -533,6 +586,7 @@ public final class SpeechScheduler implements AutoCloseable {
         private volatile boolean outputBarrierFinished;
         private volatile boolean historyFinalized;
         private volatile Throwable barrierFailure;
+        private volatile long outputEpoch;
         private boolean finalized;
 
         private ActiveSpeech(DefaultSpeechHandle handle, SpeechRequest request) {

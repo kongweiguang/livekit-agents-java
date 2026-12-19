@@ -297,9 +297,9 @@ class SileroVadTest {
             stream.endInput();
 
             List<VadEvent> inferences = eventsOfType(drain(stream), Type.INFERENCE_DONE);
-            assertThat(inferences).hasSize(18);
-            assertThat(inferences.getLast().sampleIndex()).isEqualTo(18 * 512L);
-            assertThat(inferences.getLast().timestamp()).isEqualTo(Duration.ofMillis(18 * 32L));
+            assertThat(inferences).hasSize(19);
+            assertThat(inferences.getLast().sampleIndex()).isEqualTo(9_600L);
+            assertThat(inferences.getLast().timestamp()).isEqualTo(Duration.ofMillis(600));
         }
     }
 
@@ -381,7 +381,14 @@ class SileroVadTest {
             for (Supplier<StreamResult> task : tasks) {
                 futures.add(executor.submit(task::get));
             }
-            int[] expectedWindows = {15, 15, 20, 15};
+            int[] expectedWindows = {16, 16, 20, 16};
+            // 8 kHz -> 16 kHz linear upsampling holds back one fractional tail sample (7999/16000 s).
+            Duration[] expectedTimestamps = {
+                Duration.ofMillis(500),
+                Duration.ofMillis(500),
+                Duration.ofMillis(640),
+                Duration.ofNanos(499_937_500L)
+            };
             for (int index = 0; index < futures.size(); index++) {
                 StreamResult result = futures.get(index).get(20, TimeUnit.SECONDS);
                 assertThat(result.events())
@@ -393,7 +400,7 @@ class SileroVadTest {
                         result.events(), Type.INFERENCE_DONE);
                 assertThat(inference).hasSize(expectedWindows[index]);
                 assertThat(inference.getLast().timestamp())
-                        .isEqualTo(Duration.ofMillis(32L * expectedWindows[index]));
+                        .isEqualTo(expectedTimestamps[index]);
                 assertThat(inference).allSatisfy(event ->
                         assertThat(event.probability()).isLessThan(0.1));
             }
@@ -422,6 +429,10 @@ class SileroVadTest {
             VadStream tailOnly = vad.openStream(CancellationToken.none());
             tailOnly.pushFrame(AudioFrame.create(16000, 1, 100));
             tailOnly.endInput();
+            VadEvent tailEvent = tailOnly.events().next().orElseThrow();
+            assertThat(tailEvent.type()).isEqualTo(Type.INFERENCE_DONE);
+            assertThat(tailEvent.sampleIndex()).isEqualTo(100L);
+            assertThat(tailEvent.speaking()).isFalse();
             assertThat(tailOnly.events().next()).isEmpty();
             assertThat(tailOnly.events().isEnded()).isTrue();
             tailOnly.close();
@@ -542,6 +553,46 @@ class SileroVadTest {
             assertThat(end.sampleIndex()).isEqualTo(712L);
             assertThat(end.speaking()).isFalse();
             assertThat(end.speechDuration()).isEqualTo(Duration.ofNanos(Math.round(712.0 / 16_000.0 * 1_000_000_000.0)));
+        }
+    }
+
+    @Test
+    void endInputEvaluatesPartialTailForTentativeSpeechCrossingOnsetThreshold() {
+        List<float[]> seenTail = new ArrayList<>();
+        try (SileroVad vad = SileroVad.withProbabilityModel(SileroVadOptions.defaults(), state -> {
+            float[] input = state.inputBuffer();
+            seenTail.add(Arrays.copyOfRange(input, state.contextSize(), input.length));
+            return 0.95f;
+        })) {
+            VadStream stream = vad.openStream(CancellationToken.none());
+            // 32 ms (512 samples) + 24 ms partial tail (384 samples) = 56 ms >= 50 ms onset
+            stream.pushFrame(signalFrame(16_000, 1, 512, (short) 2000));
+            stream.pushFrame(signalFrame(16_000, 1, 384, (short) 4000));
+            stream.endInput();
+
+            List<VadEvent> events = drain(stream);
+            assertThat(events).extracting(VadEvent::type)
+                    .containsExactly(
+                            Type.INFERENCE_DONE,
+                            Type.INFERENCE_DONE,
+                            Type.START_OF_SPEECH,
+                            Type.END_OF_SPEECH);
+            assertThat(seenTail).hasSize(2);
+            float[] paddedTail = seenTail.get(1);
+            assertThat(paddedTail).hasSize(512);
+            assertThat(paddedTail[0]).isGreaterThan(0.05f);
+            assertThat(paddedTail[383]).isGreaterThan(0.05f);
+            for (int i = 384; i < paddedTail.length; i++) {
+                assertThat(paddedTail[i]).isZero();
+            }
+            VadEvent start = events.get(2);
+            assertThat(start.sampleIndex()).isEqualTo(896L);
+            assertThat(start.speaking()).isTrue();
+            assertThat(start.speechDuration()).isEqualTo(Duration.ofMillis(56));
+            VadEvent end = events.get(3);
+            assertThat(end.sampleIndex()).isEqualTo(896L);
+            assertThat(end.speaking()).isFalse();
+            assertThat(end.speechDuration()).isEqualTo(Duration.ofMillis(56));
         }
     }
 

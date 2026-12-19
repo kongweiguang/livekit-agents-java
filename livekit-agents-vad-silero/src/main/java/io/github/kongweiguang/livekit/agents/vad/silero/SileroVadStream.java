@@ -163,9 +163,9 @@ final class SileroVadStream implements Vad.VadStream {
     }
 
     /**
-     * Drains all complete pending windows, zero-pads and scores one final partial window when
-     * speech is still active at EOF, and emits a closing {@code END_OF_SPEECH} if speech has not
-     * already ended before completing the output stream.
+     * Drains all complete pending windows, zero-pads and scores any non-empty trailing partial
+     * window (including tentative speech that may cross {@code minSpeechDuration} at EOF), and
+     * emits a closing {@code END_OF_SPEECH} if speech is active before completing the output stream.
      */
     @Override
     public void endInput() {
@@ -179,13 +179,12 @@ final class SileroVadStream implements Vad.VadStream {
             }
             inputEnded.set(true);
             drainReadyWindows();
-            if (pubSpeaking
-                    && !inferenceSamples.isEmpty()
+            if (!inferenceSamples.isEmpty()
                     && !closed.get()
                     && !cancellationToken.isCancelled()) {
                 int remainder = inferenceSamples.size();
-                // Zero-pad the incomplete trailing window so final speech frames are evaluated
-                // before closing out the active utterance at EOF.
+                // Zero-pad any incomplete trailing window so tentative speech near EOF can cross
+                // minSpeechDuration and active speech frames are evaluated before closing.
                 inferenceSamples.pollInto(window, remainder);
                 Arrays.fill(window, remainder, window.length, 0.0f);
                 processWindow(remainder);

@@ -304,6 +304,82 @@ class SpeechSchedulerTest {
         assertThat(second.state()).isEqualTo(State.COMPLETED);
     }
 
+    @Test
+    void p0dDequeuedSpeechCancellationDisposesUnclaimedResourcesUnconditionally()
+            throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean textClosed =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicBoolean specClosed =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        io.github.kongweiguang.livekit.agents.model.AsyncStream<String> textStream =
+                new io.github.kongweiguang.livekit.agents.model.AsyncStream<>() {
+                    private final io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel<String> ch =
+                            new io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel<>(2);
+
+                    @Override
+                    public java.util.Optional<String> next() {
+                        return ch.next();
+                    }
+
+                    @Override
+                    public java.util.Optional<String> poll(Duration timeout) {
+                        return ch.poll(timeout);
+                    }
+
+                    @Override
+                    public boolean isEnded() {
+                        return ch.isEnded();
+                    }
+
+                    @Override
+                    public void close() {
+                        textClosed.set(true);
+                        ch.abort();
+                    }
+                };
+        io.github.kongweiguang.livekit.agents.model.AsyncStream<
+                io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk> specStream =
+                new io.github.kongweiguang.livekit.agents.model.AsyncStream<>() {
+                    private final io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel<
+                            io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk> ch =
+                            new io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel<>(2);
+
+                    @Override
+                    public java.util.Optional<io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk> next() {
+                        return ch.next();
+                    }
+
+                    @Override
+                    public java.util.Optional<io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk> poll(
+                            Duration timeout) {
+                        return ch.poll(timeout);
+                    }
+
+                    @Override
+                    public boolean isEnded() {
+                        return ch.isEnded();
+                    }
+
+                    @Override
+                    public void close() {
+                        specClosed.set(true);
+                        ch.abort();
+                    }
+                };
+        SpeechRequest request = new SpeechRequest(
+                "", textStream, 0, true, 1, true, Agent.builder().id("a").build(),
+                null, specStream, null);
+
+        CountDownLatch entered = engine.expect("");
+        DefaultSpeechHandle handle = loop.submit(() -> scheduler.schedule(request)).join();
+        await(entered);
+        // Release without claiming streams (simulating cancellation before SpeechRun construction).
+        engine.release("");
+        awaitDone(handle);
+        assertThat(textClosed.get()).isTrue();
+        assertThat(specClosed.get()).isTrue();
+    }
+
     private DefaultSpeechHandle schedule(String text, int priority, boolean allowInterruptions) {
         return loop.submit(() -> scheduler.schedule(
                 new SpeechRequest(text, priority, allowInterruptions))).join();

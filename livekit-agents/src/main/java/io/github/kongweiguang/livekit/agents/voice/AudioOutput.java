@@ -23,8 +23,23 @@ public interface AudioOutput extends AutoCloseable {
 
     CompletableFuture<Void> captureFrame(AudioFrame frame);
 
-    /** Outcome delivered when an audio output source recovery transaction completes. */
-    record RecoveryOutcome(boolean recovered, Throwable cause) {
+    /**
+     * Outcome delivered when an audio output source recovery transaction or terminal output failure
+     * completes. {@code epoch} identifies the monotonic output-source epoch so schedulers can
+     * reconcile recovery arriving before or after execution finalization.
+     */
+    record RecoveryOutcome(long epoch, boolean recovered, Throwable cause) {
+        public RecoveryOutcome(boolean recovered, Throwable cause) {
+            this(0L, recovered, cause);
+        }
+    }
+
+    /**
+     * Returns the current monotonic output-source epoch so schedulers can ignore stale barrier
+     * failures belonging to an already recovered output source.
+     */
+    default long currentOutputEpoch() {
+        return 0L;
     }
 
     /**
@@ -38,6 +53,10 @@ public interface AudioOutput extends AutoCloseable {
     /**
      * Generation-fenced {@link #flush()} that rejects revoked speech generations instead of
      * leaking trailing samples into a replacement segment.
+     *
+     * <p>The default implementation delegates directly to {@link #flush()}. Custom outputs without
+     * native generation fencing rely on the runtime's generation gate wrapper
+     * ({@code PipelineEngine} / {@code SpeechRun}) to block post-clear flushes.
      */
     default CompletableFuture<Void> flush(long generation) {
         return flush();
@@ -46,6 +65,11 @@ public interface AudioOutput extends AutoCloseable {
     /**
      * Generation-fenced {@link #captureFrame(AudioFrame)} that rejects revoked speech generations
      * at admission and execution so interrupted producers cannot emit post-clear audio.
+     *
+     * <p>The default implementation delegates directly to {@link #captureFrame(AudioFrame)}. Custom
+     * outputs without native generation fencing rely on the runtime's generation gate wrapper
+     * ({@code PipelineEngine} / {@code SpeechRun}) to serialize admission against revocation and
+     * clear.
      */
     default CompletableFuture<Void> captureFrame(AudioFrame frame, long generation) {
         return captureFrame(frame);
@@ -80,6 +104,10 @@ public interface AudioOutput extends AutoCloseable {
     /**
      * Marks the start of a new logical speech segment and returns its monotonic generation token
      * for fenced {@link #captureFrame(AudioFrame, long)} and {@link #flush(long)} submissions.
+     *
+     * <p>The default implementation delegates to {@link #beginSegment()} and returns {@code 0L}.
+     * Custom outputs without native generation fencing rely on the runtime's generation gate
+     * wrapper ({@code PipelineEngine} / {@code SpeechRun}) for fencing.
      */
     default long beginSegmentGeneration() {
         beginSegment();

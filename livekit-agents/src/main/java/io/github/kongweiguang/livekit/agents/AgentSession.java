@@ -93,7 +93,8 @@ public final class AgentSession implements AutoCloseable {
         this.hookExecutor = new AgentHookExecutor(this, tasks, events, userdata);
         this.engine = new PipelineEngine(
                 options, tasks, this, userdata, hookExecutor, this::scheduleAutomaticReply);
-        this.speechScheduler = new SpeechScheduler(loop, tasks, engine);
+        this.speechScheduler = new SpeechScheduler(
+                loop, tasks, engine, engine::currentOutputEpoch);
         this.engine.setOutputBarrierRecovery(speechScheduler::recoverOutputBarrier);
         this.runtimeState = new SessionRuntimeState(
                 loop, events, speechScheduler, this::triggerFatalClose);
@@ -421,8 +422,16 @@ public final class AgentSession implements AutoCloseable {
         closeCoordinator.close();
     }
 
-    /** Captures user text and hook data on the loop before any off-loop hook or reply work. */
+    /**
+     * Captures user text and hook data on the loop before any off-loop hook or reply work.
+     *
+     * <p>When invoked reentrantly from inside {@code onUserTurnCompleted}, commits the turn and
+     * schedules the reply directly without recursively re-invoking {@code onUserTurnCompleted} so
+     * callers can safely await the returned handle without deadlocking or recursing infinitely
+     * (P1-J).
+     */
     private ReplyPreparation prepareReply(String userInput) {
+        boolean reentrantUserTurnHook = hookExecutor.isRunningUserTurnHook();
         return Exceptions.join(loop.submit(() -> {
             ensureOpen();
             ensureStarted();
@@ -434,6 +443,10 @@ public final class AgentSession implements AutoCloseable {
             }
             CommittedTurn turn = engine.commitUserTurn();
             if (turn != null) {
+                if (reentrantUserTurnHook) {
+                    return new ReplyPreparation(
+                            turn.message().content(), turn.activityGeneration(), null);
+                }
                 // P0-09: Reserve hook slot atomically on the loop to preserve commit order.
                 AgentHookExecutor.UserTurnReservation reservation = engine.reserveUserTurn(turn);
                 return new ReplyPreparation(
@@ -839,6 +852,8 @@ public final class AgentSession implements AutoCloseable {
                 if (!runtimeState.matchesHandoff(nextAgent, handoff.generation())) {
                     return CompletableFuture.<Void>completedFuture(null);
                 }
+                // P1-I: Invalidate queued hooks for the failed agent before interrupting or rollback.
+                hookExecutor.invalidateGeneration(handoff.generation());
                 return speechScheduler.interruptAllAsync();
             }));
             Exceptions.join(interruption);
@@ -848,6 +863,7 @@ public final class AgentSession implements AutoCloseable {
         try {
             Exceptions.join(loop.submit(() -> {
                 if (runtimeState.matchesHandoff(nextAgent, handoff.generation())) {
+                    hookExecutor.invalidateGeneration(handoff.generation());
                     runtimeState.restoreHandoffSnapshot(handoff.snapshot());
                     long restoredGeneration = runtimeState.activityGeneration();
                     try {

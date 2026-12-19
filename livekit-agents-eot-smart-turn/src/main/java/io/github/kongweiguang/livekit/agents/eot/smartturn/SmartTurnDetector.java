@@ -30,9 +30,10 @@ import org.slf4j.LoggerFactory;
  * immutable {@link WhisperFeatureExtractor}, sharing them across all concurrent {@link
  * SmartTurnStream} instances with zero duplicate model memory. Inference admission is bounded
  * detector-wide by a fair {@link Semaphore} sized to {@link
- * SmartTurnOptions#maxConcurrentInferences()} so queued or cancelled requests do not allocate PCM
- * copies, FFT scratch buffers, or saturate native CPU threads. Each stream maintains its own
- * 16 kHz mono normalizer, bounded ring buffer, and generation-tagged cancellation state.
+ * SmartTurnOptions#maxConcurrentInferences()} so queued or cancelled requests do not allocate FFT
+ * scratch buffers or saturate native CPU threads (each request snapshots only its bounded PCM
+ * interval at call time so wait delays never shift the requested audio). Each stream maintains its
+ * own 16 kHz mono normalizer, bounded ring buffer, and generation-tagged cancellation state.
  */
 public final class SmartTurnDetector implements TurnDetector {
     private static final Logger LOGGER = LoggerFactory.getLogger(SmartTurnDetector.class);
@@ -238,8 +239,8 @@ public final class SmartTurnDetector implements TurnDetector {
     }
 
     /**
-     * Cooperatively acquires one detector-wide inference permit before expensive PCM snapshot and
-     * Whisper feature allocations, aborting promptly when the request, stream, or detector closes.
+     * Cooperatively acquires one detector-wide inference permit before expensive Whisper feature
+     * allocations, aborting promptly when the request, stream, or detector closes.
      */
     boolean acquireInferencePermit(
             CancellationToken.Source requestSource, AtomicBoolean streamClosed) {
@@ -330,7 +331,7 @@ public final class SmartTurnDetector implements TurnDetector {
 
         /**
          * Sets the detector-wide maximum number of concurrent inferences permitted before callers
-         * wait cooperatively (and before PCM/FFT buffers are allocated).
+         * wait cooperatively (and before FFT feature buffers are allocated).
          */
         public Builder maxConcurrentInferences(int maxConcurrentInferences) {
             options.maxConcurrentInferences(maxConcurrentInferences);

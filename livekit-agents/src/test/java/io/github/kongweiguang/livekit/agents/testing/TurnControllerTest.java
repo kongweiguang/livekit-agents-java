@@ -709,6 +709,70 @@ class TurnControllerTest {
                 1, 2, 4, "agent-a", "be brief", "book", ctx.items())).isTrue();
     }
 
+    @Test
+    void p0cDelayedFinalFromEarlierUtteranceDoesNotFinalizeCurrentRevision() {
+        controller = controller(TurnMode.VAD, endpointing(100, 1_000, 400), true, 10_000);
+
+        // Utterance A: samples [1000, 16000]; ASR A is delayed.
+        onLoop(() -> {
+            controller.onVadEvent(vad(Type.START_OF_SPEECH, 1_000, 0, 0, 0, 0, 0));
+            controller.onVadEvent(vad(Type.END_OF_SPEECH, 16_000, 500, 200, 0, 200, 0));
+        });
+        advance(Duration.ofMillis(50));
+
+        // Utterance B begins at sample 32000 and ends at 48000 (advances speechRevision).
+        onLoop(() -> {
+            controller.onVadEvent(vad(Type.START_OF_SPEECH, 32_000, 0, 0, 0, 0, 0));
+            controller.onVadEvent(vad(Type.END_OF_SPEECH, 48_000, 500, 200, 0, 200, 0));
+        });
+        advance(Duration.ofMillis(100));
+        assertThat(recorder.commits).isEmpty();
+
+        // Delayed final belonging to A (audioEndSample=16000 < B startSample=32000) MUST be dropped.
+        onLoop(() -> controller.onSttEvent(
+                new SpeechEvent(
+                        SpeechEvent.Type.FINAL_TRANSCRIPT,
+                        new SpeechData("stale-A", 0.9, "fr"),
+                        16_000L),
+                "fr"));
+        assertThat(recorder.commits).isEmpty();
+        assertThat(onLoop(() -> controller.snapshot().detectedLanguage())).isNull();
+        assertThat(recorder.transcripts).isEmpty();
+
+        // Fresh final belonging to B (audioEndSample=48000) commits cleanly.
+        onLoop(() -> controller.onSttEvent(
+                new SpeechEvent(
+                        SpeechEvent.Type.FINAL_TRANSCRIPT,
+                        new SpeechData("fresh-B", 0.9, "en"),
+                        48_000L),
+                "en"));
+        assertThat(recorder.commits).containsExactly("fresh-B");
+    }
+
+    @Test
+    void p2aFirstSttModeInterimLanguagePreservedAcrossBlankFinal() {
+        controller = controllerWithOptions(
+                TurnMode.STT,
+                endpointing(100, 500, 200),
+                true,
+                10_000,
+                "en",
+                () -> null,
+                null);
+
+        onLoop(() -> {
+            controller.onSttEvent(
+                    new SpeechEvent(
+                            SpeechEvent.Type.INTERIM_TRANSCRIPT,
+                            new SpeechData("你好", 0.9, "zh")),
+                    "zh");
+            controller.onSttEvent(SpeechEvent.finalTranscript("你好"), null);
+        });
+
+        assertThat(onLoop(() -> controller.snapshot().detectedLanguage())).isEqualTo("zh");
+        assertThat(recorder.transcripts.getLast()).isEqualTo(new Transcript("你好", true, "zh"));
+    }
+
     private TurnController controller(
             TurnMode mode,
             EndpointingOptions endpointing,

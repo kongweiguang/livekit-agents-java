@@ -399,6 +399,85 @@ class SmartTurnModelDownloaderTest {
         assertThat(SmartTurnModelDownloader.activeLockEntryCount()).isZero();
     }
 
+    @Test
+    void defaultCacheIsolatesCustomRevisionsAndReposWithSameFilename() throws Exception {
+        byte[] payloadA = "CUSTOM-REV-A-PAYLOAD".getBytes(StandardCharsets.UTF_8);
+        byte[] payloadB = "CUSTOM-REV-B-PAYLOAD".getBytes(StandardCharsets.UTF_8);
+        AtomicInteger hits = new AtomicInteger();
+
+        startServer(exchange -> {
+            hits.incrementAndGet();
+            String path = exchange.getRequestURI().getPath();
+            byte[] payload;
+            if (path.contains("/resolve/rev-a/")) {
+                payload = payloadA;
+            } else if (path.contains("/resolve/rev-b/")) {
+                payload = payloadB;
+            } else {
+                exchange.sendResponseHeaders(404, -1);
+                exchange.close();
+                return;
+            }
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(payload);
+            }
+        });
+
+        String originalHome = System.getProperty("user.home");
+        System.setProperty("user.home", tempDir.toString());
+        try {
+            Path official = SmartTurnModelDownloader.defaultCacheDirectory();
+            assertThat(SmartTurnModelDownloader.cacheDirectoryFor(
+                    SmartTurnModelDownloader.DEFAULT_REPO_ID,
+                    SmartTurnModelDownloader.DEFAULT_REVISION))
+                    .isEqualTo(official);
+
+            Path slashRev = SmartTurnModelDownloader.cacheDirectoryFor("org/repo", "feature/a");
+            Path underscoreRev = SmartTurnModelDownloader.cacheDirectoryFor("org/repo", "feature_a");
+            Path traversalRev = SmartTurnModelDownloader.cacheDirectoryFor("org/repo", "../escape");
+            assertThat(slashRev).isNotEqualTo(underscoreRev);
+            assertThat(slashRev).isNotEqualTo(official);
+            assertThat(traversalRev.normalize()).startsWithRaw(official.getParent().normalize());
+
+            SmartTurnModelDownloader revA = SmartTurnModelDownloader.builder()
+                    .baseUrl(baseUrl())
+                    .repoId("org/custom-turn")
+                    .revision("rev-a")
+                    .modelFilename("model.onnx")
+                    .build();
+            SmartTurnModelDownloader revB = SmartTurnModelDownloader.builder()
+                    .baseUrl(baseUrl())
+                    .repoId("org/custom-turn")
+                    .revision("rev-b")
+                    .modelFilename("model.onnx")
+                    .build();
+
+            Path fileA = revA.downloadToDefaultCache(CancellationToken.none());
+            Path fileB = revB.downloadToDefaultCache(CancellationToken.none());
+
+            assertThat(fileA).isNotEqualTo(fileB);
+            assertThat(fileA.getParent()).isNotEqualTo(official);
+            assertThat(fileB.getParent()).isNotEqualTo(official);
+            assertThat(Files.readAllBytes(fileA)).isEqualTo(payloadA);
+            assertThat(Files.readAllBytes(fileB)).isEqualTo(payloadB);
+            assertThat(hits.get()).isEqualTo(2);
+
+            // Re-using either downloader hits its own isolated cache without overwriting the other.
+            assertThat(revA.downloadToDefaultCache(CancellationToken.none())).isEqualTo(fileA);
+            assertThat(revB.downloadToDefaultCache(CancellationToken.none())).isEqualTo(fileB);
+            assertThat(hits.get()).isEqualTo(2);
+            assertThat(Files.readAllBytes(fileA)).isEqualTo(payloadA);
+            assertThat(Files.readAllBytes(fileB)).isEqualTo(payloadB);
+        } finally {
+            if (originalHome == null) {
+                System.clearProperty("user.home");
+            } else {
+                System.setProperty("user.home", originalHome);
+            }
+        }
+    }
+
     private void startServer(com.sun.net.httpserver.HttpHandler handler) throws IOException {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         serverExecutor = Executors.newVirtualThreadPerTaskExecutor();

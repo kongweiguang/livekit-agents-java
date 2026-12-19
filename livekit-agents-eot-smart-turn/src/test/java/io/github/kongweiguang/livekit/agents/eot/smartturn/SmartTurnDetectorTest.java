@@ -36,6 +36,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -684,6 +685,152 @@ class SmartTurnDetectorTest {
         } finally {
             server.stop(0);
             serverPool.shutdownNow();
+        }
+    }
+
+    @Test
+    void completionCallbackSchedulingNestedPredictionOnSinglePermitDoesNotDeadlock()
+            throws Exception {
+        Path modelFile = tempDir.resolve(SmartTurnOptions.DEFAULT_MODEL_FILENAME);
+        Files.write(modelFile, buildMinimalSmartTurnOnnxModel(800));
+        SmartTurnOptions options = SmartTurnOptions.builder()
+                .modelFile(modelFile)
+                .intraOpThreads(1)
+                .maxConcurrentInferences(1)
+                .build();
+
+        CountDownLatch enteredA = new CountDownLatch(1);
+        CountDownLatch releaseA = new CountDownLatch(1);
+        AtomicInteger executionCount = new AtomicInteger();
+        AtomicReference<Thread> callbackThread = new AtomicReference<>();
+        AtomicReference<TurnDetector.Prediction> nestedResult = new AtomicReference<>();
+
+        try (OrtSmartTurnModel realModel = OrtSmartTurnModel.load(modelFile, options);
+                SmartTurnDetector detector = SmartTurnDetector.forTesting(
+                        options,
+                        realModel,
+                        features -> {
+                            if (executionCount.incrementAndGet() == 1) {
+                                enteredA.countDown();
+                                try {
+                                    releaseA.await(10, TimeUnit.SECONDS);
+                                } catch (InterruptedException interrupted) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }
+                            return realModel.predict(features);
+                        });
+                SmartTurnStream streamA = detector.openStream(
+                        TurnDetector.StreamOptions.defaults(), CancellationToken.none());
+                SmartTurnStream streamB = detector.openStream(
+                        TurnDetector.StreamOptions.defaults(), CancellationToken.none())) {
+            CompletableFuture<TurnDetector.Prediction> predA = streamA.predict(
+                    new TurnDetector.PredictionRequest(100L, 1L, 1L, 0L, null, null),
+                    CancellationToken.none());
+            assertThat(enteredA.await(5, TimeUnit.SECONDS)).isTrue();
+
+            CompletableFuture<Void> chained = predA.thenAccept(result -> {
+                callbackThread.set(Thread.currentThread());
+                TurnDetector.Prediction predB = streamB.predict(
+                                new TurnDetector.PredictionRequest(200L, 2L, 1L, 0L, null, null),
+                                CancellationToken.none())
+                        .join();
+                nestedResult.set(predB);
+            });
+
+            releaseA.countDown();
+            chained.get(5, TimeUnit.SECONDS);
+
+            assertThat(callbackThread.get()).isNotNull();
+            assertThat(nestedResult.get()).isNotNull();
+            assertThat(nestedResult.get().requestId()).isEqualTo(200L);
+            assertThat(executionCount.get()).isEqualTo(2);
+            assertThat(streamA.inFlightCount()).isZero();
+            assertThat(streamB.inFlightCount()).isZero();
+        } finally {
+            releaseA.countDown();
+        }
+    }
+
+    @Test
+    void admissionWaitPreservesPreWaitPcmSnapshotAndEvictedBoundaryFailsExplicitly()
+            throws Exception {
+        Path modelFile = tempDir.resolve(SmartTurnOptions.DEFAULT_MODEL_FILENAME);
+        Files.write(modelFile, buildMinimalSmartTurnOnnxModel(800));
+        SmartTurnOptions options = SmartTurnOptions.builder()
+                .modelFile(modelFile)
+                .intraOpThreads(1)
+                .maxConcurrentInferences(1)
+                .build();
+
+        CountDownLatch enteredA = new CountDownLatch(1);
+        CountDownLatch releaseA = new CountDownLatch(1);
+        AtomicInteger executionCount = new AtomicInteger();
+        AtomicReference<float[]> featuresForB = new AtomicReference<>();
+
+        try (OrtSmartTurnModel realModel = OrtSmartTurnModel.load(modelFile, options);
+                SmartTurnDetector detector = SmartTurnDetector.forTesting(
+                        options,
+                        realModel,
+                        features -> {
+                            int idx = executionCount.incrementAndGet();
+                            if (idx == 1) {
+                                enteredA.countDown();
+                                try {
+                                    releaseA.await(10, TimeUnit.SECONDS);
+                                } catch (InterruptedException interrupted) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            } else if (idx == 2) {
+                                featuresForB.set(features.clone());
+                            }
+                            return realModel.predict(features);
+                        });
+                SmartTurnStream streamA = detector.openStream(
+                        TurnDetector.StreamOptions.defaults(), CancellationToken.none());
+                SmartTurnStream streamB = detector.openStream(
+                        TurnDetector.StreamOptions.defaults(), CancellationToken.none())) {
+            CompletableFuture<TurnDetector.Prediction> predA = streamA.predict(
+                    new TurnDetector.PredictionRequest(1L, 1L, 1L, 0L, null, null),
+                    CancellationToken.none());
+            assertThat(enteredA.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // Stream B has 2 seconds of pure silence when predict() is called.
+            streamB.onUserSpeechStart(
+                    new TurnDetector.SpeechBoundary(1L, 1L, 0L, Duration.ZERO));
+            streamB.pushAudio(AudioFrame.create(16_000, 1, 2 * 16_000));
+            CompletableFuture<TurnDetector.Prediction> predB = streamB.predict(
+                    new TurnDetector.PredictionRequest(2L, 1L, 1L, 2 * 16_000L, null, null),
+                    CancellationToken.none());
+
+            // While B waits for the single permit, overwrite its entire 9s ring buffer with tone.
+            streamB.pushAudio(multiToneFrame(16_000, 1, 10 * 16_000));
+            assertThat(executionCount.get()).isEqualTo(1);
+
+            releaseA.countDown();
+            assertThat(predA.get(5, TimeUnit.SECONDS).requestId()).isEqualTo(1L);
+            TurnDetector.Prediction resultB = predB.get(5, TimeUnit.SECONDS);
+            assertThat(resultB.requestId()).isEqualTo(2L);
+            assertThat(resultB.probability()).isCloseTo(sigmoid(-1.5), within(1e-4));
+            assertThat(featuresForB.get()).isNotNull();
+            assertThat(featuresForB.get()).containsOnly(-1.5f);
+
+            // An explicit speech-end boundary already evicted from the ring buffer fails explicitly.
+            streamB.reset(2L);
+            streamB.pushAudio(AudioFrame.create(16_000, 1, 16_000)); // 1s
+            long endSample = streamB.totalSamples();
+            streamB.onUserSpeechEnd(new TurnDetector.SpeechBoundary(
+                    2L, 1L, endSample, Duration.ofSeconds(1)));
+            streamB.pushAudio(AudioFrame.create(16_000, 1, 10 * 16_000)); // evicts endSample
+            CompletableFuture<TurnDetector.Prediction> evicted = streamB.predict(
+                    new TurnDetector.PredictionRequest(3L, 2L, 1L, 16_000L, null, null),
+                    CancellationToken.none());
+            assertThat(evicted).isCompletedExceptionally();
+            assertThatThrownBy(evicted::join)
+                    .hasCauseInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("evicted");
+        } finally {
+            releaseA.countDown();
         }
     }
 

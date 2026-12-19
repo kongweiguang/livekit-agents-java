@@ -782,6 +782,162 @@ class ParticipantAudioOutputBarrierTest {
         output.close();
     }
 
+    /**
+     * P1-E / P0-A: candidate B publishes then fails subscription -> retry C succeeds -> B is
+     * unpublished, trackId() resolves to C (never B), and RecoveryOutcome carries the matching
+     * output epoch.
+     */
+    @Test
+    void recoveryRetryUnpublishesFailedCandidateAndPublishesOnlyAcceptedTrackId()
+            throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.createFreshSourceOnSubsequentCalls = true;
+        CompletableFuture<Void> wedged = new CompletableFuture<>();
+        transport.source.captureResults.add(wedged);
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        List<RecoveryOutcome> outcomes = new CopyOnWriteArrayList<>();
+        output.onRecoveryOutcome(outcomes::add);
+        output.start().get(1, TimeUnit.SECONDS);
+        String originalTrackId = output.trackId().get(1, TimeUnit.SECONDS);
+        assertThat(output.currentOutputEpoch()).isZero();
+
+        output.captureFrame(frame(960));
+        assertThat(transport.source.firstCapture.await(1, TimeUnit.SECONDS)).isTrue();
+
+        FakePublication candidateB = new FakePublication();
+        candidateB.subscription = CompletableFuture.failedFuture(
+                new IllegalStateException("candidate B subscription failed"));
+        FakePublication candidateC = new FakePublication();
+        candidateC.subscription = CompletableFuture.completedFuture(null);
+        AtomicInteger recoveryPublishCount = new AtomicInteger();
+        transport.nextPublishOverride = () -> {
+            FakePublication next = recoveryPublishCount.incrementAndGet() == 1
+                    ? candidateB
+                    : candidateC;
+            transport.publications.add(next);
+            return CompletableFuture.completedFuture(next);
+        };
+
+        CompletableFuture<PlaybackFinishedEvent> barrier = output.clearBufferAndWait();
+        assertThatThrownBy(() -> barrier.get(2, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class);
+
+        output.captureFrame(frame(960)).get(2, TimeUnit.SECONDS);
+        assertThat(candidateB.unpublished).isTrue();
+        assertThat(candidateC.unpublished).isFalse();
+        assertThat(transport.sources).hasSize(3);
+        assertThat(transport.sources.get(1).closed).isTrue();
+        assertThat(transport.sources.get(2).closed).isFalse();
+
+        String refreshedTrackId = output.trackId().get(1, TimeUnit.SECONDS);
+        assertThat(refreshedTrackId).isEqualTo(candidateC.trackId());
+        assertThat(refreshedTrackId).isNotEqualTo(candidateB.trackId());
+        assertThat(refreshedTrackId).isNotEqualTo(originalTrackId);
+        assertThat(output.currentOutputEpoch()).isEqualTo(1L);
+        assertThat(outcomes).singleElement().satisfies(outcome -> {
+            assertThat(outcome.epoch()).isEqualTo(1L);
+            assertThat(outcome.recovered()).isTrue();
+            assertThat(outcome.cause()).isNull();
+        });
+        output.close();
+    }
+
+    /**
+     * P1-F: Duration.ZERO keeps the initial output alive waiting indefinitely for the first
+     * subscriber, while an explicit positive timeout emits RecoveryOutcome(epoch, false, cause).
+     */
+    @Test
+    void subscriberTimeoutPolicySupportsIndefiniteInitialWaitAndEmitsTerminalOutcome()
+            throws Exception {
+        FakeTransport indefiniteTransport = new FakeTransport();
+        CompletableFuture<Void> delayedSub = new CompletableFuture<>();
+        indefiniteTransport.subscription = delayedSub;
+        ParticipantAudioOutput indefiniteOutput = new ParticipantAudioOutput(
+                indefiniteTransport, RoomOptions.defaults());
+        indefiniteOutput.start();
+        CountDownLatch ownerFence = new CountDownLatch(1);
+        AutoCloseable reg = indefiniteOutput.onPlayhead(ignored -> ownerFence.countDown());
+        assertThat(ownerFence.await(1, TimeUnit.SECONDS)).isTrue();
+        reg.close();
+        assertThat(indefiniteOutput.subscribed()).isNotDone();
+        delayedSub.complete(null);
+        indefiniteOutput.subscribed().get(1, TimeUnit.SECONDS);
+        indefiniteOutput.close();
+
+        FakeTransport timedTransport = new FakeTransport();
+        timedTransport.subscription = new CompletableFuture<>();
+        RoomOptions timedOptions = RoomOptions.builder()
+                .outputSubscriberTimeout(Duration.ofMillis(60))
+                .build();
+        ParticipantAudioOutput timedOutput = new ParticipantAudioOutput(
+                timedTransport, timedOptions);
+        List<RecoveryOutcome> outcomes = new CopyOnWriteArrayList<>();
+        CountDownLatch failedOutcome = new CountDownLatch(1);
+        timedOutput.onRecoveryOutcome(outcome -> {
+            outcomes.add(outcome);
+            if (!outcome.recovered()) {
+                failedOutcome.countDown();
+            }
+        });
+        CompletableFuture<Void> sub = timedOutput.start();
+        assertThatThrownBy(() -> sub.get(2, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class);
+        assertThat(failedOutcome.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(outcomes).singleElement().satisfies(outcome -> {
+            assertThat(outcome.epoch()).isZero();
+            assertThat(outcome.recovered()).isFalse();
+            assertThat(outcome.cause()).isInstanceOf(TimeoutException.class);
+        });
+        timedOutput.close();
+    }
+
+    /**
+     * P1-K: equal-length A fails and B succeeds -> advancing playhead by B.length retires B
+     * completely so pause/resume replays zero samples of B.
+     */
+    @Test
+    void failedReservationCollapsesTimelineSoPauseResumeDoesNotReplaySucceededFrame()
+            throws Exception {
+        ReplayableAudioBuffer buffer = new ReplayableAudioBuffer(48_000, 1, 10_000L);
+        ReplayableAudioBuffer.Slot slotA = buffer.reserve(
+                AudioFrame.fromPcm16(rampPcm(0, 960), 48_000, 1));
+        ReplayableAudioBuffer.Slot slotB = buffer.reserve(
+                AudioFrame.fromPcm16(rampPcm(960, 960), 48_000, 1));
+        // Out-of-order: B settles and plays before A fails.
+        buffer.settle(slotB, true);
+        buffer.trimPlayedPrefix(960L);
+        buffer.settle(slotA, false);
+        assertThat(buffer.bufferedSamples()).isZero();
+        assertThat(buffer.sliceFrom(960L)).isEmpty();
+
+        FakeTransport transport = new FakeTransport();
+        CompletableFuture<Void> failA = CompletableFuture.failedFuture(
+                new IllegalStateException("A failed"));
+        CompletableFuture<Void> succeedB = CompletableFuture.completedFuture(null);
+        transport.source.captureResults.add(failA);
+        transport.source.captureResults.add(succeedB);
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        output.start().get(1, TimeUnit.SECONDS);
+
+        CompletableFuture<Void> captureA = output.captureFrame(
+                AudioFrame.fromPcm16(rampPcm(0, 960), 48_000, 1));
+        CompletableFuture<Void> captureB = output.captureFrame(
+                AudioFrame.fromPcm16(rampPcm(960, 960), 48_000, 1));
+        assertThatThrownBy(captureA::join).hasRootCauseInstanceOf(IllegalStateException.class);
+        captureB.get(1, TimeUnit.SECONDS);
+
+        // Advance playhead by full B length (queuedDuration = 0 -> played = 960).
+        transport.source.queuedDuration = 0.0;
+        PlaybackFinishedEvent paused = output.pausePlayout().get(1, TimeUnit.SECONDS);
+        assertThat(paused.playedSamples()).isEqualTo(960L);
+        int framesBeforeResume = transport.source.frames.size();
+        output.resumePlayout().get(1, TimeUnit.SECONDS);
+        assertThat(transport.source.frames).hasSize(framesBeforeResume);
+        output.close();
+    }
+
     private static AudioFrame frame(int samples) {
         return AudioFrame.fromPcm16(new short[samples], 48_000, 1);
     }

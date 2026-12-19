@@ -610,6 +610,49 @@ class ExamplesSmokeTest {
         assertThat(bridged).isNotInstanceOf(SpeculativeLlm.class);
     }
 
+    @Test
+    void agentScopeFallsBackToVadModeForMissingOrInvalidModelDirAndClosesVadOnError() {
+        // 1. Missing SMART_TURN_MODEL_DIR falls back cleanly to VAD mode (no turnDetector)
+        try (AgentScopeBridgeExample missing = new AgentScopeBridgeExample(
+                (chatContext, token) -> AsyncStream.of(List.of("ok")),
+                Map.of("SMART_TURN_MODEL_DIR", "nonexistent-smart-turn-dir-for-test"),
+                SileroVad::load,
+                AgentScopeBridgeExample::loadTurnDetector)) {
+            assertThat(missing.sessionOptions().turnHandling().turnDetector()).isEmpty();
+            assertThat(missing.sessionOptions().vad().orElseThrow()).isInstanceOf(SileroVad.class);
+        }
+
+        // 2. Invalid path (InvalidPathException, unchecked) also falls back cleanly to VAD mode
+        try (AgentScopeBridgeExample invalidPath = new AgentScopeBridgeExample(
+                (chatContext, token) -> AsyncStream.of(List.of("ok")),
+                Map.of("SMART_TURN_MODEL_DIR", "invalid\u0000path"),
+                SileroVad::load,
+                AgentScopeBridgeExample::loadTurnDetector)) {
+            assertThat(invalidPath.sessionOptions().turnHandling().turnDetector()).isEmpty();
+            assertThat(invalidPath.sessionOptions().vad().orElseThrow()).isInstanceOf(SileroVad.class);
+        }
+
+        // 3. Unexpected Error closes loaded SileroVad before propagating
+        SileroVad vad = SileroVad.load();
+        AssertionError boom = new AssertionError("unexpected init error");
+        assertThatThrownBy(() -> new AgentScopeBridgeExample(
+                (chatContext, token) -> AsyncStream.of(List.of("ok")),
+                Map.of(),
+                () -> vad,
+                env -> {
+                    throw boom;
+                }))
+                .isSameAs(boom);
+        assertThatThrownBy(() -> vad.openStream(CancellationToken.none()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("closed");
+
+        // 4. Static loadTurnDetector remains strict for direct callers
+        assertThatThrownBy(() -> AgentScopeBridgeExample.loadTurnDetector(
+                Map.of("SMART_TURN_MODEL_DIR", "nonexistent-smart-turn-dir-for-test")))
+                .isInstanceOf(IOException.class);
+    }
+
     private static TurnDetector stubStreamingTurnDetector() {
         return new TurnDetector() {
             @Override

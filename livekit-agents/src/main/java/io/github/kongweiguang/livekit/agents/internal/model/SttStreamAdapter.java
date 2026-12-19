@@ -67,7 +67,8 @@ public final class SttStreamAdapter implements Stt {
                 Objects.requireNonNull(options, "options"),
                 Objects.requireNonNull(cancellationToken, "cancellationToken"),
                 DEFAULT_PRE_ROLL,
-                DEFAULT_MAX_UTTERANCE);
+                DEFAULT_MAX_UTTERANCE,
+                0L);
     }
 
     /**
@@ -76,7 +77,16 @@ public final class SttStreamAdapter implements Stt {
      */
     public SharedVadStream openSharedStream(
             SttOptions options, CancellationToken cancellationToken) {
-        return adaptWithSharedVad(batchStt, options, cancellationToken);
+        return openSharedStream(options, cancellationToken, 0L);
+    }
+
+    /**
+     * Opens a shared-VAD stream whose ring buffer coordinates begin at {@code initialSampleIndex}
+     * so reused VAD timestamps and sample indices stay aligned across handoffs.
+     */
+    public SharedVadStream openSharedStream(
+            SttOptions options, CancellationToken cancellationToken, long initialSampleIndex) {
+        return adaptWithSharedVad(batchStt, options, cancellationToken, initialSampleIndex);
     }
 
     /**
@@ -85,12 +95,25 @@ public final class SttStreamAdapter implements Stt {
      */
     public static SharedVadStream adaptWithSharedVad(
             BatchStt batchStt, SttOptions options, CancellationToken cancellationToken) {
+        return adaptWithSharedVad(batchStt, options, cancellationToken, 0L);
+    }
+
+    /**
+     * Creates a shared-VAD batch-STT stream whose monotonic sample origin starts at
+     * {@code initialSampleIndex}.
+     */
+    public static SharedVadStream adaptWithSharedVad(
+            BatchStt batchStt,
+            SttOptions options,
+            CancellationToken cancellationToken,
+            long initialSampleIndex) {
         return new SharedVadStream(
                 Objects.requireNonNull(batchStt, "batchStt"),
                 Objects.requireNonNull(options, "options"),
                 Objects.requireNonNull(cancellationToken, "cancellationToken"),
                 DEFAULT_PRE_ROLL,
-                DEFAULT_MAX_UTTERANCE);
+                DEFAULT_MAX_UTTERANCE,
+                initialSampleIndex);
     }
 
     /** Test seam allowing deterministic verification of bounded pre-roll and utterance limits. */
@@ -101,7 +124,8 @@ public final class SttStreamAdapter implements Stt {
             CancellationToken cancellationToken,
             Duration preRoll,
             Duration maxUtterance) {
-        return new AdapterStream(batchStt, vad, options, cancellationToken, preRoll, maxUtterance);
+        return new AdapterStream(
+                batchStt, vad, options, cancellationToken, preRoll, maxUtterance, 0L);
     }
 
     @Override
@@ -165,13 +189,15 @@ public final class SttStreamAdapter implements Stt {
                 SttOptions options,
                 CancellationToken parent,
                 Duration preRoll,
-                Duration maxUtterance) {
+                Duration maxUtterance,
+                long initialSampleIndex) {
             this.core = new RecognitionCore(
                     batchStt,
                     options,
                     parent,
                     preRoll,
                     maxUtterance,
+                    initialSampleIndex,
                     vadEvents::abort,
                     closed);
             this.core.startRecognize(() -> consumeVadEvents(vadEvents, () -> {}));
@@ -195,7 +221,13 @@ public final class SttStreamAdapter implements Stt {
             if (closed.get() || vadCompleted.get()) {
                 return;
             }
-            vadEvents.send(event, core.cancellation);
+            core.incrementPendingVadEvents();
+            try {
+                vadEvents.send(event, core.cancellation);
+            } catch (RuntimeException | Error sendFailure) {
+                core.decrementPendingVadEvents();
+                throw sendFailure;
+            }
         }
 
         /** Marks the shared VAD event stream complete once upstream VAD has drained EOF. */
@@ -254,7 +286,7 @@ public final class SttStreamAdapter implements Stt {
         }
 
         private void consumeVadEvents(AsyncStream<VadEvent> events, Runnable beforeComplete) {
-            core.recognizeLoop(events, beforeComplete);
+            core.recognizeLoop(events, beforeComplete, true);
         }
     }
 
@@ -274,7 +306,8 @@ public final class SttStreamAdapter implements Stt {
                 SttOptions options,
                 CancellationToken parent,
                 Duration preRoll,
-                Duration maxUtterance) {
+                Duration maxUtterance,
+                long initialSampleIndex) {
             parent.throwIfCancelled();
             CancellationToken.Source ownedCancellation = CancellationToken.source();
             this.vadStream = Objects.requireNonNull(
@@ -288,6 +321,7 @@ public final class SttStreamAdapter implements Stt {
                         ownedCancellation,
                         preRoll,
                         maxUtterance,
+                        initialSampleIndex,
                         () -> {
                             input.abort();
                             vadStream.close();
@@ -306,7 +340,7 @@ public final class SttStreamAdapter implements Stt {
                 createdCore.startRecognize(() -> createdCore.recognizeLoop(vadStream.events(), () -> {
                     createdCore.await(forwardTask.completion(), createdCore.cancellation);
                     vadStream.close();
-                }));
+                }, false));
             } catch (RuntimeException | Error constructionFailure) {
                 close();
                 throw constructionFailure;
@@ -438,6 +472,9 @@ public final class SttStreamAdapter implements Stt {
 
         private boolean inSpeech;
         private int activeSegmentCount;
+        private int pendingVadEvents;
+        private boolean hasVadSampleWatermark;
+        private long segmentedUpToSample;
         private long utteranceStartSample;
         private long consumedUpToSample;
 
@@ -447,6 +484,7 @@ public final class SttStreamAdapter implements Stt {
                 CancellationToken parent,
                 Duration preRoll,
                 Duration maxUtterance,
+                long initialSampleIndex,
                 Runnable extraAbort,
                 AtomicBoolean closed) {
             this(
@@ -456,6 +494,7 @@ public final class SttStreamAdapter implements Stt {
                     CancellationToken.source(),
                     preRoll,
                     maxUtterance,
+                    initialSampleIndex,
                     extraAbort,
                     closed);
         }
@@ -467,8 +506,13 @@ public final class SttStreamAdapter implements Stt {
                 CancellationToken.Source cancellation,
                 Duration preRoll,
                 Duration maxUtterance,
+                long initialSampleIndex,
                 Runnable extraAbort,
                 AtomicBoolean closed) {
+            if (initialSampleIndex < 0L) {
+                throw new IllegalArgumentException(
+                        "initialSampleIndex must not be negative: " + initialSampleIndex);
+            }
             this.batchStt = batchStt;
             this.options = options;
             this.cancellation = cancellation;
@@ -477,7 +521,11 @@ public final class SttStreamAdapter implements Stt {
             this.preRollSamples = toSampleLimit(preRoll, "preRoll");
             this.maxUtteranceSamples = toSampleLimit(maxUtterance, "maxUtterance");
             int capacity = Math.max(this.maxUtteranceSamples, this.preRollSamples);
-            this.ringBuffer = new PcmRingBuffer(CANONICAL_SAMPLE_RATE, capacity);
+            this.ringBuffer = new PcmRingBuffer(
+                    CANONICAL_SAMPLE_RATE, capacity, initialSampleIndex);
+            this.utteranceStartSample = initialSampleIndex;
+            this.consumedUpToSample = initialSampleIndex;
+            this.segmentedUpToSample = initialSampleIndex;
             this.view = new EventView();
 
             parent.throwIfCancelled();
@@ -519,11 +567,47 @@ public final class SttStreamAdapter implements Stt {
                 if (normalized.samplesPerChannel() > 0) {
                     timeline.advance(normalized.samplesPerChannel());
                     ringBuffer.append(normalized);
-                    if (!inSpeech && activeSegmentCount == 0) {
-                        ringBuffer.retainTail(preRollSamples);
-                    }
+                    trimIdleLocked(true);
                 }
                 return normalized;
+            } finally {
+                audioLock.unlock();
+            }
+        }
+
+        /**
+         * Preserves samples newer than the confirmed segmentation watermark (minus pre-roll) and
+         * skips trimming altogether whenever speech is active, a segment is in flight, or a shared
+         * VAD event is still queued for consumption.
+         */
+        private void trimIdleLocked(boolean allowLegacyTailTrim) {
+            if (inSpeech || activeSegmentCount > 0 || pendingVadEvents > 0) {
+                return;
+            }
+            if (hasVadSampleWatermark) {
+                long safeBefore = Math.max(
+                        consumedUpToSample, Math.max(0L, segmentedUpToSample - preRollSamples));
+                ringBuffer.discardBefore(safeBefore);
+            } else if (allowLegacyTailTrim) {
+                ringBuffer.retainTail(preRollSamples);
+            }
+        }
+
+        private void incrementPendingVadEvents() {
+            audioLock.lock();
+            try {
+                pendingVadEvents++;
+            } finally {
+                audioLock.unlock();
+            }
+        }
+
+        private void decrementPendingVadEvents() {
+            audioLock.lock();
+            try {
+                if (pendingVadEvents > 0) {
+                    pendingVadEvents--;
+                }
             } finally {
                 audioLock.unlock();
             }
@@ -533,7 +617,8 @@ public final class SttStreamAdapter implements Stt {
          * Ordered VAD segmentation loop. Never blocks on batch ASR so subsequent speech boundaries
          * freeze immutable {@link AudioSegment}s immediately at their exact sample coordinates.
          */
-        private void recognizeLoop(AsyncStream<VadEvent> vadEvents, Runnable beforeComplete) {
+        private void recognizeLoop(
+                AsyncStream<VadEvent> vadEvents, Runnable beforeComplete, boolean trackPending) {
             while (true) {
                 Optional<VadEvent> next = vadEvents.next();
                 if (next.isEmpty()) {
@@ -549,10 +634,16 @@ public final class SttStreamAdapter implements Stt {
                     return;
                 }
                 VadEvent event = next.get();
-                switch (event.type()) {
-                    case START_OF_SPEECH -> handleSpeechStart(event);
-                    case INFERENCE_DONE -> handleInferenceDone(event);
-                    case END_OF_SPEECH -> handleSpeechEnd(event);
+                try {
+                    switch (event.type()) {
+                        case START_OF_SPEECH -> handleSpeechStart(event);
+                        case INFERENCE_DONE -> handleInferenceDone(event);
+                        case END_OF_SPEECH -> handleSpeechEnd(event);
+                    }
+                } finally {
+                    if (trackPending) {
+                        decrementPendingVadEvents();
+                    }
                 }
             }
         }
@@ -561,12 +652,17 @@ public final class SttStreamAdapter implements Stt {
             boolean emitStart;
             audioLock.lock();
             try {
+                long eventSample = resolveEventSample(event);
+                if (eventSample >= 0) {
+                    hasVadSampleWatermark = true;
+                    segmentedUpToSample = Math.max(
+                            segmentedUpToSample, Math.min(eventSample, ringBuffer.nextSampleIndex()));
+                }
                 if (inSpeech) {
                     emitStart = false;
                 } else {
                     inSpeech = true;
                     emitStart = true;
-                    long eventSample = resolveEventSample(event);
                     if (eventSample >= 0) {
                         long speechSamples = AudioTimeline.toSamples(
                                 event.speechDuration(), CANONICAL_SAMPLE_RATE);
@@ -592,10 +688,16 @@ public final class SttStreamAdapter implements Stt {
             AudioSegment forcedSlice = null;
             audioLock.lock();
             try {
+                long currentSample = resolveEventSample(event);
+                if (currentSample >= 0) {
+                    hasVadSampleWatermark = true;
+                    segmentedUpToSample = Math.max(
+                            segmentedUpToSample,
+                            Math.min(currentSample, ringBuffer.nextSampleIndex()));
+                }
                 if (!inSpeech && activeSegmentCount == 0 && !event.speaking()) {
-                    ringBuffer.retainTail(preRollSamples);
+                    trimIdleLocked(true);
                 } else if (inSpeech) {
-                    long currentSample = resolveEventSample(event);
                     long upper = currentSample >= 0
                             ? Math.min(currentSample, ringBuffer.nextSampleIndex())
                             : ringBuffer.nextSampleIndex();
@@ -605,6 +707,7 @@ public final class SttStreamAdapter implements Stt {
                                 utteranceStartSample, sliceEnd, timeline.epoch());
                         utteranceStartSample = sliceEnd;
                         consumedUpToSample = sliceEnd;
+                        segmentedUpToSample = Math.max(segmentedUpToSample, sliceEnd);
                         ringBuffer.discardBefore(sliceEnd);
                         if (!forcedSlice.isEmpty()) {
                             activeSegmentCount++;
@@ -629,10 +732,14 @@ public final class SttStreamAdapter implements Stt {
                         ? Math.min(resolved, ringBuffer.nextSampleIndex())
                         : ringBuffer.nextSampleIndex();
                 endSample = Math.max(utteranceStartSample, endSample);
+                if (resolved >= 0) {
+                    hasVadSampleWatermark = true;
+                }
                 segment = ringBuffer.extractSegment(
                         utteranceStartSample, endSample, timeline.epoch());
                 inSpeech = false;
                 consumedUpToSample = endSample;
+                segmentedUpToSample = Math.max(segmentedUpToSample, endSample);
                 ringBuffer.discardBefore(consumedUpToSample);
                 nonEmpty = !segment.isEmpty();
                 if (nonEmpty) {
@@ -715,7 +822,9 @@ public final class SttStreamAdapter implements Stt {
                 Objects.requireNonNull(data, "batchStt returned null SpeechData");
                 if (!data.text().isBlank()) {
                     output.send(
-                            new SpeechEvent(SpeechEvent.Type.FINAL_TRANSCRIPT, data), cancellation);
+                            new SpeechEvent(
+                                    SpeechEvent.Type.FINAL_TRANSCRIPT, data, segment.endSample()),
+                            cancellation);
                 }
             } finally {
                 decrementActiveSegmentCount();

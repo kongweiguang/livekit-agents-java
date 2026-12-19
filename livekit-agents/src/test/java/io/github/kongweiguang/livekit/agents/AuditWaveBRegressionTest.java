@@ -38,6 +38,7 @@ import io.github.kongweiguang.livekit.agents.voice.AudioOutput;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
+import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
@@ -620,6 +621,609 @@ class AuditWaveBRegressionTest {
 
             assertThat(executedHooks).containsExactly("first");
             assertThat(executedHooks).doesNotContain("second-stale");
+        }
+    }
+
+    @Test
+    void p0aEarlyRecoveryBeforeBarrierFinalizationDoesNotRelatchScheduler() throws Exception {
+        AtomicLong epoch = new AtomicLong(1L);
+        AtomicBoolean failNextClear = new AtomicBoolean(true);
+        Set<Consumer<AudioOutput.RecoveryOutcome>> listeners = ConcurrentHashMap.newKeySet();
+        CountDownLatch clearEntered = new CountDownLatch(1);
+        CountDownLatch recoveryEmitted = new CountDownLatch(1);
+        CountDownLatch firstEnteredPlayout = new CountDownLatch(1);
+        CompletableFuture<PlaybackFinishedEvent> firstPlayoutFuture = new CompletableFuture<>();
+        AudioOutput racingOutput = new AudioOutput() {
+            @Override
+            public int sampleRate() {
+                return 16_000;
+            }
+
+            @Override
+            public int numChannels() {
+                return 1;
+            }
+
+            @Override
+            public long currentOutputEpoch() {
+                return epoch.get();
+            }
+
+            @Override
+            public CompletableFuture<Void> captureFrame(AudioFrame frame) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> clearQueue() {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<PlaybackFinishedEvent> clearBufferAndWait() {
+                if (failNextClear.compareAndSet(true, false)) {
+                    clearEntered.countDown();
+                    long failedEpoch = epoch.get();
+                    epoch.incrementAndGet();
+                    // Emit successful recovery BEFORE clearBufferAndWait returns its failure.
+                    for (Consumer<RecoveryOutcome> l : new ArrayList<>(listeners)) {
+                        l.accept(new RecoveryOutcome(failedEpoch, true, null));
+                    }
+                    recoveryEmitted.countDown();
+                    firstPlayoutFuture.completeExceptionally(
+                            new IllegalStateException("capture timeout at epoch " + failedEpoch));
+                    return CompletableFuture.failedFuture(
+                            new IllegalStateException("capture timeout at epoch " + failedEpoch));
+                }
+                return CompletableFuture.completedFuture(
+                        new PlaybackFinishedEvent(0, Duration.ZERO, false));
+            }
+
+            @Override
+            public CompletableFuture<PlaybackFinishedEvent> waitForPlayout() {
+                return new CompletableFuture<>();
+            }
+
+            @Override
+            public AutoCloseable onRecoveryOutcome(Consumer<RecoveryOutcome> listener) {
+                listeners.add(listener);
+                return () -> listeners.remove(listener);
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        // Second waitForPlayout completes immediately after recovery so next say() finishes cleanly.
+        AtomicBoolean firstPlayout = new AtomicBoolean(true);
+        AudioOutput wrapper = new AudioOutput() {
+            @Override
+            public int sampleRate() {
+                return racingOutput.sampleRate();
+            }
+
+            @Override
+            public int numChannels() {
+                return racingOutput.numChannels();
+            }
+
+            @Override
+            public long currentOutputEpoch() {
+                return racingOutput.currentOutputEpoch();
+            }
+
+            @Override
+            public CompletableFuture<Void> captureFrame(AudioFrame frame) {
+                return racingOutput.captureFrame(frame);
+            }
+
+            @Override
+            public CompletableFuture<Void> clearQueue() {
+                return racingOutput.clearQueue();
+            }
+
+            @Override
+            public CompletableFuture<PlaybackFinishedEvent> clearBufferAndWait() {
+                return racingOutput.clearBufferAndWait();
+            }
+
+            @Override
+            public CompletableFuture<PlaybackFinishedEvent> waitForPlayout() {
+                if (firstPlayout.compareAndSet(true, false)) {
+                    firstEnteredPlayout.countDown();
+                    return firstPlayoutFuture;
+                }
+                return CompletableFuture.completedFuture(
+                        new PlaybackFinishedEvent(0, Duration.ZERO, false));
+            }
+
+            @Override
+            public AutoCloseable onRecoveryOutcome(Consumer<RecoveryOutcome> listener) {
+                return racingOutput.onRecoveryOutcome(listener);
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        SessionOptions options = SessionOptions.builder()
+                .tts(simpleTts())
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
+                .build();
+        try (AgentSession session = new AgentSession(options)) {
+            session.start(Agent.builder().id("p0a").build(), null, wrapper, null)
+                    .get(5, TimeUnit.SECONDS);
+            SpeechHandle failing = session.say("first");
+            assertThat(firstEnteredPlayout.await(5, TimeUnit.SECONDS)).isTrue();
+            CompletableFuture<Void> interrupted = session.interrupt();
+            assertThat(clearEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(recoveryEmitted.await(5, TimeUnit.SECONDS)).isTrue();
+            interrupted.handle((ignored, err) -> null).get(5, TimeUnit.SECONDS);
+            failing.awaitDone().handle((ignored, err) -> null).get(5, TimeUnit.SECONDS);
+
+            // Recovery arrived before finalization -> scheduler MUST NOT remain latched!
+            SpeechHandle next = session.say("after-early-recovery");
+            next.awaitDone().get(5, TimeUnit.SECONDS);
+            next.awaitPlayout().get(5, TimeUnit.SECONDS);
+            assertThat(next.isInterrupted()).isFalse();
+            assertThat(next.error()).isEmpty();
+        }
+    }
+
+    @Test
+    void p0eCustomLegacyAudioOutputRejectsPostClearFramesFromSuspendedOldTtsWorker()
+            throws Exception {
+        CountDownLatch frame1Captured = new CountDownLatch(1);
+        CountDownLatch clearCompleted = new CountDownLatch(1);
+        AtomicBoolean clearInvoked = new AtomicBoolean();
+        AtomicInteger postClearFrames = new AtomicInteger();
+
+        Tts suspendedTts = new Tts() {
+            @Override
+            public TtsStream openStream(TtsOptions options, CancellationToken token) {
+                return new TtsStream() {
+                    private final AtomicInteger emitted = new AtomicInteger();
+
+                    @Override
+                    public void pushText(String text) {
+                    }
+
+                    @Override
+                    public void flush() {
+                    }
+
+                    @Override
+                    public void endInput() {
+                    }
+
+                    @Override
+                    public AsyncStream<TtsEvent> events() {
+                        return new AsyncStream<>() {
+                            @Override
+                            public Optional<TtsEvent> next() {
+                                int n = emitted.incrementAndGet();
+                                if (n == 1) {
+                                    return Optional.of(new SynthesizedAudio(
+                                            AudioFrame.create(16_000, 1, 160), 0, false));
+                                }
+                                if (n == 2) {
+                                    await(clearCompleted);
+                                    return Optional.of(new SynthesizedAudio(
+                                            AudioFrame.create(16_000, 1, 160), 0, true));
+                                }
+                                return Optional.empty();
+                            }
+
+                            @Override
+                            public Optional<TtsEvent> poll(Duration timeout) {
+                                return next();
+                            }
+
+                            @Override
+                            public boolean isEnded() {
+                                return emitted.get() >= 2;
+                            }
+
+                            @Override
+                            public void close() {
+                            }
+                        };
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                };
+            }
+
+            @Override
+            public int sampleRate() {
+                return 16_000;
+            }
+
+            @Override
+            public int numChannels() {
+                return 1;
+            }
+        };
+
+        // Legacy custom AudioOutput implementing ONLY the original unfenced methods.
+        AudioOutput legacyOutput = new AudioOutput() {
+            @Override
+            public int sampleRate() {
+                return 16_000;
+            }
+
+            @Override
+            public int numChannels() {
+                return 1;
+            }
+
+            @Override
+            public CompletableFuture<Void> captureFrame(AudioFrame frame) {
+                if (clearInvoked.get()) {
+                    postClearFrames.incrementAndGet();
+                } else {
+                    frame1Captured.countDown();
+                }
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> clearQueue() {
+                clearInvoked.set(true);
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<PlaybackFinishedEvent> waitForPlayout() {
+                return new CompletableFuture<>();
+            }
+
+            @Override
+            public CompletableFuture<PlaybackFinishedEvent> clearBufferAndWait() {
+                clearInvoked.set(true);
+                clearCompleted.countDown();
+                return CompletableFuture.completedFuture(
+                        new PlaybackFinishedEvent(160, Duration.ofMillis(10), true));
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        SessionOptions options = SessionOptions.builder()
+                .tts(suspendedTts)
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
+                .build();
+        try (AgentSession session = new AgentSession(options)) {
+            session.start(Agent.builder().id("p0e").build(), null, legacyOutput, null)
+                    .get(5, TimeUnit.SECONDS);
+            SpeechHandle handle = session.say("hello");
+            assertThat(frame1Captured.await(5, TimeUnit.SECONDS)).isTrue();
+            session.interrupt().get(5, TimeUnit.SECONDS);
+            handle.awaitDone().handle((ignored, err) -> null).get(5, TimeUnit.SECONDS);
+            assertThat(postClearFrames.get()).isZero();
+        } finally {
+            clearCompleted.countDown();
+        }
+    }
+
+    @Test
+    void p1gCancelledAndHangingCaptionStartDoNotBlockOrAbortTts() throws Exception {
+        TaskGroup tasks = new TaskGroup("p1g-tasks");
+        SessionOptions options = SessionOptions.builder().tts(simpleTts()).build();
+        Agent agent = Agent.builder().id("p1g").build();
+        try {
+            for (boolean hangForever : List.of(false, true)) {
+                AtomicInteger framesCaptured = new AtomicInteger();
+                AudioOutput output = new AudioOutput() {
+                    @Override
+                    public int sampleRate() {
+                        return 16_000;
+                    }
+
+                    @Override
+                    public int numChannels() {
+                        return 1;
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> captureFrame(AudioFrame frame) {
+                        framesCaptured.incrementAndGet();
+                        return CompletableFuture.completedFuture(null);
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> clearQueue() {
+                        return CompletableFuture.completedFuture(null);
+                    }
+
+                    @Override
+                    public CompletableFuture<PlaybackFinishedEvent> waitForPlayout() {
+                        return CompletableFuture.completedFuture(
+                                new PlaybackFinishedEvent(160, Duration.ofMillis(10), false));
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                };
+                TextOutput textOutput = new TextOutput() {
+                    @Override
+                    public CompletableFuture<Void> startSegment() {
+                        return hangForever
+                                ? new CompletableFuture<>()
+                                : CompletableFuture.failedFuture(
+                                        new CancellationException("caption cancelled"));
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> sendText(String text) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> captureText(String text) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> sendTranscription(String text, boolean isFinal) {
+                        return CompletableFuture.completedFuture(null);
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> flush() {
+                        return CompletableFuture.completedFuture(null);
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                };
+                SpeechRun.Environment env = new SpeechRun.Environment(
+                        options, tasks, output, textOutput, (h, r, t, s) -> true, ignored -> { }, true);
+                DefaultSpeechHandle handle = new DefaultSpeechHandle("p1g-" + hangForever, 0, true, 1, () -> { });
+                handle.accept();
+                handle.authorize();
+                handle.markRunning();
+                try (SpeechRun run = new SpeechRun(
+                        env, handle, new SpeechRequest("hi", 0, true),
+                        CancellationToken.none(), agent, ChatContext.empty())) {
+                    assertThat(run.say()).isEqualTo("hi");
+                    assertThat(framesCaptured.get()).isGreaterThan(0);
+                }
+            }
+        } finally {
+            tasks.close();
+        }
+    }
+
+    @Test
+    void p1hLiveChatContextSupplierInvalidatesSpeculativeStreamMutatedAfterEntry()
+            throws Exception {
+        TaskGroup tasks = new TaskGroup("p1h-tasks");
+        AtomicInteger normalLlmCalls = new AtomicInteger();
+        AtomicBoolean staleSpecClosed = new AtomicBoolean();
+        java.util.concurrent.atomic.AtomicReference<ChatContext> capturedNormalContext =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        ChatContext preCommit = ChatContext.empty();
+        ChatContext initialLive = preCommit.withItem(ChatMessage.user("hello"));
+        java.util.concurrent.atomic.AtomicReference<ChatContext> liveContext =
+                new java.util.concurrent.atomic.AtomicReference<>(initialLive);
+
+        Llm normalLlm = (request, token) -> {
+            normalLlmCalls.incrementAndGet();
+            capturedNormalContext.set(request.chatContext());
+            return AsyncStream.of(List.of(LlmChunk.text("refreshed-reply")));
+        };
+        Tts mutatingTts = new Tts() {
+            @Override
+            public TtsStream openStream(TtsOptions options, CancellationToken token) {
+                // Mutate authoritative history AFTER SpeechRun entry, before openLlmStream runs.
+                liveContext.set(initialLive.withItem(ChatMessage.assistant("intervening")));
+                AsyncChannel<TtsEvent> events = new AsyncChannel<>(4);
+                return new TtsStream() {
+                    @Override
+                    public void pushText(String text) {
+                        events.trySend(new SynthesizedAudio(
+                                AudioFrame.create(16_000, 1, 160), 0, true));
+                    }
+
+                    @Override
+                    public void flush() {
+                    }
+
+                    @Override
+                    public void endInput() {
+                        events.complete();
+                    }
+
+                    @Override
+                    public AsyncStream<TtsEvent> events() {
+                        return events;
+                    }
+
+                    @Override
+                    public void close() {
+                        events.abort();
+                    }
+                };
+            }
+
+            @Override
+            public int sampleRate() {
+                return 16_000;
+            }
+
+            @Override
+            public int numChannels() {
+                return 1;
+            }
+        };
+        AudioOutput output = new RecoverableOutput();
+        Agent agent = Agent.builder().id("p1h").llm(normalLlm).tts(mutatingTts).build();
+        AsyncStream<LlmChunk> staleSpec = new AsyncStream<>() {
+            private final AsyncChannel<LlmChunk> ch = new AsyncChannel<>(2);
+
+            {
+                ch.trySend(LlmChunk.text("stale"));
+                ch.complete();
+            }
+
+            @Override
+            public Optional<LlmChunk> next() {
+                return ch.next();
+            }
+
+            @Override
+            public Optional<LlmChunk> poll(Duration timeout) {
+                return ch.poll(timeout);
+            }
+
+            @Override
+            public boolean isEnded() {
+                return ch.isEnded();
+            }
+
+            @Override
+            public void close() {
+                staleSpecClosed.set(true);
+                ch.abort();
+            }
+        };
+        try {
+            ReplySnapshot snap = ReplySnapshot.of(1, 0, 1, 1, "p1h", "", "hello", preCommit);
+            SpeechRequest request = new SpeechRequest(
+                    "hello", null, 0, true, 1, true, agent, initialLive, null,
+                    new PreemptiveGeneration.SpeculativeMatch(snap, staleSpec));
+            DefaultSpeechHandle handle = new DefaultSpeechHandle("p1h", 0, true, 1, () -> { });
+            handle.accept();
+            handle.authorize();
+            handle.markRunning();
+            SpeechRun.Environment env = new SpeechRun.Environment(
+                    SessionOptions.builder().llm(normalLlm).tts(mutatingTts).build(),
+                    tasks, output, null, (h, r, t, s) -> true, ignored -> { }, true,
+                    liveContext::get);
+            try (SpeechRun run = new SpeechRun(
+                    env, handle, request, CancellationToken.none(), agent, initialLive)) {
+                assertThat(run.generateReply()).isEqualTo("refreshed-reply");
+                assertThat(normalLlmCalls.get()).isEqualTo(1);
+                assertThat(staleSpecClosed.get()).isTrue();
+                assertThat(capturedNormalContext.get().items().stream()
+                        .filter(ChatMessage.class::isInstance)
+                        .map(ChatMessage.class::cast)
+                        .map(ChatMessage::content)
+                        .toList()).contains("hello", "intervening");
+            }
+        } finally {
+            tasks.close();
+        }
+    }
+
+    @Test
+    void p1iFailedEnterRollbackInvalidatesQueuedHooksForFailedAgent() throws Exception {
+        CountDownLatch enterStarted = new CountDownLatch(1);
+        CountDownLatch failEnter = new CountDownLatch(1);
+        CountDownLatch firstHookEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirstHook = new CountDownLatch(1);
+        List<String> executedHooks = new CopyOnWriteArrayList<>();
+
+        Agent agentA = Agent.builder().id("agent-A").build();
+        Agent agentB = Agent.builder()
+                .id("agent-B")
+                .onEnter(ctx -> {
+                    enterStarted.countDown();
+                    await(failEnter);
+                    throw new IllegalStateException("enter failed");
+                })
+                .onUserTurnCompleted((ctx, chat, msg) -> {
+                    executedHooks.add(msg.content());
+                    if ("b-first".equals(msg.content())) {
+                        firstHookEntered.countDown();
+                        await(releaseFirstHook);
+                    }
+                })
+                .build();
+
+        SessionOptions options = SessionOptions.builder()
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
+                .build();
+        try (AgentSession session = new AgentSession(options)) {
+            session.start(agentA, null, null, null).get(5, TimeUnit.SECONDS);
+
+            CompletableFuture<Void> handoff = session.updateAgent(agentB);
+            assertThat(enterStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+            CompletableFuture<Void> first = CompletableFuture.runAsync(() -> {
+                try {
+                    session.generateReply("b-first");
+                } catch (RuntimeException ignored) {
+                }
+            });
+            assertThat(firstHookEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            CompletableFuture<Void> second = CompletableFuture.runAsync(() -> {
+                try {
+                    session.generateReply("b-queued-stale");
+                } catch (RuntimeException ignored) {
+                }
+            });
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (session.chatContext().items().stream()
+                    .filter(ChatMessage.class::isInstance)
+                    .map(ChatMessage.class::cast)
+                    .noneMatch(m -> "b-queued-stale".equals(m.content()))
+                    && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+
+            failEnter.countDown();
+            handoff.handle((ignored, err) -> null).get(5, TimeUnit.SECONDS);
+            releaseFirstHook.countDown();
+            first.get(5, TimeUnit.SECONDS);
+            second.get(5, TimeUnit.SECONDS);
+
+            assertThat(executedHooks).containsExactly("b-first");
+            assertThat(executedHooks).doesNotContain("b-queued-stale");
+        } finally {
+            failEnter.countDown();
+            releaseFirstHook.countDown();
+        }
+    }
+
+    @Test
+    void p1jReentrantGenerateReplyAwaitDoneJoinInsideHookDoesNotDeadlockOrRecurse()
+            throws Exception {
+        AtomicInteger hookCalls = new AtomicInteger();
+        Llm echoLlm = (request, token) -> AsyncStream.of(List.of(LlmChunk.text("reply")));
+        Agent agent = Agent.builder()
+                .id("p1j")
+                .llm(echoLlm)
+                .onUserTurnCompleted((ctx, chat, msg) -> {
+                    hookCalls.incrementAndGet();
+                    ctx.session().generateReply("Follow-up").awaitDone().join();
+                })
+                .build();
+
+        SessionOptions options = SessionOptions.builder()
+                .turnHandling(TurnHandlingOptions.builder().turnMode(TurnMode.MANUAL).build())
+                .build();
+        try (AgentSession session = new AgentSession(options)) {
+            session.start(agent, null, null, null).get(5, TimeUnit.SECONDS);
+            SpeechHandle initial = session.generateReply("Trigger");
+            initial.awaitDone().get(5, TimeUnit.SECONDS);
+            assertThat(hookCalls.get()).isEqualTo(1);
+            assertThat(session.chatContext().items().stream()
+                    .filter(ChatMessage.class::isInstance)
+                    .map(ChatMessage.class::cast)
+                    .filter(m -> m.role() == ChatRole.USER)
+                    .map(ChatMessage::content)
+                    .toList()).contains("Trigger", "Follow-up");
         }
     }
 

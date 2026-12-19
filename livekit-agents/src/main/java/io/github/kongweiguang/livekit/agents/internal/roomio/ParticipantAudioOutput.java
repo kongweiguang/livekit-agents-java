@@ -53,7 +53,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private static final int FRAME_SIZE_MS = 20;
     private static final long RECONCILE_TIMEOUT_MS = 250;
     private static final long CLOSE_TIMEOUT_MS = 2_000;
-    private static final Duration DEFAULT_SUBSCRIBER_WAIT_TIMEOUT = Duration.ofSeconds(15);
+    private static final Duration DEFAULT_RECOVERY_SUBSCRIBER_TIMEOUT = Duration.ofSeconds(15);
     private static final int MAX_RECOVERY_ATTEMPTS = 2;
     private static final long UNFENCED_GENERATION = -1L;
     private static final Cmd CLOSE = new Cmd(() -> { }, null, null, false);
@@ -74,7 +74,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private final RoomTransport transport;
     private final int sampleRate;
     private final int numChannels;
-    private final long subscriberWaitTimeoutMs;
+    private final Duration subscriberWaitTimeout;
     private final AudioOutputPipeline pipeline;
     private final AudioPlayheadReporter playhead = new AudioPlayheadReporter();
     private final PlayoutWaitTracker playoutWaitTracker = new PlayoutWaitTracker();
@@ -107,9 +107,11 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private boolean closedHandled;
     private boolean subscribedFlag;
     private AudioSourcePort source;
+    private AudioSourcePort recoveryCandidateSource;
     private PublicationPort publication;
     private long generation;
-    private long sourceRecoveryEpoch;
+    private volatile long sourceRecoveryEpoch;
+    private boolean terminalOutcomeEmitted;
     private int recoveryAttempt;
     private long segmentId;
     private long globalLogicalSubmittedSamples;
@@ -132,21 +134,25 @@ public final class ParticipantAudioOutput implements AudioOutput {
 
     /** Creates an unstarted output; owner/timer threads and timer task start lazily in start(). */
     public ParticipantAudioOutput(RoomTransport transport, RoomOptions options) {
-        this(transport, options, DEFAULT_SUBSCRIBER_WAIT_TIMEOUT);
+        this(transport, options, Objects.requireNonNull(options, "options").outputSubscriberTimeout());
     }
 
-    /** Creates an unstarted output with an explicit bounded timeout for remote subscription. */
+    /**
+     * Creates an unstarted output with an explicit remote subscription wait policy.
+     * {@link Duration#ZERO} waits indefinitely for the initial subscriber while still bounding
+     * post-recovery resubscription by {@link #DEFAULT_RECOVERY_SUBSCRIBER_TIMEOUT}.
+     */
     public ParticipantAudioOutput(
             RoomTransport transport, RoomOptions options, Duration subscriberWaitTimeout) {
         this.transport = Objects.requireNonNull(transport, "transport");
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(subscriberWaitTimeout, "subscriberWaitTimeout");
-        if (subscriberWaitTimeout.isZero() || subscriberWaitTimeout.isNegative()) {
-            throw new IllegalArgumentException("subscriberWaitTimeout must be positive");
+        if (subscriberWaitTimeout.isNegative()) {
+            throw new IllegalArgumentException("subscriberWaitTimeout must not be negative");
         }
         this.sampleRate = options.outputSampleRate();
         this.numChannels = options.outputChannels();
-        this.subscriberWaitTimeoutMs = Math.max(1L, subscriberWaitTimeout.toMillis());
+        this.subscriberWaitTimeout = subscriberWaitTimeout;
         this.pipeline = new AudioOutputPipeline(transport, sampleRate, numChannels);
         this.replayBuffer = new ReplayableAudioBuffer(sampleRate, numChannels);
     }
@@ -200,6 +206,11 @@ public final class ParticipantAudioOutput implements AudioOutput {
     @Override
     public Duration queuedDuration() {
         return Duration.ofNanos(segmentQueuedDurationNanos);
+    }
+
+    @Override
+    public long currentOutputEpoch() {
+        return sourceRecoveryEpoch;
     }
 
     @Override
@@ -587,6 +598,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
                 LOGGER.debug("Failed to unpublish RoomIO audio", failure);
             }
         }
+        closeQuietly(recoveryCandidateSource);
+        recoveryCandidateSource = null;
         closeQuietly(source);
         source = null;
         queuedDurationSeconds = 0.0;
@@ -700,6 +713,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
         if (closing) {
             return;
         }
+        long startEpoch = sourceRecoveryEpoch;
         try {
             source = Objects.requireNonNull(
                     transport.createAudioSource(sampleRate, numChannels, QUEUE_SIZE_MS),
@@ -709,7 +723,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
             Objects.requireNonNull(published, "publishAudioTrack future");
             published.whenComplete((result, failure) -> {
                 Cmd cmd = new Cmd(
-                        () -> handlePublished(result, failure),
+                        () -> handlePublished(startEpoch, result, failure),
                         cause -> unpublishQuietly(result),
                         null,
                         false);
@@ -718,27 +732,26 @@ public final class ParticipantAudioOutput implements AudioOutput {
                 }
             });
         } catch (Throwable failure) {
-            failOwner(failure);
+            failTerminalOwner(startEpoch, failure);
         }
     }
 
-    private void handlePublished(PublicationPort result, Throwable failure) {
-        if (closing) {
+    private void handlePublished(long subEpoch, PublicationPort result, Throwable failure) {
+        if (closing || subEpoch != sourceRecoveryEpoch) {
             unpublishQuietly(result);
             return;
         }
         if (failure != null) {
-            failOwner(failure);
+            failTerminalOwner(subEpoch, failure);
             return;
         }
         if (result == null) {
-            failOwner(new IllegalStateException("Missing audio publication"));
+            failTerminalOwner(subEpoch, new IllegalStateException("Missing audio publication"));
             return;
         }
         try {
             publication = result;
             trackIdRef.get().complete(result.trackId());
-            long subEpoch = sourceRecoveryEpoch;
             CompletableFuture<Void> subscription = Objects.requireNonNull(
                     result.waitForSubscription(), "waitForSubscription future");
             if (!subscription.isDone()) {
@@ -750,7 +763,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
                 }
                 cancelSubscriberTimer();
                 if (subscriptionFailure != null) {
-                    failOwner(subscriptionFailure);
+                    failTerminalOwner(subEpoch, subscriptionFailure);
                     return;
                 }
                 if (!subscribedFlag) {
@@ -760,7 +773,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
                 }
             })));
         } catch (Throwable startFailure) {
-            failOwner(startFailure);
+            failTerminalOwner(subEpoch, startFailure);
         }
     }
 
@@ -1192,6 +1205,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
         recoveryAttempt = 0;
         cancelSubscriberTimer();
         inFlight.clear();
+        AudioSourcePort oldCandidate = recoveryCandidateSource;
+        recoveryCandidateSource = null;
         AudioSourcePort oldSource = source;
         source = null;
         PublicationPort oldPublication = publication;
@@ -1201,6 +1216,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
         if (currentTrackId.isDone()) {
             trackIdRef.set(new CompletableFuture<>());
         }
+        closeQuietly(oldCandidate);
         closeQuietly(oldSource);
         unpublishQuietly(oldPublication);
         queuedDurationSeconds = 0.0;
@@ -1215,85 +1231,101 @@ public final class ParticipantAudioOutput implements AudioOutput {
         }
         long recoveryEpoch = sourceRecoveryEpoch;
         recoveryAttempt++;
-        AudioSourcePort candidate = null;
+        AudioSourcePort candidateSource = null;
         try {
-            candidate = Objects.requireNonNull(
+            candidateSource = Objects.requireNonNull(
                     transport.createAudioSource(sampleRate, numChannels, QUEUE_SIZE_MS),
                     "createAudioSource returned null");
-            source = candidate;
+            recoveryCandidateSource = candidateSource;
+            AudioSourcePort capturedCandidate = candidateSource;
             CompletableFuture<PublicationPort> published = Objects.requireNonNull(
-                    transport.publishAudioTrack(candidate, LiveKitWire.AUDIO_TRACK_NAME),
+                    transport.publishAudioTrack(capturedCandidate, LiveKitWire.AUDIO_TRACK_NAME),
                     "publishAudioTrack future");
             if (published.isDone()) {
                 PublicationPort result = published.join();
-                handleRecoveredPublished(recoveryEpoch, result, null);
+                handleRecoveredPublished(recoveryEpoch, capturedCandidate, result, null);
             } else {
                 published.whenComplete((result, failure) -> {
                     Cmd cmd = new Cmd(
-                            () -> handleRecoveredPublished(recoveryEpoch, result, failure),
-                            cause -> unpublishQuietly(result),
+                            () -> handleRecoveredPublished(
+                                    recoveryEpoch, capturedCandidate, result, failure),
+                            cause -> {
+                                unpublishQuietly(result);
+                                closeQuietly(capturedCandidate);
+                            },
                             null,
                             false);
                     if (!enqueue(cmd)) {
                         unpublishQuietly(result);
+                        closeQuietly(capturedCandidate);
                     }
                 });
             }
         } catch (Throwable failure) {
-            handleRecoveryFailure(recoveryEpoch, failure);
+            handleRecoveryFailure(recoveryEpoch, candidateSource, null, failure);
         }
     }
 
-    private void handleRecoveryFailure(long recoveryEpoch, Throwable failure) {
+    private void handleRecoveryFailure(
+            long recoveryEpoch,
+            AudioSourcePort candidateSource,
+            PublicationPort candidatePublication,
+            Throwable failure) {
         if (closing || recoveryEpoch != sourceRecoveryEpoch) {
+            unpublishQuietly(candidatePublication);
+            closeQuietly(candidateSource);
             return;
         }
+        if (recoveryCandidateSource == candidateSource) {
+            recoveryCandidateSource = null;
+        }
         Throwable cause = Exceptions.unwrap(failure);
-        closeQuietly(source);
-        source = null;
+        unpublishQuietly(candidatePublication);
+        closeQuietly(candidateSource);
         if (recoveryAttempt < MAX_RECOVERY_ATTEMPTS) {
-            LOGGER.warn("Audio output source recovery attempt {} failed; retrying", recoveryAttempt, cause);
+            LOGGER.warn("Audio output source recovery attempt {} failed; retrying",
+                    recoveryAttempt, cause);
             rebuildSourceOnOwner();
             return;
         }
         LOGGER.warn("Audio output source recovery failed permanently after {} attempts",
                 recoveryAttempt, cause);
-        emitRecoveryOutcome(new RecoveryOutcome(false, cause));
-        failOwner(cause);
+        failTerminalOwner(recoveryEpoch, cause);
     }
 
     private void handleRecoveredPublished(
-            long recoveryEpoch, PublicationPort result, Throwable failure) {
+            long recoveryEpoch,
+            AudioSourcePort candidateSource,
+            PublicationPort result,
+            Throwable failure) {
         if (closing || recoveryEpoch != sourceRecoveryEpoch) {
             unpublishQuietly(result);
+            closeQuietly(candidateSource);
             return;
         }
         if (failure != null) {
-            handleRecoveryFailure(recoveryEpoch, failure);
+            handleRecoveryFailure(recoveryEpoch, candidateSource, result, failure);
             return;
         }
         if (result == null) {
             handleRecoveryFailure(
                     recoveryEpoch,
+                    candidateSource,
+                    null,
                     new IllegalStateException("Missing audio publication during recovery"));
             return;
         }
         try {
-            publication = result;
-            trackIdRef.get().complete(result.trackId());
             CompletableFuture<Void> subscription = Objects.requireNonNull(
                     result.waitForSubscription(), "waitForSubscription future");
             if (subscription.isDone()) {
+                // Verify subscription before accepting candidate or publishing its trackId.
                 subscription.join();
-                subscribedFlag = true;
-                state = State.ACTIVE;
-                emitRecoveryOutcome(new RecoveryOutcome(true, null));
+                acceptRecoveredCandidate(recoveryEpoch, candidateSource, result, true);
                 drainPending();
             } else {
-                subscribedFlag = false;
-                state = State.ACTIVE;
+                acceptRecoveredCandidate(recoveryEpoch, candidateSource, result, false);
                 scheduleSubscriberTimeout(recoveryEpoch, true);
-                emitRecoveryOutcome(new RecoveryOutcome(true, null));
                 subscription.whenComplete((ignored, subscriptionFailure) -> enqueue(
                         Cmd.control(() -> {
                             if (closing || recoveryEpoch != sourceRecoveryEpoch) {
@@ -1301,7 +1333,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
                             }
                             cancelSubscriberTimer();
                             if (subscriptionFailure != null) {
-                                failOwner(subscriptionFailure);
+                                failTerminalOwner(recoveryEpoch, subscriptionFailure);
                                 return;
                             }
                             if (!subscribedFlag) {
@@ -1311,34 +1343,68 @@ public final class ParticipantAudioOutput implements AudioOutput {
                         })));
             }
         } catch (Throwable recoveryFailure) {
-            handleRecoveryFailure(recoveryEpoch, recoveryFailure);
+            handleRecoveryFailure(recoveryEpoch, candidateSource, result, recoveryFailure);
         }
+    }
+
+    /** Atomically commits an accepted recovery candidate and publishes its track ID. */
+    private void acceptRecoveredCandidate(
+            long recoveryEpoch,
+            AudioSourcePort candidateSource,
+            PublicationPort candidatePublication,
+            boolean isSubscribed) {
+        if (recoveryCandidateSource == candidateSource) {
+            recoveryCandidateSource = null;
+        }
+        source = candidateSource;
+        publication = candidatePublication;
+        subscribedFlag = isSubscribed;
+        state = State.ACTIVE;
+        trackIdRef.get().complete(candidatePublication.trackId());
+        emitRecoveryOutcome(new RecoveryOutcome(recoveryEpoch, true, null));
     }
 
     private void scheduleSubscriberTimeout(long expectedEpoch, boolean duringRecovery) {
         cancelSubscriberTimer();
+        Duration effectiveTimeout = !subscriberWaitTimeout.isZero()
+                ? subscriberWaitTimeout
+                : (duringRecovery ? DEFAULT_RECOVERY_SUBSCRIBER_TIMEOUT : Duration.ZERO);
+        if (effectiveTimeout.isZero()) {
+            return;
+        }
         ScheduledExecutorService scheduler = timer;
         if (scheduler == null) {
             return;
         }
+        long timeoutMs = Math.max(1L, effectiveTimeout.toMillis());
         subscriberTimer = scheduler.schedule(
-                () -> enqueue(Cmd.control(() -> handleSubscriberTimeout(expectedEpoch, duringRecovery))),
-                subscriberWaitTimeoutMs,
+                () -> enqueue(Cmd.control(
+                        () -> handleSubscriberTimeout(expectedEpoch, timeoutMs))),
+                timeoutMs,
                 TimeUnit.MILLISECONDS);
     }
 
-    private void handleSubscriberTimeout(long expectedEpoch, boolean duringRecovery) {
+    private void handleSubscriberTimeout(long expectedEpoch, long timeoutMs) {
         if (closing || subscribedFlag || expectedEpoch != sourceRecoveryEpoch) {
             return;
         }
         subscriberTimer = null;
         TimeoutException timeout = new TimeoutException(
-                "Timed out waiting for remote audio subscriber after "
-                        + subscriberWaitTimeoutMs + "ms");
-        if (duringRecovery) {
-            emitRecoveryOutcome(new RecoveryOutcome(false, timeout));
+                "Timed out waiting for remote audio subscriber after " + timeoutMs + "ms");
+        failTerminalOwner(expectedEpoch, timeout);
+    }
+
+    /**
+     * Emits exactly one negative {@link RecoveryOutcome} tagged with {@code epoch} before closing
+     * the owner so sessions never stay alive with permanently unusable output.
+     */
+    private void failTerminalOwner(long epoch, Throwable failure) {
+        Throwable cause = Exceptions.unwrap(failure);
+        if (!terminalOutcomeEmitted) {
+            terminalOutcomeEmitted = true;
+            emitRecoveryOutcome(new RecoveryOutcome(epoch, false, cause));
         }
-        failOwner(timeout);
+        failOwner(cause);
     }
 
     private void cancelSubscriberTimer() {

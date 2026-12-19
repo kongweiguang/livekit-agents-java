@@ -94,7 +94,8 @@ public final class InputPump implements AutoCloseable {
     private final AtomicLong sampleFence = new AtomicLong(-1L);
     private final AtomicLong latestSampleIndex = new AtomicLong();
     private final AtomicLong latestElapsedNanos = new AtomicLong();
-    private final AtomicReference<Instant> timelineOrigin = new AtomicReference<>();
+    private final AtomicReference<ClockAnchor> clockAnchor = new AtomicReference<>();
+    private final AtomicBoolean discontinuityPending = new AtomicBoolean();
 
     private final ReentrantLock vadQueueLock = new ReentrantLock();
     private final ArrayDeque<PendingVadBatch> vadQueue = new ArrayDeque<>();
@@ -197,8 +198,8 @@ public final class InputPump implements AutoCloseable {
         }
         ProviderSet oldProviders = this.providers;
         boolean sameVad = oldProviders != null && oldProviders.vad() == newProviders.vad();
-        // P0-07: Never reuse arbitrary STT stream instances across agent handoff.
-        boolean sameStt = false;
+        // P0-07 / P2-E: STT streams are never reused across handoff; only matching VAD and EOT
+        // slots are eligible for transfer, so every handoff reopens STT with a fresh epoch.
         boolean sameEot = isSameEot(oldProviders, newProviders);
 
         this.agent = newAgent;
@@ -245,9 +246,6 @@ public final class InputPump implements AutoCloseable {
             }
             return;
         }
-        if (sameVad && sameStt && sameEot) {
-            return;
-        }
         if (swapInProgress) {
             configVersion++;
             return;
@@ -267,18 +265,21 @@ public final class InputPump implements AutoCloseable {
 
     /**
      * Maps an absolute normalized 16 kHz sample index to a monotonic {@link Instant} anchored at
-     * the first observed frame (P1-04). Returns {@code null} before any audio frame has arrived or
-     * when {@code sampleIndex} lies ahead of the actual normalized input timeline.
+     * the current continuous segment (P1-04, P1-C). Returns {@code null} before any audio frame
+     * has arrived, when {@code sampleIndex} precedes the latest discontinuity anchor, or when it
+     * lies ahead of the actual normalized input timeline.
      */
     public Instant sampleToInstant(long sampleIndex) {
         if (sampleIndex < 0 || sampleIndex > latestSampleIndex.get()) {
             return null;
         }
-        Instant origin = timelineOrigin.get();
-        if (origin == null) {
+        ClockAnchor anchor = clockAnchor.get();
+        if (anchor == null || sampleIndex < anchor.sampleIndex()) {
             return null;
         }
-        return origin.plus(AudioTimeline.toDuration(sampleIndex, AudioTimeline.DEFAULT_SAMPLE_RATE));
+        long delta = sampleIndex - anchor.sampleIndex();
+        return anchor.instant().plus(
+                AudioTimeline.toDuration(delta, AudioTimeline.DEFAULT_SAMPLE_RATE));
     }
 
     /** Forwards a user speech-start boundary to the active EOT actor without blocking. */
@@ -352,6 +353,12 @@ public final class InputPump implements AutoCloseable {
         if (actor != null) {
             actor.reset(Math.max(0L, turnId));
         }
+    }
+
+    /** Test seam returning queued PCM frame count waiting inside the active {@link EotActor}. */
+    int eotQueuedAudioCountForTest() {
+        EotActor actor = activeEotActor();
+        return actor == null ? 0 : actor.queuedAudioCount();
     }
 
     /** Fences queued events immediately, then cancels the active attempt off-loop. */
@@ -572,6 +579,7 @@ public final class InputPump implements AutoCloseable {
             return;
         }
         generation.incrementAndGet();
+        discontinuityPending.set(true);
         errorReporter.accept(Exceptions.unwrap(failure));
         attempt.markCancelled();
         attempt.source.cancel();
@@ -744,6 +752,9 @@ public final class InputPump implements AutoCloseable {
      */
     private void openStreams(Attempt attempt) {
         boolean sharedVad = isSharedVad(attempt.agent, attempt.providers);
+        // P0-B / P1-C: Capture the canonical 16 kHz sample origin once while pumpAudio is paused
+        // so fresh VAD streams and reopened SharedVadStreams share identical session coordinates.
+        long originSample = latestSampleIndex.get();
         if (attempt.providers.vad() != null && !attempt.hasVad()) {
             if (attempt.isCancelled()) {
                 throw new CancellationException("Input attempt cancelled");
@@ -758,7 +769,7 @@ public final class InputPump implements AutoCloseable {
                 streamToken.cancel();
                 throw Exceptions.propagate(failure);
             }
-            VadSlot slot = new VadSlot(stream, streamToken);
+            VadSlot slot = new VadSlot(stream, streamToken, originSample);
             if (!attempt.installVad(slot)) {
                 throw new CancellationException("Input attempt cancelled");
             }
@@ -775,7 +786,7 @@ public final class InputPump implements AutoCloseable {
                 if (sharedVad) {
                     SttStreamAdapter adapter = (SttStreamAdapter) attempt.providers.stt();
                     sharedStream = Objects.requireNonNull(
-                            adapter.openSharedStream(options, streamToken),
+                            adapter.openSharedStream(options, streamToken, originSample),
                             "adapter.openSharedStream() returned null");
                     stream = sharedStream;
                 } else if (attempt.agent.sttNode().isPresent()) {
@@ -859,10 +870,15 @@ public final class InputPump implements AutoCloseable {
                 source.throwIfCancelled();
                 AudioFrame raw = polled.get();
                 if (discardAudio.getAsBoolean()) {
+                    discontinuityPending.set(true);
                     continue;
                 }
+                long previousEpoch = timeline.epoch();
                 AudioFrame normalized = normalizer.normalize(raw);
                 timeline.syncEpoch(normalizer.epoch());
+                if (timeline.epoch() > previousEpoch) {
+                    discontinuityPending.set(true);
+                }
                 if (normalized.samplesPerChannel() == 0) {
                     continue;
                 }
@@ -907,10 +923,19 @@ public final class InputPump implements AutoCloseable {
     }
 
     private void advanceTimeline(int samples) {
-        if (timelineOrigin.get() == null) {
-            Duration frameDuration = AudioTimeline.toDuration(
-                    samples, AudioTimeline.DEFAULT_SAMPLE_RATE);
-            timelineOrigin.compareAndSet(null, clock.instant().minus(frameDuration));
+        long previousIndex = timeline.sampleIndex();
+        Duration frameDuration = AudioTimeline.toDuration(
+                samples, AudioTimeline.DEFAULT_SAMPLE_RATE);
+        Instant now = clock.instant();
+        if (clockAnchor.get() == null) {
+            clockAnchor.compareAndSet(null, new ClockAnchor(previousIndex, now.minus(frameDuration)));
+        } else if (discontinuityPending.compareAndSet(true, false)) {
+            Instant candidate = now.minus(frameDuration);
+            ClockAnchor prev = clockAnchor.get();
+            Instant monotonic = prev != null && candidate.isBefore(prev.instant())
+                    ? prev.instant()
+                    : candidate;
+            clockAnchor.set(new ClockAnchor(previousIndex, monotonic));
         }
         long index = timeline.advance(samples);
         latestSampleIndex.set(index);
@@ -1003,7 +1028,7 @@ public final class InputPump implements AutoCloseable {
                     }
                     return;
                 }
-                VadEvent event = next.get();
+                VadEvent event = normalizeVadEvent(next.get(), slot.originSample);
                 long epoch = eventEpoch.get();
                 if (shared != null) {
                     shared.onVadEvent(event);
@@ -1225,6 +1250,74 @@ public final class InputPump implements AutoCloseable {
         if (actor != null) {
             actor.close();
         }
+    }
+
+    /**
+     * Normalizes a detector {@link VadEvent} into canonical 16 kHz session sample coordinates
+     * (P0-B, P1-C). Detectors running at non-16 kHz rates (such as 8 kHz Silero) report an exact
+     * media {@code timestamp} whose canonical sample count differs materially from the raw local
+     * {@code sampleIndex}; sub-millisecond 16 kHz coordinates are preserved without truncation.
+     */
+    static VadEvent normalizeVadEvent(VadEvent event, long originSample) {
+        long localCanonical = canonicalLocalSample(event);
+        if (localCanonical == 0L && event.sampleIndex() == 0L && event.timestamp().isZero()) {
+            return event;
+        }
+        long canonicalSample = Math.addExact(Math.max(0L, originSample), localCanonical);
+        Duration canonicalTimestamp = originSample == 0L && localCanonical == event.sampleIndex()
+                ? event.timestamp()
+                : AudioTimeline.toDuration(canonicalSample, AudioTimeline.DEFAULT_SAMPLE_RATE);
+        if (canonicalSample == event.sampleIndex() && canonicalTimestamp.equals(event.timestamp())) {
+            return event;
+        }
+        return new VadEvent(
+                event.type(),
+                canonicalSample,
+                canonicalTimestamp,
+                event.probability(),
+                event.speaking(),
+                event.speechDuration(),
+                event.silenceDuration(),
+                event.rawAccumulatedSpeech(),
+                event.rawAccumulatedSilence(),
+                event.inferenceDuration());
+    }
+
+    /** Scales a local detector event sample index to canonical 16 kHz using explicit media time. */
+    static long normalizeSampleToCanonical(long sampleIndex, int vadSampleRate) {
+        if (sampleIndex <= 0L) {
+            return 0L;
+        }
+        if (vadSampleRate <= 0 || vadSampleRate == AudioTimeline.DEFAULT_SAMPLE_RATE) {
+            return sampleIndex;
+        }
+        return Math.multiplyExact(sampleIndex, AudioTimeline.DEFAULT_SAMPLE_RATE) / vadSampleRate;
+    }
+
+    private static long canonicalLocalSample(VadEvent event) {
+        long sampleIndex = event.sampleIndex();
+        Duration timestamp = event.timestamp();
+        if (!timestamp.isZero() && sampleIndex > 0L) {
+            long fromTimestamp = AudioTimeline.toSamples(
+                    timestamp, AudioTimeline.DEFAULT_SAMPLE_RATE);
+            long expectedAt16kNanos = AudioTimeline.toDuration(
+                    sampleIndex, AudioTimeline.DEFAULT_SAMPLE_RATE).toNanos();
+            if (Math.abs(fromTimestamp - sampleIndex) >= AudioTimeline.DEFAULT_SAMPLE_RATE / 1_000L
+                    && Math.abs(timestamp.toNanos() - expectedAt16kNanos) > 1_000_000L) {
+                return fromTimestamp;
+            }
+            return sampleIndex;
+        }
+        if (sampleIndex > 0L) {
+            return sampleIndex;
+        }
+        if (!timestamp.isZero()) {
+            return AudioTimeline.toSamples(timestamp, AudioTimeline.DEFAULT_SAMPLE_RATE);
+        }
+        return 0L;
+    }
+
+    private record ClockAnchor(long sampleIndex, Instant instant) {
     }
 
     private record PendingVadEvent(long generationKey, long epoch, VadEvent event) {
@@ -1625,15 +1718,17 @@ public final class InputPump implements AutoCloseable {
         }
     }
 
-    /** Stream plus its provider-lifetime token; closing is idempotent and token-isolated. */
+    /** Stream plus its provider-lifetime token and canonical session sample origin. */
     private static final class VadSlot {
         private final VadStream stream;
         private final CancellationToken.Source token;
+        private final long originSample;
         private final AtomicBoolean closed = new AtomicBoolean();
 
-        private VadSlot(VadStream stream, CancellationToken.Source token) {
+        private VadSlot(VadStream stream, CancellationToken.Source token, long originSample) {
             this.stream = stream;
             this.token = token;
+            this.originSample = Math.max(0L, originSample);
         }
 
         private void close() {
@@ -1688,25 +1783,29 @@ public final class InputPump implements AutoCloseable {
     }
 
     /**
-     * Dedicated single virtual-thread actor owning one {@link TurnDetector.Stream} (P0-10).
+     * Dedicated single virtual-thread actor owning one {@link TurnDetector.Stream} (P0-F, P1-A).
      *
-     * <p>Neither {@link SessionLoop} nor {@link #close()} ever holds a lock across provider calls.
-     * Audio pushes are bounded and non-blocking; control commands run via a lossless priority
-     * queue; prediction cancellations and close revoke {@link CancellationToken.Source} instances
-     * immediately off-lock and interrupt the actor thread without joining a stalled provider call.
+     * <p>Neither {@link SessionLoop} nor {@link #close()} ever holds a lock across provider calls
+     * or executes provider {@link CancellationToken} listeners synchronously. Audio frames, speech
+     * boundaries, resets, and predictions share ONE FIFO command queue so {@code predict()} never
+     * overtakes queued PCM audio (dropping only the oldest queued audio frame on overflow). Only
+     * cancellation and close run out-of-band.
      */
     private static final class EotActor implements AutoCloseable {
         private final TurnDetector.Stream stream;
         private final CancellationToken.Source streamToken;
+        private final long generationKey;
         private final ReentrantLock queueLock = new ReentrantLock();
         private final Condition notEmpty = queueLock.newCondition();
-        private final ArrayDeque<EotCommand> controlQueue = new ArrayDeque<>();
-        private final ArrayDeque<AudioFrame> audioQueue = new ArrayDeque<>(BRANCH_CAPACITY);
+        private final ArrayDeque<EotCommand> cancelQueue = new ArrayDeque<>();
+        private final ArrayDeque<QueuedItem> commandQueue = new ArrayDeque<>();
         private final ConcurrentHashMap<Long, PendingPrediction> activePredictions =
                 new ConcurrentHashMap<>();
         private final AtomicBoolean closed = new AtomicBoolean();
+        private final AtomicBoolean streamCancelDispatched = new AtomicBoolean();
         private final AtomicBoolean audioOverflowLogged = new AtomicBoolean();
         private final Thread worker;
+        private int queuedAudioCount;
         private boolean closeRequested;
 
         private EotActor(
@@ -1715,6 +1814,7 @@ public final class InputPump implements AutoCloseable {
                 long generationKey) {
             this.stream = stream;
             this.streamToken = streamToken;
+            this.generationKey = generationKey;
             this.worker = Thread.ofVirtual()
                     .name("eot-actor-" + generationKey)
                     .start(this::runLoop);
@@ -1729,38 +1829,60 @@ public final class InputPump implements AutoCloseable {
                 if (closeRequested) {
                     return;
                 }
-                if (audioQueue.size() >= BRANCH_CAPACITY) {
+                if (queuedAudioCount >= BRANCH_CAPACITY) {
+                    dropOldestAudioLocked();
                     if (audioOverflowLogged.compareAndSet(false, true)) {
-                        LOGGER.warn("EOT actor audio queue saturated; dropping frame to keep pump non-blocking");
+                        LOGGER.warn("EOT actor audio queue saturated; dropping oldest frame to keep FIFO order");
                     }
-                    return;
+                } else {
+                    audioOverflowLogged.set(false);
                 }
-                audioOverflowLogged.set(false);
-                audioQueue.addLast(frame);
+                commandQueue.addLast(new QueuedItem(true, () -> stream.pushAudio(frame)));
+                queuedAudioCount++;
                 notEmpty.signal();
             } finally {
                 queueLock.unlock();
             }
         }
 
+        private int queuedAudioCount() {
+            queueLock.lock();
+            try {
+                return queuedAudioCount;
+            } finally {
+                queueLock.unlock();
+            }
+        }
+
+        private void dropOldestAudioLocked() {
+            var iterator = commandQueue.iterator();
+            while (iterator.hasNext()) {
+                if (iterator.next().audio()) {
+                    iterator.remove();
+                    queuedAudioCount--;
+                    return;
+                }
+            }
+        }
+
         private void onUserSpeechStart(TurnDetector.SpeechBoundary boundary) {
-            enqueueControl(() -> stream.onUserSpeechStart(boundary));
+            enqueueCommand(() -> stream.onUserSpeechStart(boundary));
         }
 
         private void onUserSpeechEnd(TurnDetector.SpeechBoundary boundary) {
-            enqueueControl(() -> stream.onUserSpeechEnd(boundary));
+            enqueueCommand(() -> stream.onUserSpeechEnd(boundary));
         }
 
         private void onAgentSpeechStart(long sampleIndex) {
-            enqueueControl(() -> stream.onAgentSpeechStart(sampleIndex));
+            enqueueCommand(() -> stream.onAgentSpeechStart(sampleIndex));
         }
 
         private void onAgentSpeechEnd(long sampleIndex) {
-            enqueueControl(() -> stream.onAgentSpeechEnd(sampleIndex));
+            enqueueCommand(() -> stream.onAgentSpeechEnd(sampleIndex));
         }
 
         private void reset(long turnId) {
-            enqueueControl(() -> stream.reset(turnId));
+            enqueueCommand(() -> stream.reset(turnId));
         }
 
         private CompletableFuture<TurnDetector.Prediction> predict(
@@ -1771,7 +1893,8 @@ public final class InputPump implements AutoCloseable {
             }
             CancellationToken.Source predictionSource = CancellationToken.source();
             CompletableFuture<TurnDetector.Prediction> future = new CompletableFuture<>();
-            PendingPrediction pending = new PendingPrediction(predictionSource, future);
+            PendingPrediction pending = new PendingPrediction(
+                    request.requestId(), predictionSource, future);
             activePredictions.put(request.requestId(), pending);
             CancellationToken.Registration reg = parentToken.onCancel(
                     () -> cancelPrediction(request.requestId()));
@@ -1783,7 +1906,7 @@ public final class InputPump implements AutoCloseable {
                 cancelPrediction(request.requestId());
                 return future;
             }
-            boolean accepted = enqueueControl(() -> executePrediction(request, pending));
+            boolean accepted = enqueueCommand(() -> executePrediction(request, pending));
             if (!accepted) {
                 cancelPrediction(request.requestId());
             }
@@ -1796,7 +1919,7 @@ public final class InputPump implements AutoCloseable {
                 pending.cancel();
             }
             if (!closed.get()) {
-                enqueueControl(() -> stream.cancelPrediction(requestId));
+                enqueueCancel(() -> stream.cancelPrediction(requestId));
             }
         }
 
@@ -1826,7 +1949,7 @@ public final class InputPump implements AutoCloseable {
             }
         }
 
-        private boolean enqueueControl(EotCommand command) {
+        private boolean enqueueCommand(EotCommand command) {
             if (closed.get()) {
                 return false;
             }
@@ -1835,7 +1958,24 @@ public final class InputPump implements AutoCloseable {
                 if (closeRequested) {
                     return false;
                 }
-                controlQueue.addLast(command);
+                commandQueue.addLast(new QueuedItem(false, command));
+                notEmpty.signal();
+                return true;
+            } finally {
+                queueLock.unlock();
+            }
+        }
+
+        private boolean enqueueCancel(EotCommand command) {
+            if (closed.get()) {
+                return false;
+            }
+            queueLock.lock();
+            try {
+                if (closeRequested) {
+                    return false;
+                }
+                cancelQueue.addLast(command);
                 notEmpty.signal();
                 return true;
             } finally {
@@ -1846,19 +1986,24 @@ public final class InputPump implements AutoCloseable {
         private void runLoop() {
             try {
                 while (!closed.get()) {
-                    EotCommand control = null;
-                    AudioFrame frame = null;
+                    EotCommand command;
                     queueLock.lock();
                     try {
-                        while (!closeRequested && controlQueue.isEmpty() && audioQueue.isEmpty()) {
+                        while (!closeRequested && cancelQueue.isEmpty() && commandQueue.isEmpty()) {
                             notEmpty.await();
                         }
                         if (closeRequested) {
                             return;
                         }
-                        control = controlQueue.pollFirst();
-                        if (control == null) {
-                            frame = audioQueue.pollFirst();
+                        EotCommand cancel = cancelQueue.pollFirst();
+                        if (cancel != null) {
+                            command = cancel;
+                        } else {
+                            QueuedItem item = commandQueue.pollFirst();
+                            if (item.audio()) {
+                                queuedAudioCount--;
+                            }
+                            command = item.command();
                         }
                     } catch (InterruptedException interrupted) {
                         if (closed.get()) {
@@ -1869,11 +2014,7 @@ public final class InputPump implements AutoCloseable {
                         queueLock.unlock();
                     }
                     try {
-                        if (control != null) {
-                            control.run();
-                        } else if (frame != null) {
-                            stream.pushAudio(frame);
-                        }
+                        command.run();
                     } catch (Throwable failure) {
                         if (!closed.get()) {
                             LOGGER.warn("EOT actor command failed; stream continues", failure);
@@ -1894,10 +2035,18 @@ public final class InputPump implements AutoCloseable {
             if (!closed.compareAndSet(false, true)) {
                 return;
             }
-            try {
-                streamToken.cancel();
-            } catch (Throwable ignored) {
-                // Provider cleanup is best-effort.
+            // P0-F: Dispatch provider stream-token cancellation off the calling thread so blocking
+            // listeners can never wedge SessionLoop or close().
+            if (streamCancelDispatched.compareAndSet(false, true)) {
+                Thread.ofVirtual()
+                        .name("eot-stream-cancel-" + generationKey)
+                        .start(() -> {
+                            try {
+                                streamToken.cancel();
+                            } catch (Throwable ignored) {
+                                // Provider cleanup is best-effort.
+                            }
+                        });
             }
             for (var entry : activePredictions.entrySet()) {
                 PendingPrediction pending = activePredictions.remove(entry.getKey());
@@ -1908,8 +2057,9 @@ public final class InputPump implements AutoCloseable {
             queueLock.lock();
             try {
                 closeRequested = true;
-                controlQueue.clear();
-                audioQueue.clear();
+                cancelQueue.clear();
+                commandQueue.clear();
+                queuedAudioCount = 0;
                 notEmpty.signalAll();
             } finally {
                 queueLock.unlock();
@@ -1922,17 +2072,39 @@ public final class InputPump implements AutoCloseable {
             void run();
         }
 
-        private record PendingPrediction(
-                CancellationToken.Source source,
-                CompletableFuture<TurnDetector.Prediction> future) {
+        private record QueuedItem(boolean audio, EotCommand command) {
+        }
+
+        private static final class PendingPrediction {
+            private final long requestId;
+            private final CancellationToken.Source source;
+            private final CompletableFuture<TurnDetector.Prediction> future;
+            private final AtomicBoolean providerCancelDispatched = new AtomicBoolean();
+
+            private PendingPrediction(
+                    long requestId,
+                    CancellationToken.Source source,
+                    CompletableFuture<TurnDetector.Prediction> future) {
+                this.requestId = requestId;
+                this.source = source;
+                this.future = future;
+            }
+
+            /** Completes the exposed future immediately and revokes provider token off-thread. */
             private void cancel() {
-                try {
-                    source.cancel();
-                } catch (Throwable ignored) {
-                    // Token cancellation is best-effort.
-                }
                 future.completeExceptionally(
                         new CancellationException("TurnDetector prediction cancelled"));
+                if (providerCancelDispatched.compareAndSet(false, true)) {
+                    Thread.ofVirtual()
+                            .name("eot-cancel-" + requestId)
+                            .start(() -> {
+                                try {
+                                    source.cancel();
+                                } catch (Throwable ignored) {
+                                    // Token cancellation is best-effort.
+                                }
+                            });
+                }
             }
         }
     }

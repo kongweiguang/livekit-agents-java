@@ -11,6 +11,7 @@ import io.github.kongweiguang.livekit.agents.SessionOptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
+import io.github.kongweiguang.livekit.agents.internal.model.SttStreamAdapter;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.Stt.SpeechData;
@@ -697,6 +698,421 @@ class InputPumpAuditRegressionTest {
             assertThat(received.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(observedLanguages).containsExactly("<null>");
         } finally {
+            pump.close();
+            tasks.close();
+            loop.close();
+        }
+    }
+
+    @Test
+    void p0bSharedVadHandoffAfter30SecondsTranscribesNextUtterance() throws Exception {
+        SessionLoop loop = new SessionLoop("p0b-loop");
+        TaskGroup tasks = new TaskGroup("p0b-tasks");
+        FakeAudioInput input = new FakeAudioInput(new FakeClock(), 16_000, 1, 4_096, CancellationToken.none());
+
+        AsyncChannel<VadEvent> vadEvents = new AsyncChannel<>(16);
+        AtomicInteger vadOpens = new AtomicInteger();
+        Vad sharedVad = token -> {
+            vadOpens.incrementAndGet();
+            return new VadStream() {
+                @Override
+                public void pushFrame(AudioFrame frame) {
+                }
+
+                @Override
+                public void flush() {
+                }
+
+                @Override
+                public void endInput() {
+                    vadEvents.complete();
+                }
+
+                @Override
+                public void reset() {
+                }
+
+                @Override
+                public AsyncStream<VadEvent> events() {
+                    return vadEvents;
+                }
+
+                @Override
+                public void close() {
+                    vadEvents.abort();
+                }
+            };
+        };
+
+        AtomicInteger capturedSamples = new AtomicInteger();
+        Stt adapter = new SttStreamAdapter(
+                (audio, opts, token) -> {
+                    capturedSamples.set(audio.samplesPerChannel());
+                    return CompletableFuture.completedFuture(new SpeechData("after-handoff", 1.0, "en"));
+                },
+                sharedVad);
+
+        Agent agentA = Agent.builder().id("agent-A").build();
+        Agent agentB = Agent.builder().id("agent-B").build();
+        SessionOptions options = SessionOptions.builder().vad(sharedVad).stt(adapter).build();
+        ProviderSet providersA = ProviderSet.from(agentA, options);
+        ProviderSet providersB = ProviderSet.from(agentB, options);
+
+        List<String> transcripts = new CopyOnWriteArrayList<>();
+        CountDownLatch gotTranscript = new CountDownLatch(1);
+        InputPump pump = new InputPump(
+                loop, tasks, input, ignored -> { },
+                (event, lang) -> {
+                    if (event.type() == SpeechEvent.Type.FINAL_TRANSCRIPT) {
+                        transcripts.add(event.data().text());
+                        gotTranscript.countDown();
+                    }
+                },
+                ignored -> { });
+        try {
+            loop.submit(() -> {
+                pump.start(agentA, providersA);
+                return null;
+            }).join();
+            // Emit 30 seconds of 16 kHz audio (3000 * 160 = 480_000 samples).
+            for (int i = 0; i < 300; i++) {
+                input.emit(AudioFrame.create(16_000, 1, 1_600));
+            }
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (pump.currentSampleIndex() < 480_000L && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+            assertThat(pump.currentSampleIndex()).isEqualTo(480_000L);
+
+            // Handoff keeping shared VadStream while reopening SharedVadStream at origin 480_000.
+            loop.submit(() -> {
+                pump.reconfigure(agentB, providersB);
+                return null;
+            }).join();
+
+            // Emit 1 second (16_000 samples) after handoff and trigger reused-VAD events at 480_000+.
+            for (int i = 0; i < 10; i++) {
+                input.emit(AudioFrame.create(16_000, 1, 1_600));
+            }
+            while (pump.currentSampleIndex() < 496_000L && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+            vadEvents.trySend(new VadEvent(
+                    VadEvent.Type.START_OF_SPEECH, 480_512L, Duration.ofMillis(30_032),
+                    0.9, true, Duration.ofMillis(32), Duration.ZERO,
+                    Duration.ofMillis(32), Duration.ZERO, Duration.ZERO));
+            vadEvents.trySend(new VadEvent(
+                    VadEvent.Type.END_OF_SPEECH, 496_000L, Duration.ofSeconds(31),
+                    0.1, false, Duration.ofMillis(968), Duration.ofMillis(250),
+                    Duration.ZERO, Duration.ofMillis(250), Duration.ZERO));
+
+            assertThat(gotTranscript.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(transcripts).containsExactly("after-handoff");
+            assertThat(capturedSamples.get()).isGreaterThan(0);
+            assertThat(vadOpens.get()).isEqualTo(1);
+        } finally {
+            input.endInput();
+            pump.close();
+            tasks.close();
+            loop.close();
+        }
+    }
+
+    @Test
+    void p0fBlockingCancellationTokenListenerDoesNotBlockSessionLoopOrClose() throws Exception {
+        SessionLoop loop = new SessionLoop("p0f-loop");
+        TaskGroup tasks = new TaskGroup("p0f-tasks");
+        FakeAudioInput input = new FakeAudioInput(new FakeClock(), 16_000, 1);
+
+        CountDownLatch actorReady = new CountDownLatch(1);
+        CountDownLatch predictEntered = new CountDownLatch(1);
+        CountDownLatch listenerEntered = new CountDownLatch(1);
+        CountDownLatch releaseListener = new CountDownLatch(1);
+
+        TurnDetector detector = new TurnDetector() {
+            @Override
+            public Capabilities capabilities() {
+                return new Capabilities(true, false, false, 16_000);
+            }
+
+            @Override
+            public Stream openStream(StreamOptions opts, CancellationToken token) {
+                return new Stream() {
+                    @Override
+                    public void pushAudio(AudioFrame frame) {
+                        actorReady.countDown();
+                    }
+
+                    @Override
+                    public void onUserSpeechStart(SpeechBoundary boundary) {
+                    }
+
+                    @Override
+                    public void onUserSpeechEnd(SpeechBoundary boundary) {
+                    }
+
+                    @Override
+                    public CompletableFuture<Prediction> predict(
+                            PredictionRequest request, CancellationToken predToken) {
+                        predToken.onCancel(() -> {
+                            listenerEntered.countDown();
+                            await(releaseListener);
+                        });
+                        predictEntered.countDown();
+                        return new CompletableFuture<>();
+                    }
+
+                    @Override
+                    public void cancelPrediction(long requestId) {
+                    }
+
+                    @Override
+                    public void reset(long turnId) {
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                };
+            }
+        };
+
+        Agent agent = Agent.builder().id("p0f-agent").build();
+        SessionOptions options = SessionOptions.builder()
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.EOT)
+                        .turnDetector(detector)
+                        .build())
+                .build();
+        InputPump pump = new InputPump(
+                loop, tasks, input, ignored -> { }, (event, lang) -> { }, ignored -> { });
+        try {
+            loop.submit(() -> {
+                pump.start(agent, ProviderSet.from(agent, options));
+                return null;
+            }).join();
+            input.emit(AudioFrame.create(16_000, 1, 160));
+            assertThat(actorReady.await(5, TimeUnit.SECONDS)).isTrue();
+            CompletableFuture<TurnDetector.Prediction> pred = loop.submit(() ->
+                    pump.predictEot(new TurnDetector.PredictionRequest(
+                            99L, 1L, 0L, 160L, "en", null), CancellationToken.none()))
+                    .get(2, TimeUnit.SECONDS);
+            assertThat(predictEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // Must return immediately on SessionLoop even though listener blocks indefinitely.
+            loop.submit(() -> {
+                pump.cancelEotPrediction(99L);
+                return null;
+            }).get(2, TimeUnit.SECONDS);
+            assertThat(pred).isCompletedExceptionally();
+            assertThat(listenerEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            CompletableFuture.runAsync(pump::close).get(2, TimeUnit.SECONDS);
+        } finally {
+            releaseListener.countDown();
+            pump.close();
+            tasks.close();
+            loop.close();
+        }
+    }
+
+    @Test
+    void p1aPredictNeverOvertakesQueuedAudioInEotActor() throws Exception {
+        SessionLoop loop = new SessionLoop("p1a-loop");
+        TaskGroup tasks = new TaskGroup("p1a-tasks");
+        FakeAudioInput input = new FakeAudioInput(new FakeClock(), 16_000, 1);
+
+        CountDownLatch streamOpened = new CountDownLatch(1);
+        CountDownLatch firstAudioEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirstAudio = new CountDownLatch(1);
+        CountDownLatch predictDone = new CountDownLatch(1);
+        List<String> order = new CopyOnWriteArrayList<>();
+
+        TurnDetector detector = new TurnDetector() {
+            @Override
+            public Capabilities capabilities() {
+                return new Capabilities(true, false, false, 16_000);
+            }
+
+            @Override
+            public Stream openStream(StreamOptions opts, CancellationToken token) {
+                streamOpened.countDown();
+                return new Stream() {
+                    private final AtomicInteger audioCount = new AtomicInteger();
+
+                    @Override
+                    public void pushAudio(AudioFrame frame) {
+                        int n = audioCount.incrementAndGet();
+                        order.add("AUDIO-" + n);
+                        if (n == 1) {
+                            firstAudioEntered.countDown();
+                            await(releaseFirstAudio);
+                        }
+                    }
+
+                    @Override
+                    public void onUserSpeechStart(SpeechBoundary boundary) {
+                    }
+
+                    @Override
+                    public void onUserSpeechEnd(SpeechBoundary boundary) {
+                    }
+
+                    @Override
+                    public CompletableFuture<Prediction> predict(
+                            PredictionRequest request, CancellationToken predToken) {
+                        order.add("PREDICT");
+                        predictDone.countDown();
+                        return CompletableFuture.completedFuture(new Prediction(
+                                request.requestId(), request.turnId(), request.speechRevision(),
+                                0.9, java.util.OptionalDouble.empty(), 0.5, Duration.ZERO, "test"));
+                    }
+
+                    @Override
+                    public void cancelPrediction(long requestId) {
+                    }
+
+                    @Override
+                    public void reset(long turnId) {
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                };
+            }
+        };
+
+        Agent agent = Agent.builder().id("p1a-agent").build();
+        SessionOptions options = SessionOptions.builder()
+                .turnHandling(TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.EOT)
+                        .turnDetector(detector)
+                        .build())
+                .build();
+        InputPump pump = new InputPump(
+                loop, tasks, input, ignored -> { }, (event, lang) -> { }, ignored -> { });
+        try {
+            loop.submit(() -> {
+                pump.start(agent, ProviderSet.from(agent, options));
+                return null;
+            }).join();
+            assertThat(streamOpened.await(5, TimeUnit.SECONDS)).isTrue();
+
+            input.emit(AudioFrame.create(16_000, 1, 160));
+            assertThat(firstAudioEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            input.emit(AudioFrame.create(16_000, 1, 160));
+            input.emit(AudioFrame.create(16_000, 1, 160));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (pump.eotQueuedAudioCountForTest() < 2 && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+            assertThat(pump.eotQueuedAudioCountForTest()).isEqualTo(2);
+
+            pump.predictEot(new TurnDetector.PredictionRequest(
+                    1L, 1L, 0L, 480L, "en", null), CancellationToken.none());
+            releaseFirstAudio.countDown();
+            assertThat(predictDone.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(order).containsExactly("AUDIO-1", "AUDIO-2", "AUDIO-3", "PREDICT");
+        } finally {
+            releaseFirstAudio.countDown();
+            pump.close();
+            tasks.close();
+            loop.close();
+        }
+    }
+
+    @Test
+    void p1cCanonical8kVadEventNormalizationAndDiscontinuityAnchor() throws Exception {
+        VadEvent event8k = new VadEvent(
+                VadEvent.Type.END_OF_SPEECH, 8_000L, Duration.ofSeconds(1),
+                0.1, false, Duration.ofMillis(500), Duration.ofMillis(250),
+                Duration.ZERO, Duration.ofMillis(250), Duration.ZERO);
+        VadEvent canonical = InputPump.normalizeVadEvent(event8k, 0L);
+        assertThat(canonical.sampleIndex()).isEqualTo(16_000L);
+        assertThat(canonical.timestamp()).isEqualTo(Duration.ofSeconds(1));
+
+        VadEvent shifted = InputPump.normalizeVadEvent(event8k, 480_000L);
+        assertThat(shifted.sampleIndex()).isEqualTo(496_000L);
+        assertThat(shifted.timestamp()).isEqualTo(Duration.ofSeconds(31));
+
+        // Discontinuity anchor across discarded audio keeps sampleToInstant aligned with wall clock.
+        FakeClock clock = new FakeClock();
+        SessionLoop loop = new SessionLoop("p1c-loop");
+        TaskGroup tasks = new TaskGroup("p1c-tasks");
+        FakeAudioInput input = new FakeAudioInput(clock, 16_000, 1);
+        java.util.concurrent.atomic.AtomicBoolean discard =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        CountDownLatch frameDiscarded = new CountDownLatch(1);
+        Vad noopVad = token -> new VadStream() {
+            private final AsyncChannel<VadEvent> ch = new AsyncChannel<>(4);
+
+            @Override
+            public void pushFrame(AudioFrame frame) {
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void endInput() {
+                ch.complete();
+            }
+
+            @Override
+            public void reset() {
+            }
+
+            @Override
+            public AsyncStream<VadEvent> events() {
+                return ch;
+            }
+
+            @Override
+            public void close() {
+                ch.abort();
+            }
+        };
+        Agent agent = Agent.builder().id("p1c-agent").build();
+        SessionOptions options = SessionOptions.builder().vad(noopVad).build();
+        InputPump pump = new InputPump(
+                loop, tasks, input, ignored -> { }, (event, lang) -> { }, ignored -> { },
+                () -> {
+                    if (discard.compareAndSet(true, false)) {
+                        frameDiscarded.countDown();
+                        return true;
+                    }
+                    return false;
+                },
+                clock, () -> { });
+        try {
+            loop.submit(() -> {
+                pump.start(agent, ProviderSet.from(agent, options));
+                return null;
+            }).join();
+            java.time.Instant t0 = clock.instant();
+            input.emit(AudioFrame.create(16_000, 1, 1_600)); // 100ms
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (pump.currentSampleIndex() < 1_600L && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+            assertThat(pump.sampleToInstant(1_600L)).isEqualTo(t0);
+
+            // Simulate 5-second wall-clock jump while exactly one frame is discarded.
+            discard.set(true);
+            clock.advance(Duration.ofSeconds(5));
+            input.emit(AudioFrame.create(16_000, 1, 1_600));
+            assertThat(frameDiscarded.await(5, TimeUnit.SECONDS)).isTrue();
+            clock.advance(Duration.ofMillis(100));
+            input.emit(AudioFrame.create(16_000, 1, 1_600));
+            while (pump.currentSampleIndex() < 3_200L && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+            assertThat(pump.sampleToInstant(3_200L)).isEqualTo(t0.plusMillis(5_100));
+        } finally {
+            input.endInput();
             pump.close();
             tasks.close();
             loop.close();

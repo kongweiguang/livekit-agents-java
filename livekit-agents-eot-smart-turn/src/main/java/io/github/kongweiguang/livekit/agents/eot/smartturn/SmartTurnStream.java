@@ -205,9 +205,11 @@ public final class SmartTurnStream implements TurnDetector.Stream {
      * Schedules an asynchronous Whisper Log-Mel + ONNX prediction constrained to the canonical turn
      * sample window.
      *
-     * <p>Any superseded in-flight predictions on this stream are cancelled before admission, and
-     * the detector-wide inference semaphore is acquired cooperatively <em>before</em> allocating
-     * the PCM snapshot or FFT scratch buffers.
+     * <p>The bounded PCM window (at most {@code maxWindowSamples}) is snapshotted synchronously
+     * under {@code stateLock} at call time so admission wait delays cannot let later audio
+     * overwrite the requested interval, while Whisper FFT and float feature allocation still happen
+     * after acquiring the detector-wide inference permit. Requests whose explicit speech-end
+     * boundary has already been evicted fail immediately instead of running on empty audio.
      */
     @Override
     public CompletableFuture<TurnDetector.Prediction> predict(
@@ -224,8 +226,7 @@ public final class SmartTurnStream implements TurnDetector.Stream {
         CancellationToken.Source requestSource = CancellationToken.source();
         InFlightPrediction inFlight =
                 new InFlightPrediction(request.requestId(), requestSource, future);
-        long snapshotStart;
-        long snapshotEnd;
+        short[] pcmSnapshot;
         List<InFlightPrediction> superseded;
 
         stateLock.lock();
@@ -238,14 +239,26 @@ public final class SmartTurnStream implements TurnDetector.Stream {
                 future.cancel(false);
                 return future;
             }
-            snapshotEnd = ringBuffer.nextSampleIndex();
-            if (lastSpeechEndBoundary != null
+            long oldestSample = ringBuffer.oldestSampleIndex();
+            long nextSample = ringBuffer.nextSampleIndex();
+            boolean hasExplicitEndBoundary = lastSpeechEndBoundary != null
                     && lastSpeechEndBoundary.sampleIndex() > 0L
                     && lastSpeechEndBoundary.turnId() == request.turnId()
-                    && lastSpeechEndBoundary.speechRevision() == request.speechRevision()) {
-                snapshotEnd = Math.min(snapshotEnd, lastSpeechEndBoundary.sampleIndex());
+                    && lastSpeechEndBoundary.speechRevision() == request.speechRevision();
+            long snapshotEnd = hasExplicitEndBoundary
+                    ? Math.min(nextSample, lastSpeechEndBoundary.sampleIndex())
+                    : nextSample;
+            if (hasExplicitEndBoundary && oldestSample > 0L && snapshotEnd <= oldestSample) {
+                return CompletableFuture.failedFuture(new IllegalStateException(
+                        "Requested Smart Turn audio ending at sample "
+                                + lastSpeechEndBoundary.sampleIndex()
+                                + " has been evicted from ring buffer ["
+                                + oldestSample
+                                + ", "
+                                + nextSample
+                                + ")"));
             }
-            snapshotStart = Math.max(ringBuffer.oldestSampleIndex(), snapshotEnd - maxWindowSamples);
+            long snapshotStart = Math.max(oldestSample, snapshotEnd - maxWindowSamples);
             if (inTurn && activeTurnId == request.turnId() && turnStartSample >= 0L) {
                 snapshotStart = Math.max(snapshotStart, turnStartSample);
             }
@@ -255,6 +268,9 @@ public final class SmartTurnStream implements TurnDetector.Stream {
             if (snapshotStart > snapshotEnd) {
                 snapshotStart = snapshotEnd;
             }
+            // Snapshot bounded PCM synchronously before admission wait so subsequent pushAudio
+            // calls cannot overwrite the requested interval while queued on the semaphore.
+            pcmSnapshot = ringBuffer.extractFrame(snapshotStart, snapshotEnd).pcm16();
 
             // Cancel superseded predictions for this stream before admission so only the newest
             // request competes for shared inference permits.
@@ -286,25 +302,22 @@ public final class SmartTurnStream implements TurnDetector.Stream {
 
             if (requestSource.isCancelled() || closed.get() || detector.isClosed()) {
                 inFlightRequests.remove(request.requestId(), inFlight);
-                future.cancel(false);
                 closeQuietly(callerCancelReg);
                 closeQuietly(streamCancelReg);
                 closeQuietly(futureCancelReg);
+                future.cancel(false);
                 return future;
             }
 
             CancellationToken.Registration finalFutureReg = futureCancelReg;
             CancellationToken.Registration finalStreamReg = streamCancelReg;
             CancellationToken.Registration finalCallerReg = callerCancelReg;
-            long finalStart = snapshotStart;
-            long finalEnd = snapshotEnd;
 
             Thread.ofVirtual()
                     .name("smart-turn-predict-" + request.requestId())
                     .start(() -> runPrediction(
                             request,
-                            finalStart,
-                            finalEnd,
+                            pcmSnapshot,
                             requestSource,
                             inFlight,
                             future,
@@ -444,84 +457,75 @@ public final class SmartTurnStream implements TurnDetector.Stream {
 
     private void runPrediction(
             TurnDetector.PredictionRequest request,
-            long snapshotStart,
-            long snapshotEnd,
+            short[] pcmSnapshot,
             CancellationToken.Source requestSource,
             InFlightPrediction inFlight,
             CompletableFuture<TurnDetector.Prediction> future,
             CancellationToken.Registration callerReg,
             CancellationToken.Registration streamReg,
             CancellationToken.Registration futureReg) {
+        TurnDetector.Prediction result = null;
+        Throwable failure = null;
+        boolean cancelled = false;
         boolean permitAcquired = false;
         try {
-            if (isAborted(requestSource)) {
-                inFlightRequests.remove(request.requestId(), inFlight);
-                future.cancel(false);
-                return;
-            }
-            if (!detector.acquireInferencePermit(requestSource, closed)) {
-                inFlightRequests.remove(request.requestId(), inFlight);
-                future.cancel(false);
-                return;
-            }
-            permitAcquired = true;
-            if (isAborted(requestSource)) {
-                inFlightRequests.remove(request.requestId(), inFlight);
-                future.cancel(false);
-                return;
-            }
-            // Snapshot PCM only after admission so queued or cancelled requests allocate nothing.
-            short[] pcmSnapshot;
-            stateLock.lock();
-            try {
-                if (isAborted(requestSource)) {
-                    inFlightRequests.remove(request.requestId(), inFlight);
-                    future.cancel(false);
-                    return;
-                }
-                pcmSnapshot = ringBuffer.extractFrame(snapshotStart, snapshotEnd).pcm16();
-            } finally {
-                stateLock.unlock();
-            }
-            long startNanos = System.nanoTime();
-            float[] features = detector.extractFeatures(pcmSnapshot);
-            if (isAborted(requestSource)) {
-                inFlightRequests.remove(request.requestId(), inFlight);
-                future.cancel(false);
-                return;
-            }
-            double probability = detector.inferProbability(features);
-            Duration inferenceDuration =
-                    Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
-            if (isAborted(requestSource)) {
-                inFlightRequests.remove(request.requestId(), inFlight);
-                future.cancel(false);
-                return;
-            }
-            inFlightRequests.remove(request.requestId(), inFlight);
-            future.complete(new TurnDetector.Prediction(
-                    request.requestId(),
-                    request.turnId(),
-                    request.speechRevision(),
-                    probability,
-                    OptionalDouble.empty(),
-                    options.threshold(),
-                    inferenceDuration,
-                    SmartTurnDetector.MODEL_NAME));
-        } catch (Throwable failure) {
-            inFlightRequests.remove(request.requestId(), inFlight);
-            if (isAborted(requestSource) || failure instanceof CancellationException) {
-                future.cancel(false);
+            if (isAborted(requestSource) || !detector.acquireInferencePermit(requestSource, closed)) {
+                cancelled = true;
             } else {
-                future.completeExceptionally(failure);
+                permitAcquired = true;
+                if (isAborted(requestSource)) {
+                    cancelled = true;
+                } else {
+                    // Allocate Whisper FFT and Mel feature buffers only after permit admission.
+                    long startNanos = System.nanoTime();
+                    float[] features = detector.extractFeatures(pcmSnapshot);
+                    if (isAborted(requestSource)) {
+                        cancelled = true;
+                    } else {
+                        double probability = detector.inferProbability(features);
+                        Duration inferenceDuration =
+                                Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
+                        if (isAborted(requestSource)) {
+                            cancelled = true;
+                        } else {
+                            result = new TurnDetector.Prediction(
+                                    request.requestId(),
+                                    request.turnId(),
+                                    request.speechRevision(),
+                                    probability,
+                                    OptionalDouble.empty(),
+                                    options.threshold(),
+                                    inferenceDuration,
+                                    SmartTurnDetector.MODEL_NAME);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable error) {
+            if (isAborted(requestSource) || error instanceof CancellationException) {
+                cancelled = true;
+            } else {
+                failure = error;
             }
         } finally {
+            // Release permit, in-flight entry, and cancellation registrations BEFORE completing
+            // the public future so synchronous CompletableFuture callbacks cannot deadlock
+            // detector admission when issuing follow-up predictions.
             if (permitAcquired) {
                 detector.releaseInferencePermit();
             }
+            inFlightRequests.remove(request.requestId(), inFlight);
             closeQuietly(callerReg);
             closeQuietly(streamReg);
             closeQuietly(futureReg);
+        }
+
+        if (cancelled || isAborted(requestSource)) {
+            future.cancel(false);
+        } else if (failure != null) {
+            future.completeExceptionally(failure);
+        } else {
+            future.complete(result);
         }
     }
 

@@ -91,6 +91,7 @@ public final class TurnController implements AutoCloseable {
     private String detectedLanguage;
 
     private long turnStartSample = -1L;
+    private long currentSpeechStartSample = -1L;
     private long lastSpeechEndSample = -1L;
     private Instant lastSpeechEndTime;
     private Instant minDeadline;
@@ -233,19 +234,15 @@ public final class TurnController implements AutoCloseable {
         Objects.requireNonNull(event, "event");
         String eventExplicitLanguage = resolveExplicitLanguage(event.data().language(), language);
         switch (event.type()) {
-            case START_OF_SPEECH -> {
-                if (detectedLanguage == null && eventExplicitLanguage != null) {
-                    detectedLanguage = eventExplicitLanguage;
-                }
-                handleSttStartOfSpeech();
-            }
+            case START_OF_SPEECH -> handleSttStartOfSpeech(eventExplicitLanguage);
             case END_OF_SPEECH -> handleSttEndOfSpeech();
             case PREFLIGHT_TRANSCRIPT ->
                     handleSttPreflight(event.data().text(), eventExplicitLanguage);
             case INTERIM_TRANSCRIPT ->
                     handleSttInterim(event.data().text(), eventExplicitLanguage);
             case FINAL_TRANSCRIPT ->
-                    handleSttFinal(event.data().text(), eventExplicitLanguage);
+                    handleSttFinal(
+                            event.data().text(), eventExplicitLanguage, event.audioEndSample());
         }
     }
 
@@ -257,16 +254,17 @@ public final class TurnController implements AutoCloseable {
             return;
         }
         String explicit = normalizeExplicitLanguage(language);
-        if (explicit != null) {
-            detectedLanguage = explicit;
-        }
-        String transcriptLanguage = formatTranscriptLanguage(explicit);
         releaseLateFinalFence();
         if (!isTurnActive()) {
             openTurn(clock.instant());
         } else if (state == State.PAUSING || state == State.ENDPOINTING) {
             resumeSpeech(clock.instant());
         }
+        // P2-A: Apply explicit language after turn initialization so openTurn never erases it.
+        if (explicit != null) {
+            detectedLanguage = explicit;
+        }
+        String transcriptLanguage = formatTranscriptLanguage(explicit);
         sawStartBoundary = true;
         tracker.cancelEndpointing();
         tracker.cancelEotTimeout();
@@ -375,10 +373,14 @@ public final class TurnController implements AutoCloseable {
         if (!isTurnActive()) {
             openTurn(speechStartTime);
             turnStartSample = startSample;
+            currentSpeechStartSample = startSample;
         } else {
             resumeSpeech(speechStartTime);
             if (turnStartSample < 0 && startSample >= 0) {
                 turnStartSample = startSample;
+            }
+            if (startSample >= 0) {
+                currentSpeechStartSample = startSample;
             }
         }
         sawStartBoundary = true;
@@ -435,7 +437,7 @@ public final class TurnController implements AutoCloseable {
         endSpeech(speechEndTime, event.speechDuration(), computeTurnSamplesFromCanonicalEnd());
     }
 
-    private void handleSttStartOfSpeech() {
+    private void handleSttStartOfSpeech(String eventExplicitLanguage) {
         releaseLateFinalFence();
         if (isTurnActive() || (mode != TurnMode.VAD && mode != TurnMode.EOT)) {
             sawStartBoundary = true;
@@ -451,6 +453,9 @@ public final class TurnController implements AutoCloseable {
                 resumeSpeech(now);
             }
             endpointingPolicy.onUserSpeechStart(now, bargeInTracker.isInPausedCandidate());
+        }
+        if (detectedLanguage == null && eventExplicitLanguage != null) {
+            detectedLanguage = eventExplicitLanguage;
         }
         bargeInTracker.evaluate();
     }
@@ -485,6 +490,9 @@ public final class TurnController implements AutoCloseable {
         }
         boolean accepted = (!lateFinalFenceActive || mode == TurnMode.MANUAL)
                 && (isTurnActive() || (mode != TurnMode.VAD && mode != TurnMode.EOT));
+        if (accepted && !isTurnActive()) {
+            openTurn(clock.instant());
+        }
         if (accepted && eventExplicitLanguage != null) {
             detectedLanguage = eventExplicitLanguage;
         }
@@ -492,9 +500,6 @@ public final class TurnController implements AutoCloseable {
         callbacks.onTranscript(cleaned, false, transcriptLanguage);
         if (!accepted) {
             return;
-        }
-        if (!isTurnActive()) {
-            openTurn(clock.instant());
         }
         buffer.setPreflight(cleaned);
         if (state != State.ENDPOINTING) {
@@ -534,6 +539,10 @@ public final class TurnController implements AutoCloseable {
         boolean accepted = state != State.CLOSED
                 && (!lateFinalFenceActive || mode == TurnMode.MANUAL)
                 && (isTurnActive() || (mode != TurnMode.VAD && mode != TurnMode.EOT));
+        // P2-A: Open the turn before recording detected language so resetTurnState never erases it.
+        if (accepted && !isTurnActive()) {
+            openTurn(clock.instant());
+        }
         if (accepted && eventExplicitLanguage != null) {
             detectedLanguage = eventExplicitLanguage;
         }
@@ -541,9 +550,6 @@ public final class TurnController implements AutoCloseable {
         callbacks.onTranscript(cleaned, false, transcriptLanguage);
         if (!accepted) {
             return;
-        }
-        if (!isTurnActive()) {
-            openTurn(clock.instant());
         }
         boolean hadPreflight = buffer.hasPreflight();
         buffer.setInterim(cleaned);
@@ -565,9 +571,15 @@ public final class TurnController implements AutoCloseable {
         }
     }
 
-    private void handleSttFinal(String text, String eventExplicitLanguage) {
+    private void handleSttFinal(String text, String eventExplicitLanguage, long audioEndSample) {
         String cleaned = clean(text);
         if (cleaned == null) {
+            return;
+        }
+        // P0-C: Drop delayed finals whose recognized audio ended before the active utterance began.
+        if (audioEndSample >= 0
+                && currentSpeechStartSample > 0
+                && audioEndSample < currentSpeechStartSample) {
             return;
         }
         BargeInTracker.TranscriptOutcome outcome = BargeInTracker.TranscriptOutcome.NONE;
@@ -585,6 +597,10 @@ public final class TurnController implements AutoCloseable {
                 && (mode == TurnMode.MANUAL
                         || (!lateFinalFenceActive
                                 && (isTurnActive() || mode == TurnMode.STT)));
+        // P2-A: Initialize turn state before recording detectedLanguage on the first STT event.
+        if (accepted && !isTurnActive()) {
+            openTurn(clock.instant());
+        }
         if (accepted && eventExplicitLanguage != null) {
             detectedLanguage = eventExplicitLanguage;
         }
@@ -594,9 +610,6 @@ public final class TurnController implements AutoCloseable {
             return;
         }
         if (mode == TurnMode.MANUAL) {
-            if (!isTurnActive()) {
-                openTurn(clock.instant());
-            }
             buffer.appendFinal(cleaned, speechRevision);
             transitionUserState(UserState.SPEAKING);
             restartAwayTimer();
@@ -607,10 +620,7 @@ public final class TurnController implements AutoCloseable {
         }
         if (!isTurnActive()) {
             // Only TurnMode.STT opens a new turn purely from a bare FINAL_TRANSCRIPT (P1-05).
-            if (mode == TurnMode.VAD || mode == TurnMode.EOT) {
-                return;
-            }
-            openTurn(clock.instant());
+            return;
         }
         buffer.appendFinal(cleaned, speechRevision);
         String combined = buffer.currentText();
@@ -938,6 +948,7 @@ public final class TurnController implements AutoCloseable {
         sawStartBoundary = false;
         detectedLanguage = null;
         turnStartSample = -1L;
+        currentSpeechStartSample = -1L;
         lastSpeechEndSample = -1L;
         lastSpeechEndTime = null;
         minDeadline = null;

@@ -45,6 +45,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * One bounded, cancellable direct-TTS, echo, or single-pass streaming-LLM speech execution.
@@ -241,7 +242,10 @@ public final class SpeechRun implements AutoCloseable {
                 try {
                     await(caption, cancellation);
                 } catch (CancellationException cancelled) {
-                    throw cancelled;
+                    if (cancellation.isCancelled()) {
+                        throw cancelled;
+                    }
+                    // Caption cancellation must not interrupt speech execution (P1-G).
                 } catch (Throwable ignored) {
                     // Non-fatal caption error already isolated by TranscriptOutputTail (P1-09).
                 }
@@ -251,19 +255,21 @@ public final class SpeechRun implements AutoCloseable {
 
     /**
      * Opens one streaming completion or reuses a speculative stream only after revalidating its
-     * immutable snapshot against live agent identity, instructions, generation, and history (P1-11).
+     * immutable snapshot against live agent identity, instructions, generation, and authoritative
+     * current history resolved immediately before consumption (P1-11, P1-H).
      */
-    private AsyncStream<LlmChunk> openLlmStream(ChatContext context) {
+    private AsyncStream<LlmChunk> openLlmStream(ChatContext fallbackContext) {
+        ChatContext liveContext = resolveLiveChatContext(fallbackContext);
         DetachedSpeculative detached = detachSpeculative();
         if (detached.match() != null) {
-            if (isSpeculativeMatchValid(detached.match(), context)) {
+            if (isSpeculativeMatchValid(detached.match(), liveContext)) {
                 return registerLlmStream(detached.match().stream());
             }
             closeQuietly(detached.match().stream());
         } else if (detached.stream() != null) {
             return registerLlmStream(detached.stream());
         }
-        LlmRequest llmRequest = buildLlmRequest(agent, context, cancellation);
+        LlmRequest llmRequest = buildLlmRequest(agent, liveContext, cancellation);
         AsyncStream<LlmChunk> stream;
         if (agent.llmNode().isPresent()) {
             stream = agent.llmNode().orElseThrow().chat(
@@ -278,6 +284,15 @@ public final class SpeechRun implements AutoCloseable {
         AsyncStream<LlmChunk> opened =
                 Objects.requireNonNull(stream, "llm.chat() returned null");
         return registerLlmStream(opened);
+    }
+
+    private ChatContext resolveLiveChatContext(ChatContext fallback) {
+        Supplier<ChatContext> supplier = environment.liveChatContextSupplier();
+        if (supplier == null) {
+            return fallback;
+        }
+        ChatContext live = supplier.get();
+        return live == null ? fallback : live;
     }
 
     /**
@@ -382,14 +397,25 @@ public final class SpeechRun implements AutoCloseable {
         segmentGeneration = output.beginSegmentGeneration();
         synchronizer.beginSegment();
         if (environment.textOutput() != null) {
+            // P1-G: Start caption initialization asynchronously so hanging or cancelled captions
+            // never block TTS startup or abort speech execution.
             try {
-                await(synchronizer.startOutputSegment(), cancellation);
-            } catch (CancellationException cancelled) {
-                throw cancelled;
-            } catch (Throwable ignored) {
-                // Non-fatal startSegment error already isolated by TranscriptOutputTail.
+                CompletableFuture<Void> startFuture = synchronizer.startOutputSegment();
+                if (startFuture != null) {
+                    startFuture.whenComplete((ignored, startFailure) -> {
+                        if (startFailure != null) {
+                            Throwable cause = Exceptions.unwrap(startFailure);
+                            if (!(cause instanceof CancellationException)) {
+                                environment.errorReporter().accept(cause);
+                            }
+                        }
+                    });
+                }
+            } catch (CancellationException ignored) {
+                // Caption startup cancellation must never interrupt speech execution.
+            } catch (Throwable startFailure) {
+                environment.errorReporter().accept(Exceptions.unwrap(startFailure));
             }
-            cancellation.throwIfCancelled();
         }
         segmentStarted = true;
         playheadRegistration = output.onPlayhead(position -> {
@@ -672,7 +698,7 @@ public final class SpeechRun implements AutoCloseable {
     public void awaitCaptionOutput() {
         try {
             if (synchronizer != null) {
-                if (!isAborted() || segmentStarted) {
+                if (!isAborted()) {
                     synchronizer.awaitOutput();
                 }
             } else if (unsyncOutputTail != null && !isAborted()) {
@@ -863,12 +889,33 @@ public final class SpeechRun implements AutoCloseable {
             TextOutput textOutput,
             StateTransition transition,
             Consumer<Throwable> errorReporter,
-            boolean syncTranscription) {
+            boolean syncTranscription,
+            Supplier<ChatContext> liveChatContextSupplier) {
         public Environment {
             Objects.requireNonNull(options, "options");
             Objects.requireNonNull(tasks, "tasks");
             Objects.requireNonNull(transition, "transition");
             Objects.requireNonNull(errorReporter, "errorReporter");
+        }
+
+        /** Convenience constructor defaulting {@code liveChatContextSupplier} to {@code null}. */
+        public Environment(
+                SessionOptions options,
+                TaskGroup tasks,
+                AudioOutput audioOutput,
+                TextOutput textOutput,
+                StateTransition transition,
+                Consumer<Throwable> errorReporter,
+                boolean syncTranscription) {
+            this(
+                    options,
+                    tasks,
+                    audioOutput,
+                    textOutput,
+                    transition,
+                    errorReporter,
+                    syncTranscription,
+                    null);
         }
 
         /** Convenience constructor defaulting {@code syncTranscription} to {@code true}. */
@@ -879,7 +926,7 @@ public final class SpeechRun implements AutoCloseable {
                 TextOutput textOutput,
                 StateTransition transition,
                 Consumer<Throwable> errorReporter) {
-            this(options, tasks, audioOutput, textOutput, transition, errorReporter, true);
+            this(options, tasks, audioOutput, textOutput, transition, errorReporter, true, null);
         }
     }
 

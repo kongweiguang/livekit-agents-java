@@ -4,6 +4,7 @@
 package io.github.kongweiguang.livekit.agents.roomio;
 
 import io.github.kongweiguang.livekit.rtc.participant.ParticipantKind;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -24,7 +25,38 @@ public record RoomOptions(
         boolean textInputEnabled,
         boolean transcriptionEnabled,
         boolean syncTranscription,
-        boolean closeOnDisconnect) {
+        boolean closeOnDisconnect,
+        Duration outputSubscriberTimeout) {
+
+    /** Backward-compatible constructor waiting indefinitely for the initial subscriber. */
+    public RoomOptions(
+            Optional<String> participantIdentity,
+            Set<ParticipantKind> participantKinds,
+            int inputSampleRate,
+            int inputChannels,
+            int inputFrameSizeMs,
+            int outputSampleRate,
+            int outputChannels,
+            boolean noiseCancellation,
+            boolean textInputEnabled,
+            boolean transcriptionEnabled,
+            boolean syncTranscription,
+            boolean closeOnDisconnect) {
+        this(
+                participantIdentity,
+                participantKinds,
+                inputSampleRate,
+                inputChannels,
+                inputFrameSizeMs,
+                outputSampleRate,
+                outputChannels,
+                noiseCancellation,
+                textInputEnabled,
+                transcriptionEnabled,
+                syncTranscription,
+                closeOnDisconnect,
+                Duration.ZERO);
+    }
 
     public RoomOptions {
         Objects.requireNonNull(participantIdentity, "participantIdentity");
@@ -43,6 +75,10 @@ public record RoomOptions(
         requirePositive(inputFrameSizeMs, "inputFrameSizeMs");
         requirePositive(outputSampleRate, "outputSampleRate");
         requirePositive(outputChannels, "outputChannels");
+        Objects.requireNonNull(outputSubscriberTimeout, "outputSubscriberTimeout");
+        if (outputSubscriberTimeout.isNegative()) {
+            throw new IllegalArgumentException("outputSubscriberTimeout must not be negative");
+        }
     }
 
     public static Builder builder() {
@@ -66,7 +102,8 @@ public record RoomOptions(
                 .textInputEnabled(textInputEnabled)
                 .transcriptionEnabled(transcriptionEnabled)
                 .syncTranscription(syncTranscription)
-                .closeOnDisconnect(closeOnDisconnect);
+                .closeOnDisconnect(closeOnDisconnect)
+                .outputSubscriberTimeout(outputSubscriberTimeout);
     }
 
     private static void requirePositive(int value, String name) {
@@ -93,6 +130,7 @@ public record RoomOptions(
         private boolean transcriptionEnabled = true;
         private boolean syncTranscription = true;
         private boolean closeOnDisconnect = true;
+        private Duration outputSubscriberTimeout = Duration.ZERO;
 
         private Builder() {
         }
@@ -170,6 +208,20 @@ public record RoomOptions(
             return this;
         }
 
+        /**
+         * Sets the timeout for waiting on the remote audio subscriber. {@link Duration#ZERO}
+         * (default) waits indefinitely for the initial human participant to join; source recovery
+         * still applies a bounded timeout when zero.
+         */
+        public Builder outputSubscriberTimeout(Duration outputSubscriberTimeout) {
+            Objects.requireNonNull(outputSubscriberTimeout, "outputSubscriberTimeout");
+            if (outputSubscriberTimeout.isNegative()) {
+                throw new IllegalArgumentException("outputSubscriberTimeout must not be negative");
+            }
+            this.outputSubscriberTimeout = outputSubscriberTimeout;
+            return this;
+        }
+
         public RoomOptions build() {
             return new RoomOptions(
                     Optional.ofNullable(participantIdentity),
@@ -183,7 +235,8 @@ public record RoomOptions(
                     textInputEnabled,
                     transcriptionEnabled,
                     syncTranscription,
-                    closeOnDisconnect);
+                    closeOnDisconnect,
+                    outputSubscriberTimeout);
         }
     }
 }

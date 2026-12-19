@@ -29,15 +29,29 @@ public final class PcmRingBuffer {
     }
 
     public PcmRingBuffer(int sampleRate, int capacitySamples) {
+        this(sampleRate, capacitySamples, 0L);
+    }
+
+    /**
+     * Creates a ring buffer whose monotonic coordinates start at {@code initialSampleIndex} so
+     * replacement streams handed off with a shared VAD retain compatible sample coordinates.
+     */
+    public PcmRingBuffer(int sampleRate, int capacitySamples, long initialSampleIndex) {
         if (sampleRate <= 0) {
             throw new IllegalArgumentException("sampleRate must be positive: " + sampleRate);
         }
         if (capacitySamples <= 0) {
             throw new IllegalArgumentException("capacitySamples must be positive: " + capacitySamples);
         }
+        if (initialSampleIndex < 0L) {
+            throw new IllegalArgumentException(
+                    "initialSampleIndex must not be negative: " + initialSampleIndex);
+        }
         this.sampleRate = sampleRate;
         this.capacitySamples = capacitySamples;
         this.buffer = new short[capacitySamples];
+        this.writeSampleIndex = initialSampleIndex;
+        this.oldestReadableSample = initialSampleIndex;
     }
 
     /** Appends a canonical mono PCM16 frame matching {@link #sampleRate()}. */

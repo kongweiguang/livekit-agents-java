@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.kongweiguang.livekit.agents.CancellationToken;
+import io.github.kongweiguang.livekit.agents.internal.audio.PcmRingBuffer;
 import io.github.kongweiguang.livekit.agents.internal.model.SttStreamAdapter;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
 import io.github.kongweiguang.livekit.agents.model.Stt;
@@ -525,7 +526,127 @@ class SttStreamAdapterTest {
                     .filteredOn(e -> e.type() == SpeechEvent.Type.FINAL_TRANSCRIPT)
                     .extracting(e -> e.data().text())
                     .containsExactly("shared");
+            assertThat(events)
+                    .filteredOn(e -> e.type() == SpeechEvent.Type.FINAL_TRANSCRIPT)
+                    .extracting(SpeechEvent::audioEndSample)
+                    .containsExactly(3L);
             assertThat(vad.streams()).isEmpty();
+        }
+    }
+
+    /** P0-B / P0-C: replacement shared-VAD stream retains non-zero origin and stamps endSample. */
+    @Test
+    void sharedVadStreamWithNonZeroInitialSampleIndexPreservesUtteranceAndEndSample()
+            throws Exception {
+        PcmRingBuffer ring = new PcmRingBuffer(16_000, 16_000, 480_000L);
+        assertThat(ring.oldestSampleIndex()).isEqualTo(480_000L);
+        assertThat(ring.nextSampleIndex()).isEqualTo(480_000L);
+        ring.append(AudioFrame.create(16_000, 1, 160));
+        ring.clear();
+        assertThat(ring.oldestSampleIndex()).isEqualTo(480_160L);
+        assertThat(ring.nextSampleIndex()).isEqualTo(480_160L);
+
+        ScriptedVad vad = new ScriptedVad(new FakeClock());
+        RecordingBatchStt batch = new RecordingBatchStt();
+        SttStreamAdapter adapter = new SttStreamAdapter(batch, vad);
+        long initialSample = 30L * 16_000L; // 30s handoff origin = 480,000 samples
+        short[] speech = new short[16_000];
+        for (int i = 0; i < speech.length; i++) {
+            speech[i] = (short) ((i % 500) + 1);
+        }
+
+        try (SttStreamAdapter.SharedVadStream stream = adapter.openSharedStream(
+                SttOptions.defaults(), CancellationToken.none(), initialSample)) {
+            stream.pushFrame(AudioFrame.fromPcm16(speech, 16_000, 1));
+            long endSample = initialSample + speech.length; // 496,000
+            stream.onVadEvent(vadEvent(VadEvent.Type.START_OF_SPEECH, endSample, 1_000));
+            stream.onVadEvent(vadEvent(VadEvent.Type.END_OF_SPEECH, endSample, 1_000));
+
+            RecordingBatchStt.Call call = batch.awaitCall();
+            assertThat(call.audio.samplesPerChannel()).isEqualTo(speech.length);
+            assertThat(call.audio.pcm16()).isEqualTo(speech);
+            call.future.complete(new SpeechData("handoff-ok", 0.9));
+
+            stream.endInput();
+            stream.completeVadEvents();
+            List<SpeechEvent> events = drain(stream);
+            assertThat(events)
+                    .filteredOn(e -> e.type() == SpeechEvent.Type.FINAL_TRANSCRIPT)
+                    .singleElement()
+                    .satisfies(event -> {
+                        assertThat(event.data().text()).isEqualTo("handoff-ok");
+                        assertThat(event.audioEndSample()).isEqualTo(endSample);
+                    });
+        }
+    }
+
+    /**
+     * P1-D: when ASR A finishes and more PCM arrives before utterance B's START is consumed, the
+     * segmentation watermark must protect B's full audio from idle trimming.
+     */
+    @Test
+    void segmentationWatermarkPreservesUtteranceBAfterAsrAFinishesAndMorePcmArrives()
+            throws Exception {
+        ScriptedVad vad = new ScriptedVad(new FakeClock());
+        RecordingBatchStt batch = new RecordingBatchStt();
+        SttStreamAdapter adapter = new SttStreamAdapter(batch, vad);
+        int sixSeconds = 16_000 * 6;
+        short[] bSamples = new short[sixSeconds];
+        for (int i = 0; i < sixSeconds; i++) {
+            bSamples[i] = (short) ((i % 900) + 1);
+        }
+
+        try (SttStreamAdapter.SharedVadStream stream = adapter.openSharedStream(
+                SttOptions.defaults(), CancellationToken.none())) {
+            // Utterance A: [0, 3)
+            stream.pushFrame(frame(1, 2, 3));
+            stream.onVadEvent(vadEvent(VadEvent.Type.START_OF_SPEECH, 3L, 0));
+            stream.onVadEvent(vadEvent(VadEvent.Type.END_OF_SPEECH, 3L, 0));
+            RecordingBatchStt.Call callA = batch.awaitCall();
+            assertThat(callA.audio.pcm16()).containsExactly((short) 1, (short) 2, (short) 3);
+
+            // Push first 3s of B while ASR A is blocked.
+            int chunkSize = 1600;
+            int half = 16_000 * 3;
+            for (int offset = 0; offset < half; offset += chunkSize) {
+                short[] chunk = new short[chunkSize];
+                System.arraycopy(bSamples, offset, chunk, 0, chunkSize);
+                stream.pushFrame(AudioFrame.fromPcm16(chunk, 16_000, 1));
+            }
+
+            // Finish ASR A and wait until A's FINAL_TRANSCRIPT is emitted (activeSegmentCount == 0).
+            callA.future.complete(new SpeechData("A"));
+            assertThat(next(stream).type()).isEqualTo(SpeechEvent.Type.START_OF_SPEECH);
+            assertThat(next(stream).type()).isEqualTo(SpeechEvent.Type.END_OF_SPEECH);
+            SpeechEvent finalA = next(stream);
+            assertThat(finalA.data().text()).isEqualTo("A");
+            assertThat(finalA.audioEndSample()).isEqualTo(3L);
+
+            // Push remaining 3s of B (> preRoll) BEFORE B's START_OF_SPEECH is delivered.
+            for (int offset = half; offset < sixSeconds; offset += chunkSize) {
+                short[] chunk = new short[chunkSize];
+                System.arraycopy(bSamples, offset, chunk, 0, chunkSize);
+                stream.pushFrame(AudioFrame.fromPcm16(chunk, 16_000, 1));
+            }
+
+            long totalSamples = 3L + sixSeconds;
+            stream.onVadEvent(vadEvent(VadEvent.Type.START_OF_SPEECH, totalSamples, 6_000));
+            stream.onVadEvent(vadEvent(VadEvent.Type.END_OF_SPEECH, totalSamples, 6_000));
+            RecordingBatchStt.Call callB = batch.awaitCall();
+            assertThat(callB.audio.samplesPerChannel()).isEqualTo(sixSeconds);
+            assertThat(callB.audio.pcm16()).isEqualTo(bSamples);
+            callB.future.complete(new SpeechData("B"));
+
+            stream.endInput();
+            stream.completeVadEvents();
+            List<SpeechEvent> rest = drain(stream);
+            assertThat(rest)
+                    .filteredOn(e -> e.type() == SpeechEvent.Type.FINAL_TRANSCRIPT)
+                    .singleElement()
+                    .satisfies(event -> {
+                        assertThat(event.data().text()).isEqualTo("B");
+                        assertThat(event.audioEndSample()).isEqualTo(totalSamples);
+                    });
         }
     }
 

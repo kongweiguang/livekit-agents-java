@@ -53,6 +53,7 @@ class ParticipantAudioOutputBarrierTest {
 
         CompletableFuture<PlaybackFinishedEvent> barrier = output.clearBufferAndWait();
         CompletableFuture<Void> replacement = output.captureFrame(frame(960));
+        assertThat(transport.source.firstClearEntered.await(1, TimeUnit.SECONDS)).isTrue();
         assertThat(barrier).isNotDone();
         assertThat(replacement).isNotDone();
         assertThat(transport.source.frames).hasSize(1);

@@ -206,6 +206,16 @@ public final class AsyncChannel<T> implements AsyncStream.Channel<T> {
         }
     }
 
+    /** Returns the current number of buffered items waiting to be consumed. */
+    public int size() {
+        lock.lock();
+        try {
+            return queue.size();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /** Returns true only after a terminal state is observed and all preservable items are drained. */
     @Override
     public boolean isEnded() {

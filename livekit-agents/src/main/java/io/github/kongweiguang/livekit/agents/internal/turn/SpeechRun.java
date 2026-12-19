@@ -689,12 +689,17 @@ public final class SpeechRun implements AutoCloseable {
 
     /**
      * Waits bounded for caption output after history has already been committed; failures are
-     * isolated via the non-fatal error reporter and never thrown (B18, P1-09).
+     * isolated via the non-fatal error reporter and never thrown (B18, P1-09). Finalized
+     * interrupted segments with non-empty committed text still await their enqueued terminal flush
+     * so callers observing interruption completion see settled captions, while unstarted or empty
+     * aborts skip waiting on potentially hanging {@code startSegment()} calls.
      */
     public void awaitCaptionOutput() {
         try {
             if (synchronizer != null) {
-                if (!isAborted()) {
+                PlaybackResult result = finalResult.get();
+                boolean hasFinalizedCaption = result != null && !result.committedText().isEmpty();
+                if (hasFinalizedCaption || !isAborted()) {
                     synchronizer.awaitOutput();
                 }
             } else if (unsyncOutputTail != null && !isAborted()) {

@@ -319,6 +319,80 @@ class BargeInAndSyncTest {
                 .isEqualTo("complete");
     }
 
+    /**
+     * Regression test for Ubuntu CI race where {@code SpeechRun.awaitCaptionOutput()} skipped
+     * {@code synchronizer.awaitOutput()} on aborted runs: {@code interrupt()} must wait for an
+     * in-flight finalized caption flush before returning.
+     */
+    @Test
+    void midPlaybackInterruptionWaitsForDelayedCaptionFlushBeforeReturning() throws Exception {
+        String script = "one two three four";
+        ScriptedTts tts = new ScriptedTts(clock, 24_000, 1, 16);
+        FakeAudioOutput audio = new FakeAudioOutput(
+                clock, 24_000, 1, Duration.ZERO, false, CancellationToken.none());
+        RecordingTextOutput delegate = new RecordingTextOutput();
+        java.util.concurrent.CountDownLatch flushStarted =
+                new java.util.concurrent.CountDownLatch(1);
+        CompletableFuture<Void> flushGate = new CompletableFuture<>();
+        TextOutput delayedFlush = new TextOutput() {
+            @Override
+            public CompletableFuture<Void> sendText(String text) {
+                return delegate.sendText(text);
+            }
+
+            @Override
+            public CompletableFuture<Void> sendTranscription(String text, boolean finalTranscript) {
+                return delegate.sendTranscription(text, finalTranscript);
+            }
+
+            @Override
+            public CompletableFuture<Void> startSegment() {
+                return delegate.startSegment();
+            }
+
+            @Override
+            public CompletableFuture<Void> flush() {
+                flushStarted.countDown();
+                return flushGate.thenCompose(ignored -> delegate.flush());
+            }
+
+            @Override
+            public void close() {
+                delegate.close();
+            }
+        };
+        AgentSession session = startSession(tts, null, audio, delayedFlush);
+
+        SpeechHandle old = session.say(script);
+        awaitTtsText(tts, script);
+        tts.latestStream().emitTimedText(new Tts.TimedText(
+                script, Duration.ZERO, Duration.ofSeconds(4), 0));
+        tts.latestStream().emitAudio(frame(24_000), 0, false);
+        awaitCondition(() -> audio.inFlightCount() == 1);
+        audio.completeNextCapture();
+        awaitCondition(() -> audio.currentPlayedSamples() == 24_000);
+        awaitCondition(() -> delegate.emittedText().equals("one "));
+
+        tts.latestStream().emitAudio(frame(24_000), 0, false);
+        awaitCondition(() -> audio.inFlightCount() == 1);
+        CompletableFuture<Void> interruption = session.interrupt();
+        awaitCondition(() -> audio.clearQueueCount() >= 1);
+        audio.completeAllInFlight();
+
+        assertThat(flushStarted.await(3, TimeUnit.SECONDS)).isTrue();
+        // B18: History commits while the delayed flush is still blocked; interrupt must wait.
+        awaitCondition(() -> assistantMessages(session).equals(
+                List.of(ChatMessage.assistant("one "))));
+        assertThat(interruption).isNotDone();
+
+        flushGate.complete(null);
+        interruption.get(3, TimeUnit.SECONDS);
+        old.awaitDone().get(3, TimeUnit.SECONDS);
+
+        assertThat(delegate.finalizedSegments()).containsExactly("one ");
+        assertThat(delegate.flushCount()).hasValue(1);
+    }
+
     private AgentSession startSession(
             ScriptedTts tts,
             io.github.kongweiguang.livekit.agents.voice.AudioInput input,

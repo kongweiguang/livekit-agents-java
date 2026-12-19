@@ -712,11 +712,13 @@ class InputPumpAuditRegressionTest {
 
         AsyncChannel<VadEvent> vadEvents = new AsyncChannel<>(16);
         AtomicInteger vadOpens = new AtomicInteger();
+        AtomicInteger vadFramesPushed = new AtomicInteger();
         Vad sharedVad = token -> {
             vadOpens.incrementAndGet();
             return new VadStream() {
                 @Override
                 public void pushFrame(AudioFrame frame) {
+                    vadFramesPushed.incrementAndGet();
                 }
 
                 @Override
@@ -779,10 +781,12 @@ class InputPumpAuditRegressionTest {
                 input.emit(AudioFrame.create(16_000, 1, 1_600));
             }
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (pump.currentSampleIndex() < 480_000L && System.nanoTime() < deadline) {
+            while ((pump.currentSampleIndex() < 480_000L || vadFramesPushed.get() < 300)
+                    && System.nanoTime() < deadline) {
                 Thread.onSpinWait();
             }
             assertThat(pump.currentSampleIndex()).isEqualTo(480_000L);
+            assertThat(vadFramesPushed.get()).isEqualTo(300);
 
             // Handoff keeping shared VadStream while reopening SharedVadStream at origin 480_000.
             loop.submit(() -> {
@@ -794,17 +798,21 @@ class InputPumpAuditRegressionTest {
             for (int i = 0; i < 10; i++) {
                 input.emit(AudioFrame.create(16_000, 1, 1_600));
             }
-            while (pump.currentSampleIndex() < 496_000L && System.nanoTime() < deadline) {
+            long postHandoffDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while ((pump.currentSampleIndex() < 496_000L || vadFramesPushed.get() < 310)
+                    && System.nanoTime() < postHandoffDeadline) {
                 Thread.onSpinWait();
             }
-            vadEvents.trySend(new VadEvent(
+            assertThat(pump.currentSampleIndex()).isEqualTo(496_000L);
+            assertThat(vadFramesPushed.get()).isEqualTo(310);
+            assertThat(vadEvents.trySend(new VadEvent(
                     VadEvent.Type.START_OF_SPEECH, 480_512L, Duration.ofMillis(30_032),
                     0.9, true, Duration.ofMillis(32), Duration.ZERO,
-                    Duration.ofMillis(32), Duration.ZERO, Duration.ZERO));
-            vadEvents.trySend(new VadEvent(
+                    Duration.ofMillis(32), Duration.ZERO, Duration.ZERO))).isTrue();
+            assertThat(vadEvents.trySend(new VadEvent(
                     VadEvent.Type.END_OF_SPEECH, 496_000L, Duration.ofSeconds(31),
                     0.1, false, Duration.ofMillis(968), Duration.ofMillis(250),
-                    Duration.ZERO, Duration.ofMillis(250), Duration.ZERO));
+                    Duration.ZERO, Duration.ofMillis(250), Duration.ZERO))).isTrue();
 
             assertThat(gotTranscript.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(transcripts).containsExactly("after-handoff");

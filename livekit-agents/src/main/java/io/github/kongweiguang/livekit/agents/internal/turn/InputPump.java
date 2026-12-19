@@ -97,6 +97,8 @@ public final class InputPump implements AutoCloseable {
     private final AtomicReference<ClockAnchor> clockAnchor = new AtomicReference<>();
     private final AtomicReference<Instant> lastMappedInstant = new AtomicReference<>();
     private final AtomicBoolean discontinuityPending = new AtomicBoolean();
+    // Preserves a frame already polled from audioInput when reconfigure cancels the old attempt.
+    private final AtomicReference<AudioFrame> stashedFrame = new AtomicReference<>();
 
     private final ReentrantLock vadQueueLock = new ReentrantLock();
     private final ArrayDeque<PendingVadBatch> vadQueue = new ArrayDeque<>();
@@ -394,6 +396,7 @@ public final class InputPump implements AutoCloseable {
         generation.incrementAndGet();
         eventEpoch.incrementAndGet();
         clearVadQueue();
+        stashedFrame.set(null);
         configVersion++;
         swapInProgress = false;
         cancelRetryTimer();
@@ -412,6 +415,7 @@ public final class InputPump implements AutoCloseable {
         generation.incrementAndGet();
         eventEpoch.incrementAndGet();
         clearVadQueue();
+        stashedFrame.set(null);
         configVersion++;
         swapInProgress = false;
         if (retryTimer != null) {
@@ -436,6 +440,11 @@ public final class InputPump implements AutoCloseable {
         currentAttempt = null;
         VadSlot reuseVad = sameVad ? attempt.claimVadForTransfer() : null;
         EotActor reuseEot = sameEot ? attempt.claimEotForTransfer() : null;
+        // Fence the superseded attempt synchronously on the session loop so it cannot keep
+        // polling post-handoff audio or consuming reused VAD events before the swap worker starts.
+        attempt.markCancelled();
+        attempt.source.cancel();
+        attempt.abortBranches();
         try {
             tasks.spawn("pipeline-input-reconfigure", ignored -> {
                 drainOldAttempt(attempt);
@@ -723,8 +732,8 @@ public final class InputPump implements AutoCloseable {
             attempt.inputEnded.set(true);
             AudioFrame tail = normalizer.flush();
             if (tail.samplesPerChannel() > 0) {
-                advanceTimeline(tail.samplesPerChannel());
-                dispatchNormalizedFrame(attempt, source, tail, stt, vadBranch, sttBranch, eotBranch);
+                pushSharedVadAndAdvanceTimeline(stt, tail);
+                dispatchNormalizedFrame(attempt, source, tail, vadBranch, sttBranch, eotBranch);
             }
             if (stt != null && stt.sharedVad != null) {
                 stt.sharedVad.flush();
@@ -875,10 +884,18 @@ public final class InputPump implements AutoCloseable {
         AsyncStream<AudioFrame> frames = audioInput.frames();
         SttSlot stt = attempt.getStt();
         while (!source.isCancelled()) {
-            Optional<AudioFrame> polled = frames.poll(POLL_TIMEOUT);
+            AudioFrame stashed = stashedFrame.getAndSet(null);
+            Optional<AudioFrame> polled = stashed != null
+                    ? Optional.of(stashed)
+                    : frames.poll(POLL_TIMEOUT);
             if (polled.isPresent()) {
-                source.throwIfCancelled();
                 AudioFrame raw = polled.get();
+                if (source.isCancelled()) {
+                    if (!closed.get() && !attempt.isFailed()) {
+                        stashedFrame.compareAndSet(null, raw);
+                    }
+                    source.throwIfCancelled();
+                }
                 if (discardAudio.getAsBoolean()) {
                     discontinuityPending.set(true);
                     continue;
@@ -892,9 +909,9 @@ public final class InputPump implements AutoCloseable {
                 if (normalized.samplesPerChannel() == 0) {
                     continue;
                 }
-                advanceTimeline(normalized.samplesPerChannel());
+                pushSharedVadAndAdvanceTimeline(stt, normalized);
                 dispatchNormalizedFrame(
-                        attempt, source, normalized, stt, vadBranch, sttBranch, eotBranch);
+                        attempt, source, normalized, vadBranch, sttBranch, eotBranch);
                 continue;
             }
             if (frames.isEnded()) {
@@ -904,18 +921,25 @@ public final class InputPump implements AutoCloseable {
         source.throwIfCancelled();
     }
 
+    /**
+     * Pushes normalized samples to {@link SharedVadStream} before publishing the updated session
+     * timeline so observers of {@link #currentSampleIndex()} never race ahead of buffered audio.
+     */
+    private void pushSharedVadAndAdvanceTimeline(SttSlot stt, AudioFrame frame) {
+        // B11: Push to SharedVadStream before VAD and timeline publication so samples exist first.
+        if (stt != null && stt.sharedVad != null) {
+            stt.sharedVad.pushFrame(frame);
+        }
+        advanceTimeline(frame.samplesPerChannel());
+    }
+
     private void dispatchNormalizedFrame(
             Attempt attempt,
             CancellationToken source,
             AudioFrame frame,
-            SttSlot stt,
             BranchQueue vadBranch,
             BranchQueue sttBranch,
             BranchQueue eotBranch) {
-        // B11: Push to SharedVadStream before VAD so samples exist before matching VadEvents arrive.
-        if (stt != null && stt.sharedVad != null) {
-            stt.sharedVad.pushFrame(frame);
-        }
         if (vadBranch != null) {
             vadBranch.send(frame, source);
         }
@@ -1380,8 +1404,6 @@ public final class InputPump implements AutoCloseable {
     private static final class BranchQueue {
         private final AsyncChannel<AudioFrame> channel;
         private final AtomicBoolean overflowLogged = new AtomicBoolean();
-        private final java.util.concurrent.atomic.AtomicInteger queuedFrames =
-                new java.util.concurrent.atomic.AtomicInteger();
 
         private BranchQueue(int capacity) {
             this.channel = new AsyncChannel<>(capacity);
@@ -1389,28 +1411,22 @@ public final class InputPump implements AutoCloseable {
 
         private void send(AudioFrame frame, CancellationToken token) {
             channel.send(frame, token);
-            queuedFrames.incrementAndGet();
         }
 
         private boolean trySendFrame(AudioFrame frame) {
             boolean accepted = channel.trySend(frame);
             if (accepted) {
-                queuedFrames.incrementAndGet();
                 overflowLogged.set(false);
             }
             return accepted;
         }
 
         private Optional<AudioFrame> next() {
-            Optional<AudioFrame> frame = channel.next();
-            if (frame.isPresent()) {
-                queuedFrames.decrementAndGet();
-            }
-            return frame;
+            return channel.next();
         }
 
         private boolean hasQueuedFrames() {
-            return queuedFrames.get() > 0;
+            return channel.size() > 0;
         }
 
         private void end() {

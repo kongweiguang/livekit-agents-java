@@ -65,9 +65,11 @@ public final class SpeechScheduler implements AutoCloseable {
         Objects.requireNonNull(request, "request");
         ensureLoop();
         if (closed) {
+            request.disposeUnclaimedResources();
             throw new IllegalStateException("Speech scheduler is closed");
         }
         if (outputBarrierFailed) {
+            request.disposeUnclaimedResources();
             throw new IllegalStateException("Audio output barrier failed; speech is not authorized");
         }
         long generation = ++nextGeneration;
@@ -216,6 +218,8 @@ public final class SpeechScheduler implements AutoCloseable {
 
         PendingSpeech next = pending.poll();
         while (next != null && next.handle().isDone()) {
+            PendingSpeech skipped = next;
+            runOffLoop(() -> skipped.request().disposeUnclaimedResources());
             next = pending.poll();
         }
         if (next != null) {
@@ -227,6 +231,7 @@ public final class SpeechScheduler implements AutoCloseable {
     private void start(PendingSpeech next) {
         DefaultSpeechHandle handle = next.handle();
         if (!handle.authorize() || !handle.markRunning()) {
+            runOffLoop(() -> next.request().disposeUnclaimedResources());
             if (active == null) {
                 pump();
             }
@@ -263,7 +268,10 @@ public final class SpeechScheduler implements AutoCloseable {
             execution.historyFinalized = true;
             execution.finalized = true;
             active = null;
-            runOffLoop(() -> handle.fail(failure));
+            runOffLoop(() -> {
+                next.request().disposeUnclaimedResources();
+                handle.fail(failure);
+            });
             pump();
         }
     }
@@ -335,6 +343,7 @@ public final class SpeechScheduler implements AutoCloseable {
         }
         runOffLoop(() -> {
             for (PendingSpeech speech : queued) {
+                speech.request().disposeUnclaimedResources();
                 speech.handle().interrupt();
                 if (speech.handle().isInterrupted()) {
                     speech.handle().completePlayout();
@@ -347,7 +356,20 @@ public final class SpeechScheduler implements AutoCloseable {
     private void onTerminatedAsync(DefaultSpeechHandle handle) {
         try {
             loop.execute(() -> {
-                pending.removeIf(speech -> speech.handle() == handle);
+                PendingSpeech cancelledPending = null;
+                var iterator = pending.iterator();
+                while (iterator.hasNext()) {
+                    PendingSpeech candidate = iterator.next();
+                    if (candidate.handle() == handle) {
+                        cancelledPending = candidate;
+                        iterator.remove();
+                        break;
+                    }
+                }
+                if (cancelledPending != null) {
+                    PendingSpeech toDispose = cancelledPending;
+                    runOffLoop(() -> toDispose.request().disposeUnclaimedResources());
+                }
                 ActiveSpeech current = active;
                 if (current != null && current.handle() == handle) {
                     if (handle.isInterrupted() && !current.outputBarrierStarted) {
@@ -434,6 +456,7 @@ public final class SpeechScheduler implements AutoCloseable {
         if (active == execution) {
             active = null;
         }
+        engine.onSpeechFinalized(execution.handle().generation());
         Throwable failure = execution.barrierFailure;
         if (failure != null && !closed) {
             outputBarrierFailed = true;

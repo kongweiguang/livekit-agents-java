@@ -91,7 +91,7 @@ class SmartTurnModelDownloaderTest {
         assertThat(downloaded).isEqualTo(targetDir.resolve(SmartTurnModelDownloader.DEFAULT_MODEL_FILENAME));
         assertThat(Files.readAllBytes(downloaded)).isEqualTo(v1);
         assertThat(hits.get()).isEqualTo(1);
-        assertNoTempOrLockFiles(targetDir);
+        assertNoTempFiles(targetDir);
 
         // Second call hits valid cache and avoids HTTP request
         assertThat(downloader.download(targetDir)).isEqualTo(downloaded);
@@ -107,7 +107,7 @@ class SmartTurnModelDownloaderTest {
         assertThat(forced.download(targetDir)).isEqualTo(downloaded);
         assertThat(Files.readAllBytes(downloaded)).isEqualTo(v2);
         assertThat(hits.get()).isEqualTo(2);
-        assertNoTempOrLockFiles(targetDir);
+        assertNoTempFiles(targetDir);
     }
 
     @Test
@@ -115,11 +115,14 @@ class SmartTurnModelDownloaderTest {
         byte[] payload = "CONCURRENT-SMART-TURN-PAYLOAD-1234567890".getBytes(StandardCharsets.UTF_8);
         String expectedSha = sha256Hex(payload);
         AtomicInteger hits = new AtomicInteger();
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
 
         startServer(exchange -> {
             hits.incrementAndGet();
+            firstEntered.countDown();
             try {
-                Thread.sleep(50);
+                releaseFirst.await(10, TimeUnit.SECONDS);
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             }
@@ -149,16 +152,21 @@ class SmartTurnModelDownloaderTest {
             }
             assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
             start.countDown();
+            assertThat(firstEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            releaseFirst.countDown();
 
             for (Future<Path> future : futures) {
                 Path result = future.get(15, TimeUnit.SECONDS);
                 assertThat(Files.readAllBytes(result)).isEqualTo(payload);
             }
+        } finally {
+            releaseFirst.countDown();
         }
 
         // First winner downloads once; remaining 7 callers observe valid cache under lock
         assertThat(hits.get()).isEqualTo(1);
-        assertNoTempOrLockFiles(targetDir);
+        assertNoTempFiles(targetDir);
+        assertThat(SmartTurnModelDownloader.activeLockEntryCount()).isZero();
     }
 
     @Test
@@ -210,7 +218,7 @@ class SmartTurnModelDownloaderTest {
                 .hasMessageContaining("SHA-256 mismatch");
         assertThat(Files.exists(freshDir.resolve(SmartTurnModelDownloader.DEFAULT_MODEL_FILENAME)))
                 .isFalse();
-        assertNoTempOrLockFiles(freshDir);
+        assertNoTempFiles(freshDir);
 
         // 4. Server serves 0-byte body -> fails empty check
         served.set(new byte[0]);
@@ -219,7 +227,98 @@ class SmartTurnModelDownloaderTest {
                 .hasMessageContaining("empty");
         assertThat(Files.exists(freshDir.resolve(SmartTurnModelDownloader.DEFAULT_MODEL_FILENAME)))
                 .isFalse();
-        assertNoTempOrLockFiles(freshDir);
+        assertNoTempFiles(freshDir);
+    }
+
+    @Test
+    void defaultDescriptorRejectsCorrupted100ByteCacheAndRedownloads() throws Exception {
+        AtomicInteger hits = new AtomicInteger();
+        startServer(exchange -> {
+            hits.incrementAndGet();
+            byte[] badRemote = new byte[128];
+            exchange.sendResponseHeaders(200, badRemote.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(badRemote);
+            }
+        });
+
+        SmartTurnModelDownloader officialMirror = SmartTurnModelDownloader.builder()
+                .baseUrl(baseUrl())
+                .build();
+        assertThat(officialMirror.expectedSize())
+                .isEqualTo(SmartTurnModelDownloader.DEFAULT_EXPECTED_SIZE);
+        assertThat(officialMirror.expectedSha256())
+                .isEqualTo(SmartTurnModelDownloader.DEFAULT_SHA256);
+
+        Path targetDir = tempDir.resolve("official-corrupt-cache");
+        Files.createDirectories(targetDir);
+        Path destination = targetDir.resolve(SmartTurnModelDownloader.DEFAULT_MODEL_FILENAME);
+        Files.write(destination, new byte[100]);
+
+        // Corrupted 100-byte cache must NOT be accepted; downloader must attempt re-download and
+        // reject the mismatched remote artifact.
+        assertThatThrownBy(() -> officialMirror.download(targetDir))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Size mismatch");
+        assertThat(hits.get()).isEqualTo(1);
+        assertNoTempFiles(targetDir);
+        assertThat(SmartTurnModelDownloader.activeLockEntryCount()).isZero();
+    }
+
+    @Test
+    void cancellationCompletesPromptlyWhileWaitingForOccupiedDownloadLock() throws Exception {
+        CountDownLatch holderEntered = new CountDownLatch(1);
+        CountDownLatch releaseHolder = new CountDownLatch(1);
+        AtomicInteger hits = new AtomicInteger();
+
+        startServer(exchange -> {
+            hits.incrementAndGet();
+            holderEntered.countDown();
+            try {
+                releaseHolder.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            byte[] payload = "HELD-DOWNLOAD".getBytes(StandardCharsets.UTF_8);
+            try {
+                exchange.sendResponseHeaders(200, payload.length);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(payload);
+                }
+            } catch (IOException ignored) {
+                // Ignored when test releases after cancellation check.
+            }
+        });
+
+        byte[] expectedPayload = "HELD-DOWNLOAD".getBytes(StandardCharsets.UTF_8);
+        SmartTurnModelDownloader downloader = SmartTurnModelDownloader.builder()
+                .baseUrl(baseUrl())
+                .expectedSha256(sha256Hex(expectedPayload))
+                .build();
+        Path targetDir = tempDir.resolve("lock-cancel");
+
+        CancellationToken.Source holderToken = CancellationToken.source();
+        CancellationToken.Source waiterToken = CancellationToken.source();
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<Path> holder = pool.submit(() -> downloader.download(targetDir, holderToken.token()));
+            assertThat(holderEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            Future<Path> waiter = pool.submit(() -> downloader.download(targetDir, waiterToken.token()));
+            // Cancel waiter while holder still blocks inside HTTP response handler holding path lock
+            waiterToken.cancel();
+            assertThatThrownBy(() -> waiter.get(2, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(CancellationException.class);
+            // Holder is still blocked -> confirms waiter exited cooperatively without waiting for holder
+            assertThat(holder.isDone()).isFalse();
+
+            releaseHolder.countDown();
+            Path downloaded = holder.get(10, TimeUnit.SECONDS);
+            assertThat(Files.readAllBytes(downloaded)).isEqualTo(expectedPayload);
+            assertThat(hits.get()).isEqualTo(1);
+        } finally {
+            releaseHolder.countDown();
+        }
+        assertThat(SmartTurnModelDownloader.activeLockEntryCount()).isZero();
     }
 
     @Test
@@ -243,7 +342,7 @@ class SmartTurnModelDownloaderTest {
                 });
         assertThat(Files.exists(targetDir.resolve(SmartTurnModelDownloader.DEFAULT_MODEL_FILENAME)))
                 .isFalse();
-        assertNoTempOrLockFiles(targetDir);
+        assertNoTempFiles(targetDir);
     }
 
     @Test
@@ -296,7 +395,8 @@ class SmartTurnModelDownloaderTest {
 
         assertThat(Files.exists(targetDir.resolve(SmartTurnModelDownloader.DEFAULT_MODEL_FILENAME)))
                 .isFalse();
-        assertNoTempOrLockFiles(targetDir);
+        assertNoTempFiles(targetDir);
+        assertThat(SmartTurnModelDownloader.activeLockEntryCount()).isZero();
     }
 
     private void startServer(com.sun.net.httpserver.HttpHandler handler) throws IOException {
@@ -316,16 +416,13 @@ class SmartTurnModelDownloaderTest {
         return HexFormat.of().formatHex(digest);
     }
 
-    private static void assertNoTempOrLockFiles(Path directory) throws IOException {
+    private static void assertNoTempFiles(Path directory) throws IOException {
         if (!Files.exists(directory)) {
             return;
         }
         try (Stream<Path> walk = Files.walk(directory)) {
             List<Path> leftovers = walk.filter(Files::isRegularFile)
-                    .filter(p -> {
-                        String name = p.getFileName().toString();
-                        return name.endsWith(".tmp") || name.endsWith(".lock");
-                    })
+                    .filter(p -> p.getFileName().toString().endsWith(".tmp"))
                     .toList();
             assertThat(leftovers).isEmpty();
         }

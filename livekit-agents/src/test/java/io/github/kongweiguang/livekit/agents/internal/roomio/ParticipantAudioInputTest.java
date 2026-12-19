@@ -236,6 +236,84 @@ class ParticipantAudioInputTest {
         input.close();
     }
 
+    /** P2-05 (B21): transient openAudioStream() failure during recovery retries within budget. */
+    @Test
+    void transientReopenFailureRetriesAndRecoversAudioStream() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.participants.add(participant("user"));
+        ParticipantAudioInput input = new ParticipantAudioInput(
+                transport, RoomOptions.defaults());
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        input.onError(errors::add);
+        input.start();
+
+        ControlledStream failingStream = new ControlledStream();
+        failingStream.poller = () -> {
+            throw new IllegalStateException("poll failed");
+        };
+        failingStream.ended = () -> false;
+
+        ControlledStream recoveredStream = new ControlledStream();
+        AtomicInteger recoveredEmits = new AtomicInteger();
+        recoveredStream.poller = () -> recoveredEmits.incrementAndGet() == 1
+                ? Optional.of(monoFrame(99))
+                : Optional.empty();
+        recoveredStream.ended = () -> false;
+
+        AtomicInteger openAttempt = new AtomicInteger();
+        transport.openOverride = (track, config) -> {
+            int attempt = openAttempt.incrementAndGet();
+            if (attempt == 1) {
+                return failingStream;
+            }
+            if (attempt == 2) {
+                throw new IllegalStateException("native stream still releasing");
+            }
+            return recoveredStream;
+        };
+
+        TrackInfo track = track("mic-1", "user");
+        transport.emitTrackSubscribed(track, participant("user", track));
+
+        assertThat(input.frames().poll(Duration.ofSeconds(1))).isPresent()
+                .get().satisfies(frame -> assertThat(frame.pcm16()).containsExactly(99));
+        assertThat(openAttempt).hasValue(3);
+        assertThat(errors).hasSize(2);
+        assertThat(errors.get(0)).hasMessage("poll failed");
+        assertThat(errors.get(1)).hasMessage("native stream still releasing");
+        input.close();
+    }
+
+    /** P2-05: blocking openAudioStream() runs off-lock so close() finishes and discards late stream. */
+    @Test
+    void blockingOpenAudioStreamDoesNotBlockCloseAndDiscardsLateStream() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.participants.add(participant("user"));
+        ParticipantAudioInput input = new ParticipantAudioInput(
+                transport, RoomOptions.defaults());
+        input.start();
+
+        CountDownLatch openEntered = new CountDownLatch(1);
+        CountDownLatch releaseOpen = new CountDownLatch(1);
+        ControlledStream lateStream = new ControlledStream();
+        transport.openOverride = (track, config) -> {
+            openEntered.countDown();
+            await(releaseOpen);
+            return lateStream;
+        };
+
+        TrackInfo track = track("mic-slow", "user");
+        CompletableFuture<Void> attach = CompletableFuture.runAsync(
+                () -> transport.emitTrackSubscribed(track, participant("user", track)));
+        assertThat(openEntered.await(1, TimeUnit.SECONDS)).isTrue();
+
+        input.close();
+
+        releaseOpen.countDown();
+        attach.get(1, TimeUnit.SECONDS);
+        assertThat(lateStream.closed).isTrue();
+    }
+
     @Test
     void staleDrainCleanupCannotDeliverNullAfterNewerTrackAttach() throws Exception {
         FakeTransport transport = new FakeTransport();
@@ -379,6 +457,8 @@ class ParticipantAudioInputTest {
         private final Map<String, ControlledStream> streams = new ConcurrentHashMap<>();
         private final Map<String, Queue<ControlledStream>> streamQueue = new ConcurrentHashMap<>();
         private final AtomicInteger openCalls = new AtomicInteger();
+        private volatile java.util.function.BiFunction<TrackInfo, AudioStreamConfig, AudioStreamPort>
+                openOverride;
 
         @Override
         public List<ParticipantInfo> remoteParticipants() {
@@ -412,6 +492,10 @@ class ParticipantAudioInputTest {
         @Override
         public AudioStreamPort openAudioStream(TrackInfo track, AudioStreamConfig config) {
             openCalls.incrementAndGet();
+            var override = openOverride;
+            if (override != null) {
+                return override.apply(track, config);
+            }
             Queue<ControlledStream> queued = streamQueue.get(track.trackId());
             if (queued != null && !queued.isEmpty()) {
                 return queued.poll();

@@ -95,8 +95,6 @@ class SileroVadTest {
             assertThat(options.sampleRate()).isEqualTo(16000);
             assertThat(options.minSpeechDuration()).isEqualTo(Duration.ofMillis(50));
             assertThat(options.minSilenceDuration()).isEqualTo(Duration.ofMillis(250));
-            assertThat(options.prefixPaddingDuration()).isEqualTo(Duration.ofMillis(500));
-            assertThat(options.maxBufferedSpeech()).isEqualTo(Duration.ofSeconds(60));
             assertThat(options.activationThreshold()).isEqualTo(0.5f);
             assertThat((double) options.deactivationThreshold())
                     .isCloseTo(0.35, within(1e-6));
@@ -156,8 +154,6 @@ class SileroVadTest {
         SileroVadOptions options = SileroVadOptions.builder()
                 .minSpeechDuration(Duration.ofMillis(32))
                 .minSilenceDuration(Duration.ofMillis(160))
-                .prefixPaddingDuration(Duration.ofMillis(100))
-                .maxBufferedSpeech(Duration.ofSeconds(2))
                 .build();
         SileroProbabilityModel amplitudeModel = state -> {
             float[] input = state.inputBuffer();
@@ -358,7 +354,7 @@ class SileroVadTest {
                 .build())
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> SileroVadOptions.builder()
-                .maxBufferedSpeech(Duration.ZERO)
+                .minSilenceDuration(Duration.ofMillis(-1))
                 .build())
                 .isInstanceOf(IllegalArgumentException.class);
 
@@ -504,6 +500,84 @@ class SileroVadTest {
             assertThat(blockedProducer.isAlive()).isFalse();
             assertThat(producerFailure.get()).isInstanceOf(CancellationException.class);
             fullStream.close();
+        }
+    }
+
+    @Test
+    void endInputRunsZeroPaddedFinalInferenceForPartialWindowWhileSpeaking() {
+        SileroVadOptions options = SileroVadOptions.builder()
+                .minSpeechDuration(Duration.ofMillis(32))
+                .minSilenceDuration(Duration.ofMillis(250))
+                .build();
+        List<float[]> seenTail = new ArrayList<>();
+        try (SileroVad vad = SileroVad.withProbabilityModel(options, state -> {
+            float[] input = state.inputBuffer();
+            seenTail.add(Arrays.copyOfRange(input, state.contextSize(), input.length));
+            return 0.95f;
+        })) {
+            VadStream stream = vad.openStream(CancellationToken.none());
+            // 1 full window (512 samples) + 200 trailing samples while speaking
+            stream.pushFrame(signalFrame(16_000, 1, 512, (short) 2000));
+            stream.pushFrame(signalFrame(16_000, 1, 200, (short) 4000));
+            stream.endInput();
+
+            List<VadEvent> events = drain(stream);
+            assertThat(events).extracting(VadEvent::type)
+                    .containsExactly(
+                            Type.INFERENCE_DONE,
+                            Type.START_OF_SPEECH,
+                            Type.INFERENCE_DONE,
+                            Type.END_OF_SPEECH);
+            assertThat(seenTail).hasSize(2);
+            float[] paddedWindow = seenTail.get(1);
+            assertThat(paddedWindow).hasSize(512);
+            assertThat(paddedWindow[0]).isGreaterThan(0.05f);
+            assertThat(paddedWindow[199]).isGreaterThan(0.05f);
+            for (int i = 200; i < paddedWindow.length; i++) {
+                assertThat(paddedWindow[i]).isZero();
+            }
+            VadEvent tailInference = events.get(2);
+            assertThat(tailInference.sampleIndex()).isEqualTo(712L);
+            VadEvent end = events.get(3);
+            assertThat(end.sampleIndex()).isEqualTo(712L);
+            assertThat(end.speaking()).isFalse();
+            assertThat(end.speechDuration()).isEqualTo(Duration.ofNanos(Math.round(712.0 / 16_000.0 * 1_000_000_000.0)));
+        }
+    }
+
+    @Test
+    void openStreamCancellationRaceLeavesZeroActiveStreams() throws Exception {
+        try (SileroVad vad = SileroVad.withProbabilityModel(
+                SileroVadOptions.defaults(), state -> 0.0f);
+                ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 100; i++) {
+                CancellationToken.Source source = CancellationToken.source();
+                CountDownLatch ready = new CountDownLatch(2);
+                CountDownLatch start = new CountDownLatch(1);
+                Future<VadStream> openFuture = pool.submit(() -> {
+                    ready.countDown();
+                    start.await(2, TimeUnit.SECONDS);
+                    try {
+                        return vad.openStream(source.token());
+                    } catch (CancellationException expected) {
+                        return null;
+                    }
+                });
+                Future<?> cancelFuture = pool.submit(() -> {
+                    ready.countDown();
+                    start.await(2, TimeUnit.SECONDS);
+                    source.cancel();
+                    return null;
+                });
+                assertThat(ready.await(2, TimeUnit.SECONDS)).isTrue();
+                start.countDown();
+                VadStream opened = openFuture.get(5, TimeUnit.SECONDS);
+                cancelFuture.get(5, TimeUnit.SECONDS);
+                if (opened != null) {
+                    opened.close();
+                }
+                assertThat(vad.activeStreamCount()).isZero();
+            }
         }
     }
 

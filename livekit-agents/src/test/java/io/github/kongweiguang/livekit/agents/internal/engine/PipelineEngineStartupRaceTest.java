@@ -348,7 +348,7 @@ class PipelineEngineStartupRaceTest {
         @SuppressWarnings("unchecked")
         private Map<Long, Object> speechRuns() {
             try {
-                Field field = PipelineEngine.class.getDeclaredField("speechRuns");
+                Field field = PipelineEngine.class.getDeclaredField("speechSlots");
                 field.setAccessible(true);
                 return (ConcurrentHashMap<Long, Object>) field.get(engine);
             } catch (ReflectiveOperationException failure) {

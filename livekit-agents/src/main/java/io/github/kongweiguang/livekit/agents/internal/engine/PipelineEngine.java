@@ -16,13 +16,16 @@ import io.github.kongweiguang.livekit.agents.internal.audio.AudioTimeline;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.engine.AgentHookExecutor.HookOutcome;
+import io.github.kongweiguang.livekit.agents.internal.engine.AgentHookExecutor.UserTurnReservation;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
 import io.github.kongweiguang.livekit.agents.internal.speech.PlaybackResult;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechRequest;
 import io.github.kongweiguang.livekit.agents.internal.turn.InputPump;
 import io.github.kongweiguang.livekit.agents.internal.turn.PreemptiveGeneration;
+import io.github.kongweiguang.livekit.agents.internal.turn.PreemptiveGeneration.SpeculativeMatch;
 import io.github.kongweiguang.livekit.agents.internal.turn.ProviderSet;
+import io.github.kongweiguang.livekit.agents.internal.turn.ReplySnapshot;
 import io.github.kongweiguang.livekit.agents.internal.turn.SpeechResults;
 import io.github.kongweiguang.livekit.agents.internal.turn.SpeechRun;
 import io.github.kongweiguang.livekit.agents.internal.turn.TurnController;
@@ -41,6 +44,7 @@ import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -61,34 +65,30 @@ import java.util.function.Consumer;
  * <p>Provider calls and external hooks never run on the session loop. History and state results
  * return to that loop fenced by activity, speech, and turn generations before becoming visible.
  * Caption output waits are isolated after authoritative {@link PlaybackResult} history commits
- * (B18).
+ * (B18). Per-generation speech execution slots use typed {@link SpeechExecutionSlot} state cleaned
+ * deterministically when {@code SpeechScheduler} finalizes each generation.
  */
 public final class PipelineEngine implements TurnEngine {
-    /*
-     * Handoff markers stored in speechRuns alongside SpeechRun values. NO_RUN records an
-     * interrupt that arrived before executeSpeech registered its run; INTERRUPTING records a run
-     * claimed by interruptActiveSpeech so executeSpeech cannot remove the slot out from under the
-     * output barrier.
-     */
-    private static final Object NO_RUN = new Object();
-    private static final Object INTERRUPTING = new Object();
-
     private final SessionOptions options;
     private final TaskGroup tasks;
     private final AgentSession session;
     private final Map<String, Object> userdata;
-    private final BiConsumer<CommittedTurn, AsyncStream<LlmChunk>> replyScheduler;
+    private final BiConsumer<CommittedTurn, SpeculativeMatch> replyScheduler;
     private final PreemptiveGeneration preemptiveGeneration;
     private final AtomicBoolean closed = new AtomicBoolean(true);
     private final AtomicReference<SpeechRun> activeSpeech = new AtomicReference<>();
-    private final ConcurrentHashMap<Long, Object> speechRuns = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, SpeechExecutionSlot> speechSlots =
+            new ConcurrentHashMap<>();
     private volatile ActiveSpeechPolicy activePolicy;
+    private volatile Runnable outputBarrierRecovery = () -> { };
+    private volatile boolean syncTranscription = true;
 
     private Context context;
     private Agent agent;
     private ProviderSet providers;
     private AudioInput audioInput;
     private AudioOutput audioOutput;
+    private AutoCloseable recoveryRegistration;
     private TurnController controller;
     private InputPump inputPump;
     private AgentHookExecutor hookExecutor;
@@ -111,8 +111,8 @@ public final class PipelineEngine implements TurnEngine {
                 session,
                 userdata,
                 null,
-                (turn, ignoredSpeculative) -> {
-                    closeQuietly(ignoredSpeculative);
+                (turn, ignoredMatch) -> {
+                    closeQuietly(ignoredMatch == null ? null : ignoredMatch.stream());
                     replyScheduler.accept(turn);
                 });
     }
@@ -131,20 +131,20 @@ public final class PipelineEngine implements TurnEngine {
                 session,
                 userdata,
                 hookExecutor,
-                (turn, ignoredSpeculative) -> {
-                    closeQuietly(ignoredSpeculative);
+                (turn, ignoredMatch) -> {
+                    closeQuietly(ignoredMatch == null ? null : ignoredMatch.stream());
                     replyScheduler.accept(turn);
                 });
     }
 
-    /** Creates an engine supporting speculative LLM stream handoff to the reply scheduler. */
+    /** Creates an engine supporting validated speculative match handoff to the reply scheduler. */
     public PipelineEngine(
             SessionOptions options,
             TaskGroup tasks,
             AgentSession session,
             Map<String, Object> userdata,
             AgentHookExecutor hookExecutor,
-            BiConsumer<CommittedTurn, AsyncStream<LlmChunk>> replyScheduler) {
+            BiConsumer<CommittedTurn, SpeculativeMatch> replyScheduler) {
         this.options = Objects.requireNonNull(options, "options");
         this.tasks = Objects.requireNonNull(tasks, "tasks");
         this.session = Objects.requireNonNull(session, "session");
@@ -152,6 +152,16 @@ public final class PipelineEngine implements TurnEngine {
         this.hookExecutor = hookExecutor;
         this.replyScheduler = Objects.requireNonNull(replyScheduler, "replyScheduler");
         this.preemptiveGeneration = new PreemptiveGeneration(tasks);
+    }
+
+    /** Installs the loop-confined callback that lifts the scheduler output barrier after recovery (P0-01). */
+    public void setOutputBarrierRecovery(Runnable recoveryCallback) {
+        this.outputBarrierRecovery = recoveryCallback == null ? () -> { } : recoveryCallback;
+    }
+
+    /** Sets whether captions pace against playhead (from {@code RoomOptions.syncTranscription}). */
+    public void setSyncTranscription(boolean syncTranscription) {
+        this.syncTranscription = syncTranscription;
     }
 
     /** Captures configuration on-loop, then moves provider opening and blocking I/O off-loop. */
@@ -181,11 +191,17 @@ public final class PipelineEngine implements TurnEngine {
                 audioOutput,
                 textOutput,
                 this::transitionSpeechState,
-                this::reportProviderFailure);
+                this::reportProviderFailure,
+                syncTranscription);
         if (this.hookExecutor == null) {
             this.hookExecutor = new AgentHookExecutor(
                     session, tasks, context.events(), userdata);
         }
+        // P0-01: Wire end-to-end audio recovery outcomes into scheduler fence & fatal termination.
+        closeQuietly(this.recoveryRegistration);
+        this.recoveryRegistration = audioOutput == null
+                ? null
+                : audioOutput.onRecoveryOutcome(this::onAudioRecoveryOutcome);
         if (audioInput != null && InputPump.needsInput(effective)) {
             this.inputPump = newInputPump();
             inputPump.start(agent, effective);
@@ -208,9 +224,10 @@ public final class PipelineEngine implements TurnEngine {
         SpeechRun run = new SpeechRun(
                 speechEnvironment, handle, request, cancellationToken, speechAgent, speechContext);
         long generation = handle.generation();
-        Object existing = speechRuns.putIfAbsent(generation, run);
-        if (existing != null) {
-            speechRuns.remove(generation, NO_RUN);
+        SpeechExecutionSlot slot = speechSlots.computeIfAbsent(
+                generation, ignored -> new SpeechExecutionSlot());
+        if (!slot.tryStart(run)) {
+            speechSlots.remove(generation, slot);
             handle.interrupt();
             try {
                 run.close();
@@ -232,7 +249,8 @@ public final class PipelineEngine implements TurnEngine {
             boolean echoReply = request.generateReply()
                     && speechProviders.llm() == null
                     && speechAgent.llmNode().isEmpty()
-                    && request.speculativeLlmStream() == null;
+                    && request.speculativeLlmStream() == null
+                    && request.speculativeMatch() == null;
             AgentState initialState = request.generateReply() && !echoReply
                     ? AgentState.THINKING
                     : AgentState.SPEAKING;
@@ -285,8 +303,10 @@ public final class PipelineEngine implements TurnEngine {
                 reportProviderFailure(cleanupFailure);
             } finally {
                 clearActiveRun(run);
-                if (closed.get() || !handle.isInterrupted() || selfInterrupted) {
-                    speechRuns.remove(generation, run);
+                boolean removeSlot = closed.get() || !handle.isInterrupted() || selfInterrupted;
+                slot.markExecutionFinished(removeSlot);
+                if (removeSlot) {
+                    speechSlots.remove(generation, slot);
                 }
                 notifyAgentSpeechEnd(handle.generation());
                 speechResults.markListening(handle, request);
@@ -302,25 +322,16 @@ public final class PipelineEngine implements TurnEngine {
             SpeechRequest request,
             CancellationToken cancellationToken) {
         long generation = handle.generation();
-        Object existing = speechRuns.get(generation);
-        if (existing == null) {
-            if (closed.get()) {
-                return;
-            }
-            Object prior = speechRuns.putIfAbsent(generation, NO_RUN);
-            if (prior == null) {
-                if (closed.get()) {
-                    speechRuns.remove(generation, NO_RUN);
-                }
-                return;
-            }
-            existing = prior;
-        }
-        if (existing == NO_RUN || existing == INTERRUPTING) {
+        if (closed.get()) {
             return;
         }
-        SpeechRun run = (SpeechRun) existing;
-        if (!speechRuns.replace(generation, run, INTERRUPTING)) {
+        SpeechExecutionSlot slot = speechSlots.computeIfAbsent(
+                generation, ignored -> new SpeechExecutionSlot());
+        SpeechRun run = slot.claimForInterrupt();
+        if (run == null) {
+            if (closed.get()) {
+                speechSlots.remove(generation, slot);
+            }
             return;
         }
         try {
@@ -346,13 +357,20 @@ public final class PipelineEngine implements TurnEngine {
             reportProviderFailure(failure);
             throw Exceptions.propagate(failure);
         } finally {
-            speechRuns.remove(generation, INTERRUPTING);
+            slot.markDone();
+            speechSlots.remove(generation, slot);
             notifyAgentSpeechEnd(generation);
             SpeechRun active = activeSpeech.get();
             if (active == run) {
                 clearActiveRun(run);
             }
         }
+    }
+
+    /** Deterministically releases any residual execution slot once the scheduler finalizes a run. */
+    @Override
+    public void onSpeechFinalized(long speechGeneration) {
+        speechSlots.remove(speechGeneration);
     }
 
     /** Buffers explicit text as a final transcript without auto-committing it. */
@@ -384,7 +402,7 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
-    /** Fences old input, EOT inference, and speculative generation as soon as handoff starts. */
+    /** Fences old input, queued hooks, EOT inference, and speculative generation at handoff start. */
     @Override
     public void onHandoffStarted() {
         if (closed.get() || context == null) {
@@ -393,6 +411,9 @@ public final class PipelineEngine implements TurnEngine {
         ensureLoop();
         handoffTransition = true;
         preemptiveGeneration.cancel();
+        if (hookExecutor != null) {
+            hookExecutor.cancelQueuedForHandoff();
+        }
         TurnController current = controller;
         long turnId = 0L;
         if (current != null) {
@@ -482,13 +503,18 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
-    /** Fences input/events, cancels speculative work, closes controller, and aborts active runs. */
+    /** Fences input/events, cancels speculative/hook work, closes controller, and aborts runs. */
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        closeQuietly(recoveryRegistration);
+        recoveryRegistration = null;
         preemptiveGeneration.close();
+        if (hookExecutor != null) {
+            hookExecutor.close();
+        }
         InputPump pump = inputPump;
         if (pump != null) {
             pump.close();
@@ -504,11 +530,11 @@ public final class PipelineEngine implements TurnEngine {
                 }
             }
         }
-        List<SpeechRun> closingRuns = speechRuns.values().stream()
-                .filter(SpeechRun.class::isInstance)
-                .map(SpeechRun.class::cast)
+        List<SpeechRun> closingRuns = speechSlots.values().stream()
+                .map(SpeechExecutionSlot::currentRun)
+                .filter(Objects::nonNull)
                 .toList();
-        speechRuns.clear();
+        speechSlots.clear();
         try {
             tasks.spawn("pipeline-speech-close", ignored -> {
                 closingRuns.forEach(SpeechRun::abort);
@@ -522,6 +548,22 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
+    /** Reserves a serialized user-turn hook slot atomically at commit time (P0-09). */
+    public UserTurnReservation reserveUserTurn(CommittedTurn turn) {
+        if (closed.get() || hookExecutor == null) {
+            return null;
+        }
+        return hookExecutor.reserveUserTurn(turn);
+    }
+
+    /** Dispatches a previously reserved user-turn hook off-loop. */
+    public CompletableFuture<HookOutcome> invokeUserTurn(UserTurnReservation reservation) {
+        if (closed.get() || reservation == null) {
+            return CompletableFuture.completedFuture(HookOutcome.STOP);
+        }
+        return hookExecutor.invokeUserTurn(reservation);
+    }
+
     /** Runs one user-turn hook off-loop; StopResponse is silent control flow, never an error. */
     public CompletableFuture<HookOutcome> invokeUserTurn(CommittedTurn turn) {
         if (closed.get()) {
@@ -530,9 +572,50 @@ public final class PipelineEngine implements TurnEngine {
         return hookExecutor.invokeUserTurn(turn);
     }
 
+    /** Handles native audio recovery outcomes on the session loop (P0-01 / B17). */
+    private void onAudioRecoveryOutcome(AudioOutput.RecoveryOutcome outcome) {
+        if (outcome == null || closed.get() || context == null) {
+            return;
+        }
+        try {
+            context.loop().execute(() -> {
+                if (closed.get()) {
+                    return;
+                }
+                if (outcome.recovered()) {
+                    outputBarrierRecovery.run();
+                } else {
+                    Throwable cause = outcome.cause() == null
+                            ? new IllegalStateException("Audio output recovery failed")
+                            : Exceptions.unwrap(outcome.cause());
+                    context.requestFatalClose(cause);
+                }
+            });
+        } catch (IllegalStateException closedLoop) {
+            // Loop already closed; terminal teardown owns cleanup.
+        }
+    }
+
+    /** Degrades {@link TurnController} to VAD mode when {@code TurnMode.AUTO} EOT open fails (P0-07). */
+    private void onEotDegradedToVad() {
+        if (closed.get() || controller == null || providers == null) {
+            return;
+        }
+        if (providers.turnHandling().turnMode() != TurnMode.AUTO
+                || providers.vad() == null) {
+            return;
+        }
+        controller.reconfigure(
+                TurnMode.VAD,
+                providers.turnHandling(),
+                providers.stt() != null,
+                vadCapabilities(providers),
+                providers.sttOptions().language());
+    }
+
     /** Builds the v2 loop-confined controller wired to streaming EOT, pause/resume, and pre-gen. */
     private TurnController newController(ProviderSet effective) {
-        return new TurnController(
+        TurnController created = new TurnController(
                 context.loop(),
                 effective.mode(),
                 effective.turnHandling(),
@@ -556,12 +639,21 @@ public final class PipelineEngine implements TurnEngine {
 
                     @Override
                     public void onTurnCompleted(String text) {
-                        onAutomaticTurn(0L, text);
+                        onAutomaticTurn(0L, 0L, 0L, text);
                     }
 
                     @Override
                     public void onTurnCompleted(long turnId, String text) {
-                        onAutomaticTurn(turnId, text);
+                        onAutomaticTurn(turnId, 0L, 0L, text);
+                    }
+
+                    @Override
+                    public void onTurnCompleted(
+                            long turnId,
+                            long speechRevision,
+                            long transcriptRevision,
+                            String text) {
+                        onAutomaticTurn(turnId, speechRevision, transcriptRevision, text);
                     }
 
                     @Override
@@ -623,13 +715,29 @@ public final class PipelineEngine implements TurnEngine {
                     public void onPreemptiveStale(TurnController.PreemptiveStaleEvent event) {
                         preemptiveGeneration.onStale(event);
                     }
+
+                    @Override
+                    public void onCancelSpeculative() {
+                        preemptiveGeneration.cancel();
+                    }
                 },
                 this::activeInterruption,
                 this::startEotPrediction,
                 options.clock());
+        // P1-04: Anchor endpointing deadlines to the monotonic normalized input sample clock.
+        created.setSampleClock(sampleIndex -> {
+            InputPump pump = inputPump;
+            return pump == null ? null : pump.sampleToInstant(sampleIndex);
+        });
+        // P2-04: Feed remaining queued/in-flight output duration for backchannelBoundaryEnd.
+        created.setRemainingAgentAudioSupplier(() -> {
+            AudioOutput output = audioOutput;
+            return output == null ? Duration.ZERO : output.queuedDuration();
+        });
+        return created;
     }
 
-    /** Creates the shared input pump bound to the session loop and task group. */
+    /** Creates the shared input pump bound to the session loop, task group, and session clock. */
     private InputPump newInputPump() {
         return new InputPump(
                 context.loop(),
@@ -638,10 +746,12 @@ public final class PipelineEngine implements TurnEngine {
                 this::onVadEvent,
                 this::onSttEvent,
                 this::reportProviderFailure,
-                this::shouldDiscardInputAudio);
+                this::shouldDiscardInputAudio,
+                options.clock(),
+                this::onEotDegradedToVad);
     }
 
-    /** Coordinates one streaming audio EOT prediction via {@link InputPump}'s detector stream. */
+    /** Coordinates one streaming audio EOT prediction via {@link InputPump}'s EOT actor. */
     private AutoCloseable startEotPrediction(
             EotPredictionRequest request, Consumer<EotOutcome> outcomeCallback) {
         ProviderSet currentProviders = providers;
@@ -849,7 +959,7 @@ public final class PipelineEngine implements TurnEngine {
         }
     }
 
-    /** Routes VAD events to both the controller and EOT stream with accurate turn boundaries. */
+    /** Routes VAD events to both the controller and EOT actor using relative media coordinates (P1-02). */
     private void onVadEvent(VadEvent event) {
         if (handoffTransition) {
             return;
@@ -863,25 +973,43 @@ public final class PipelineEngine implements TurnEngine {
             current.onVadEvent(event);
             if (pump != null) {
                 TurnSnapshot snap = current.snapshot();
+                long sample = Math.max(0L, event.sampleIndex());
+                Duration elapsed = relativeElapsed(sample, event.timestamp());
                 pump.onUserSpeechStart(new TurnDetector.SpeechBoundary(
                         snap.turnId(),
                         snap.speechRevision(),
-                        event.sampleIndex(),
-                        event.timestamp()));
+                        sample,
+                        elapsed));
             }
         } else if (event.type() == VadEvent.Type.END_OF_SPEECH) {
             TurnSnapshot snap = current.snapshot();
             if (pump != null) {
+                long silenceSamples = AudioTimeline.toSamples(
+                        !event.silenceDuration().isZero()
+                                ? event.silenceDuration()
+                                : event.rawAccumulatedSilence(),
+                        AudioTimeline.DEFAULT_SAMPLE_RATE);
+                long endSample = Math.max(0L, event.sampleIndex() - silenceSamples);
+                Duration elapsed = relativeElapsed(endSample, event.timestamp());
                 pump.onUserSpeechEnd(new TurnDetector.SpeechBoundary(
                         snap.turnId(),
                         snap.speechRevision(),
-                        event.sampleIndex(),
-                        event.timestamp()));
+                        endSample,
+                        elapsed));
             }
             current.onVadEvent(event);
         } else {
             current.onVadEvent(event);
         }
+    }
+
+    private static Duration relativeElapsed(long sampleIndex, Duration fallbackTimestamp) {
+        if (sampleIndex > 0) {
+            return AudioTimeline.toDuration(sampleIndex, AudioTimeline.DEFAULT_SAMPLE_RATE);
+        }
+        return fallbackTimestamp == null || fallbackTimestamp.isNegative()
+                ? Duration.ZERO
+                : fallbackTimestamp;
     }
 
     private void onSttEvent(SpeechEvent event, String language) {
@@ -895,10 +1023,12 @@ public final class PipelineEngine implements TurnEngine {
     }
 
     /**
-     * Commits an automatic turn once, matches any pre-generated speculative LLM stream against the
-     * pre-commit snapshot, and forwards the turn in {@code turnId}-serialized hook order (B26).
+     * Commits an automatic turn once, claims any speculative match via strict 8-field
+     * {@link ReplySnapshot} validation, reserves the hook slot atomically on-loop, and forwards the
+     * turn in commit-serialized order (P0-09, P1-11, B26).
      */
-    private void onAutomaticTurn(long turnId, String text) {
+    private void onAutomaticTurn(
+            long turnId, long speechRevision, long transcriptRevision, String text) {
         ensureLoopAndOpen();
         if (handoffTransition) {
             preemptiveGeneration.cancel();
@@ -910,12 +1040,21 @@ public final class PipelineEngine implements TurnEngine {
             preemptiveGeneration.cancel();
             return;
         }
-        AsyncStream<LlmChunk> speculative = preemptiveGeneration.consumeIfMatching(
-                turn.activityGeneration(), turn.agent().id(), text, preCommitContext)
-                .orElse(null);
-        invokeUserTurn(turn).whenComplete((outcome, failure) -> {
+        ReplySnapshot expected = ReplySnapshot.of(
+                turnId,
+                speechRevision,
+                transcriptRevision,
+                turn.activityGeneration(),
+                turn.agent().id(),
+                turn.agent().instructions(),
+                text,
+                preCommitContext);
+        SpeculativeMatch speculative = preemptiveGeneration.claimIfMatching(expected).orElse(null);
+        // P0-09: Reserve hook serialization slot atomically on the session loop at commit time.
+        UserTurnReservation reservation = reserveUserTurn(turn);
+        invokeUserTurn(reservation).whenComplete((outcome, failure) -> {
             if (failure != null) {
-                closeQuietly(speculative);
+                closeQuietly(speculative == null ? null : speculative.stream());
                 reportProviderFailure(failure);
                 return;
             }
@@ -923,11 +1062,11 @@ public final class PipelineEngine implements TurnEngine {
                 try {
                     replyScheduler.accept(turn, speculative);
                 } catch (Throwable schedulingFailure) {
-                    closeQuietly(speculative);
+                    closeQuietly(speculative == null ? null : speculative.stream());
                     reportProviderFailure(schedulingFailure);
                 }
             } else {
-                closeQuietly(speculative);
+                closeQuietly(speculative == null ? null : speculative.stream());
             }
         });
     }
@@ -974,7 +1113,7 @@ public final class PipelineEngine implements TurnEngine {
         try {
             closeable.close();
         } catch (Throwable ignored) {
-            // Speculative stream teardown is best-effort.
+            // Best-effort teardown.
         }
     }
 
@@ -989,6 +1128,93 @@ public final class PipelineEngine implements TurnEngine {
             throw new IllegalStateException("Turn engine is closed");
         }
         ensureLoop();
+    }
+
+    /**
+     * Typed per-generation execution slot replacing untyped sentinel objects (P0-05 / Section 7.2).
+     *
+     * <p>Coordinates {@code executeSpeech} and {@code interruptActiveSpeech} so an interrupt
+     * arriving early fences the run, and an interrupt arriving after start claims the run for the
+     * output barrier before cleanup can remove the slot.
+     */
+    private static final class SpeechExecutionSlot {
+        private enum Phase {
+            EMPTY,
+            RESERVED_NO_RUN,
+            RUNNING,
+            INTERRUPTING,
+            DONE
+        }
+
+        private final java.util.concurrent.locks.ReentrantLock lock =
+                new java.util.concurrent.locks.ReentrantLock();
+        private Phase phase = Phase.EMPTY;
+        private SpeechRun run;
+
+        private boolean tryStart(SpeechRun candidate) {
+            lock.lock();
+            try {
+                if (phase == Phase.EMPTY) {
+                    phase = Phase.RUNNING;
+                    run = candidate;
+                    return true;
+                }
+                if (phase == Phase.RESERVED_NO_RUN) {
+                    phase = Phase.DONE;
+                }
+                return false;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private SpeechRun claimForInterrupt() {
+            lock.lock();
+            try {
+                if (phase == Phase.EMPTY) {
+                    phase = Phase.RESERVED_NO_RUN;
+                    return null;
+                }
+                if (phase == Phase.RUNNING && run != null) {
+                    phase = Phase.INTERRUPTING;
+                    return run;
+                }
+                return null;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private void markExecutionFinished(boolean clearRun) {
+            lock.lock();
+            try {
+                if (phase == Phase.RUNNING && clearRun) {
+                    phase = Phase.DONE;
+                    run = null;
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private void markDone() {
+            lock.lock();
+            try {
+                phase = Phase.DONE;
+                run = null;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private SpeechRun currentRun() {
+            lock.lock();
+            try {
+                return run;
+            } finally {
+                lock.unlock();
+            }
+        }
     }
 
     /** Immutable policy snapshot used by loop-side barge-in evaluation and off-loop input filtering. */

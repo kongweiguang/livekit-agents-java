@@ -22,9 +22,9 @@ import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.Committe
 import io.github.kongweiguang.livekit.agents.internal.roomio.RoomIO;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
 import io.github.kongweiguang.livekit.agents.internal.speech.SpeechScheduler;
+import io.github.kongweiguang.livekit.agents.internal.turn.PreemptiveGeneration.SpeculativeMatch;
 import io.github.kongweiguang.livekit.agents.internal.turn.SessionReplyScheduler;
 import io.github.kongweiguang.livekit.agents.model.AsyncStream;
-import io.github.kongweiguang.livekit.agents.model.Llm.LlmChunk;
 import io.github.kongweiguang.livekit.agents.model.Stt;
 import io.github.kongweiguang.livekit.agents.model.TurnDetector;
 import io.github.kongweiguang.livekit.agents.model.Vad;
@@ -71,7 +71,7 @@ public final class AgentSession implements AutoCloseable {
     private volatile TextOutput textOutput;
     private volatile RoomIO roomIO;
 
-    /** Creates an unstarted session and validates session-level EOU configuration. */
+    /** Creates an unstarted session and validates session-level EOT configuration. */
     public AgentSession(SessionOptions options) {
         this(options, null);
     }
@@ -94,7 +94,9 @@ public final class AgentSession implements AutoCloseable {
         this.engine = new PipelineEngine(
                 options, tasks, this, userdata, hookExecutor, this::scheduleAutomaticReply);
         this.speechScheduler = new SpeechScheduler(loop, tasks, engine);
-        this.runtimeState = new SessionRuntimeState(loop, events, speechScheduler);
+        this.engine.setOutputBarrierRecovery(speechScheduler::recoverOutputBarrier);
+        this.runtimeState = new SessionRuntimeState(
+                loop, events, speechScheduler, this::triggerFatalClose);
         this.closeCoordinator = new SessionCloseCoordinator(
                 sessionName,
                 loop,
@@ -171,6 +173,8 @@ public final class AgentSession implements AutoCloseable {
             this.textOutput = textOutput;
             this.roomIO = directRoomIO;
             try {
+                engine.setSyncTranscription(
+                        directRoomIO == null || directRoomIO.syncTranscription());
                 engine.start(runtimeState, agent, audioInput, audioOutput, textOutput);
             } catch (RuntimeException | Error failure) {
                 engine.close();
@@ -276,18 +280,19 @@ public final class AgentSession implements AutoCloseable {
      */
     public CompletableFuture<Void> commitUserTurn() {
         ensureOpen();
-        CommittedTurn turn = Exceptions.join(loop.submit(() -> {
+        AgentHookExecutor.UserTurnReservation reservation = Exceptions.join(loop.submit(() -> {
             ensureOpen();
             ensureStarted();
             if (runtimeState.handoffInProgress()) {
                 throw new IllegalStateException("Agent handoff is in progress");
             }
-            return engine.commitUserTurn();
+            CommittedTurn turn = engine.commitUserTurn();
+            return turn == null ? null : engine.reserveUserTurn(turn);
         }));
-        if (turn == null) {
+        if (reservation == null) {
             return CompletableFuture.completedFuture(null);
         }
-        return engine.invokeUserTurn(turn).thenApply(ignored -> null);
+        return engine.invokeUserTurn(reservation).thenApply(ignored -> null);
     }
 
     /** Drops pending user input without changing already committed immutable history. */
@@ -429,8 +434,10 @@ public final class AgentSession implements AutoCloseable {
             }
             CommittedTurn turn = engine.commitUserTurn();
             if (turn != null) {
+                // P0-09: Reserve hook slot atomically on the loop to preserve commit order.
+                AgentHookExecutor.UserTurnReservation reservation = engine.reserveUserTurn(turn);
                 return new ReplyPreparation(
-                        turn.message().content(), turn.activityGeneration(), turn);
+                        turn.message().content(), turn.activityGeneration(), reservation);
             }
             String latestUserText = latestUserText();
             /*
@@ -444,21 +451,158 @@ public final class AgentSession implements AutoCloseable {
         }));
     }
 
-    /** Waits for the user-turn hook, then schedules only if the originating agent is still current. */
+    /**
+     * Waits for the user-turn hook and schedules the reply, or returns a non-blocking deferred
+     * handle when called reentrantly from inside {@code onUserTurnCompleted} (P0-09).
+     */
     private SpeechHandle completeReply(ReplyPreparation preparation) {
-        if (preparation.turn() != null
-                && Exceptions.join(engine.invokeUserTurn(preparation.turn()))
-                        == AgentHookExecutor.HookOutcome.STOP) {
+        AgentHookExecutor.UserTurnReservation reservation = preparation.reservation();
+        if (reservation == null) {
+            return replies.schedule(
+                    preparation.text(), 0, true, preparation.activityGeneration(), true);
+        }
+        CompletableFuture<AgentHookExecutor.HookOutcome> hookFuture =
+                engine.invokeUserTurn(reservation);
+        if (hookExecutor.isRunningUserTurnHook()) {
+            return scheduleDeferredReply(preparation, hookFuture);
+        }
+        if (Exceptions.join(hookFuture) == AgentHookExecutor.HookOutcome.STOP) {
             return stoppedSpeech();
         }
         return replies.schedule(
                 preparation.text(), 0, true, preparation.activityGeneration(), true);
     }
 
+    /**
+     * Schedules a reentrant reply off the currently executing user-turn hook thread so callers
+     * never deadlock waiting for a hook slot queued behind themselves (P0-09).
+     */
+    private SpeechHandle scheduleDeferredReply(
+            ReplyPreparation preparation,
+            CompletableFuture<AgentHookExecutor.HookOutcome> hookFuture) {
+        String id = "speech-deferred-" + UUID.randomUUID();
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        CompletableFuture<Void> playout = new CompletableFuture<>();
+        java.util.concurrent.atomic.AtomicBoolean interrupted =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicReference<SpeechHandle> delegateRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<Throwable> errorRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        hookFuture.whenComplete((outcome, failure) -> {
+            if (failure != null) {
+                Throwable cause = Exceptions.unwrap(failure);
+                errorRef.set(cause);
+                done.completeExceptionally(cause);
+                playout.completeExceptionally(cause);
+                return;
+            }
+            if (interrupted.get()
+                    || outcome == AgentHookExecutor.HookOutcome.STOP
+                    || closeCoordinator.isClosing()) {
+                interrupted.set(true);
+                done.complete(null);
+                playout.complete(null);
+                return;
+            }
+            try {
+                SpeechHandle scheduled = replies.schedule(
+                        preparation.text(), 0, true, preparation.activityGeneration(), true);
+                delegateRef.set(scheduled);
+                if (interrupted.get()) {
+                    scheduled.interrupt();
+                }
+                scheduled.awaitDone().whenComplete((ignored, doneFailure) -> {
+                    if (doneFailure != null) {
+                        Throwable cause = Exceptions.unwrap(doneFailure);
+                        errorRef.set(cause);
+                        done.completeExceptionally(cause);
+                    } else {
+                        done.complete(null);
+                    }
+                });
+                scheduled.awaitPlayout().whenComplete((ignored, playoutFailure) -> {
+                    if (playoutFailure != null) {
+                        Throwable cause = Exceptions.unwrap(playoutFailure);
+                        errorRef.set(cause);
+                        playout.completeExceptionally(cause);
+                    } else {
+                        playout.complete(null);
+                    }
+                });
+            } catch (Throwable schedulingFailure) {
+                Throwable cause = Exceptions.unwrap(schedulingFailure);
+                errorRef.set(cause);
+                done.completeExceptionally(cause);
+                playout.completeExceptionally(cause);
+            }
+        });
+        return new SpeechHandle() {
+            @Override
+            public String id() {
+                SpeechHandle delegate = delegateRef.get();
+                return delegate == null ? id : delegate.id();
+            }
+
+            @Override
+            public int priority() {
+                return 0;
+            }
+
+            @Override
+            public boolean allowInterruptions() {
+                return true;
+            }
+
+            @Override
+            public boolean isScheduled() {
+                SpeechHandle delegate = delegateRef.get();
+                return delegate == null ? !done.isDone() : delegate.isScheduled();
+            }
+
+            @Override
+            public boolean isInterrupted() {
+                SpeechHandle delegate = delegateRef.get();
+                return interrupted.get() || (delegate != null && delegate.isInterrupted());
+            }
+
+            @Override
+            public boolean isDone() {
+                return done.isDone();
+            }
+
+            @Override
+            public Optional<Throwable> error() {
+                SpeechHandle delegate = delegateRef.get();
+                return delegate != null ? delegate.error() : Optional.ofNullable(errorRef.get());
+            }
+
+            @Override
+            public boolean interrupt() {
+                boolean first = interrupted.compareAndSet(false, true);
+                SpeechHandle delegate = delegateRef.get();
+                if (delegate != null) {
+                    return delegate.interrupt();
+                }
+                return first;
+            }
+
+            @Override
+            public CompletableFuture<Void> awaitDone() {
+                return done;
+            }
+
+            @Override
+            public CompletableFuture<Void> awaitPlayout() {
+                return playout;
+            }
+        };
+    }
+
     /** Delegates automatic reply acceptance after the engine switch and runtime are initialized. */
     private void scheduleAutomaticReply(
-            CommittedTurn turn, AsyncStream<LlmChunk> speculativeLlmStream) {
-        replies.scheduleAutomatic(turn, speculativeLlmStream);
+            CommittedTurn turn, SpeculativeMatch speculativeMatch) {
+        replies.scheduleAutomatic(turn, speculativeMatch);
     }
 
     /** Finds the most recent committed user message without modifying the immutable snapshot. */
@@ -537,6 +681,11 @@ public final class AgentSession implements AutoCloseable {
     /** Emits hook and resource failures without allowing them to corrupt control flow. */
     private void reportError(Throwable failure) {
         events.emit(new SessionEvent.ErrorOccurred(failure));
+    }
+
+    /** Terminates the session asynchronously off the loop after an unrecoverable output error (P0-01). */
+    private void triggerFatalClose(Throwable cause) {
+        Thread.ofVirtual().name("agent-fatal-close").start(this::close);
     }
 
     /** Enqueues one commit-phase handoff behind the previous commit without blocking a lock. */
@@ -632,6 +781,7 @@ public final class AgentSession implements AutoCloseable {
         ensureStarted();
         long nextGeneration = runtimeState.nextActivityGeneration();
         engine.onAgentChanged(nextAgent, nextGeneration);
+        hookExecutor.invalidateGeneration(start.snapshot().activityGeneration());
         long committed = runtimeState.completeHandoff(
                 nextAgent, start.snapshot().agent().id(), "", nextGeneration);
         runtimeState.setAgentState(AgentState.LISTENING);
@@ -774,8 +924,10 @@ public final class AgentSession implements AutoCloseable {
     private record HandoffCommit(ChatContext chatContext, long activityGeneration) {
     }
 
-    /** Reply text, generation fence, and optional just-committed user turn. */
+    /** Reply text, generation fence, and optional loop-reserved user-turn hook slot. */
     private record ReplyPreparation(
-            String text, long activityGeneration, CommittedTurn turn) {
+            String text,
+            long activityGeneration,
+            AgentHookExecutor.UserTurnReservation reservation) {
     }
 }

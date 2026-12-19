@@ -114,7 +114,7 @@ flowchart TB
 | --- | --- | --- |
 | `livekit-agents` | `io.github.kongweiguang:livekit-agents:0.1.0` | Core realtime voice runtime: unified audio timeline, explicit turn state machine, playback consistency, and vendor-neutral SPIs. Runtime deps: `livekit-rtc` + `slf4j-api` only. |
 | `livekit-agents-vad-silero` | `io.github.kongweiguang:livekit-agents-vad-silero:0.1.0` | Optional Silero VAD v5 ONNX plugin; bundles the 2.3 MB MIT `silero_vad.onnx`, defaults to `250 ms` `minSilenceDuration`, exposes full `VadEvent` timing fields, and removes the redundant 60 s internal buffer copy. |
-| `livekit-agents-eot-smart-turn` | `io.github.kongweiguang:livekit-agents-eot-smart-turn:0.1.0` | Optional local streaming audio EOT plugin backed by `pipecat-ai/smart-turn-v3` (`smart-turn-v3.2-cpu.onnx`, 8.7 MB, `BSD-2-Clause`, 23 languages). Includes concurrency-safe `SmartTurnModelDownloader` with SHA-256 verification. |
+| `livekit-agents-eot-smart-turn` | `io.github.kongweiguang:livekit-agents-eot-smart-turn:0.1.0` | Optional local streaming audio EOT plugin backed by `pipecat-ai/smart-turn-v3` (`smart-turn-v3.2-cpu.onnx`, 8.7 MB, `BSD-2-Clause`, 23 languages). Includes concurrency-safe `SmartTurnModelDownloader` with pinned default size/SHA-256 verification and bounded concurrent inference (`maxConcurrentInferences`, `maxWindowSeconds` bounded `1..30`). |
 | `livekit-agents-examples` | local sample module (not published) | Runnable `EchoVoiceAgentDemo`, `AgentScopeBridgeExample`, `CustomHttpAgentExample`, `EnergyVad`, and `DevAccessToken`. Uses OkHttp, Jackson, Silero VAD, and Smart Turn v3. |
 
 ## Installation
@@ -337,10 +337,10 @@ try (SmartTurnDetector detector =
     // ...
 }
 
-// Option C: download once (with lock + atomic move + optional SHA-256 check) and load from cache.
+// Option C: download once (lock + atomic move + pinned default size/SHA-256 check) and load.
 SmartTurnModelDownloader downloader = SmartTurnModelDownloader.builder()
         .baseUrl("https://hf-mirror.com") // omit for https://huggingface.co
-        // .expectedSha256("<64-hex-sha256>") // recommended for pinned deployments
+        // .expectedSha256("<64-hex-sha256>") // override when pinning a custom mirror artifact
         .build();
 Path cacheDir = SmartTurnModelDownloader.defaultCacheDirectory();
 try (SmartTurnDetector detector = SmartTurnDetector.downloadAndLoad(cacheDir, downloader)) {
@@ -488,19 +488,27 @@ transcription UI, and text chat):
   `SpeechHandle`, and monotonically advancing lifecycle generations (never rolled back on handoff
   failure).
 - **Explicit turn state machine** — `IDLE -> SPEAKING -> PAUSING -> ENDPOINTING -> COMMITTING -> IDLE`
-  with `(turnId, speechRevision, transcriptRevision)` fencing guarantees each `turnId` commits at
-  most once regardless of VAD/STT/EOT callback order.
-- **Per-run playback cursors** — `ParticipantAudioOutput` tracks a global monotonic sample cursor
-  while each `SpeechRun` uses an isolated `PlaybackSegment(startSample)` so playhead values never
-  leak across replies.
+  with `(turnId, speechRevision, transcriptRevision)` fencing ensures each `turnId` commits at most
+  once under normal event flows.
+- **Per-run playback cursors & generation fencing** — `ParticipantAudioOutput` tracks a global
+  monotonic sample cursor while each `SpeechRun` uses an isolated `PlaybackSegment(startSample)`
+  and monotonic segment generation token so revoked TTS workers cannot leak post-clear audio.
 - **Three-stage speech finalization** — `SpeechScheduler` releases a run only after provider work,
-  output barrier, and `ChatContext` commit all complete; subtitle I/O failures never swallow
-  committed conversation history.
+  output barrier, and `ChatContext` commit all complete; synchronized and unsynchronized caption
+  I/O route through bounded `TranscriptOutputTail` isolation so caption failures never swallow
+  committed conversation history. `RoomOptions.syncTranscription` controls caption pacing
+  independently of playhead-accurate barge-in truncation, and `InterruptionOptions.backchannelBoundaryEnd()`
+  suppresses late-turn backchannels using remaining queued output duration.
 - **Recoverable native output** — control commands (`clear`/`abort`/`close`) bypass subscriber
-  blocking, and native `captureFrame` timeouts trigger output recovery instead of wedging the
-  session.
-- **No virtual-thread monitor pinning** — internal locks use `ReentrantLock` rather than
-  `synchronized`, verified by `JfrVirtualThreadPinningTest` under concurrent full-cycle sessions.
+  blocking, native `captureFrame` timeouts trigger output recovery wired to `SpeechScheduler`, and
+  unrecoverable failures emit `ErrorOccurred` and close the session instead of wedging it.
+- **Dedicated EOT actor & ordered VAD delivery** — streaming EOT runs on a dedicated single
+  virtual-thread actor with immediate off-lock cancellation so stalled provider calls never block
+  `SessionLoop` or `close()`. VAD progress coalescing seals trailing progress batches before speech
+  boundaries to preserve causal order.
+- **No virtual-thread monitor pinning (core offline harness)** — internal locks use `ReentrantLock`
+  rather than `synchronized`, verified for core offline flows by `JfrVirtualThreadPinningTest`
+  (native FFI libraries and external third-party providers are outside offline JFR test scope).
 - **Deterministic offline testing** — unit tests use `FakeClock`, scripted providers, and explicit
   barriers rather than timing-dependent sleeps.
 

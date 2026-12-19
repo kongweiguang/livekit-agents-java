@@ -9,10 +9,12 @@ import io.github.kongweiguang.livekit.agents.UserState;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TimerScheduler;
 import io.github.kongweiguang.livekit.agents.model.Stt.SpeechEvent;
+import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent;
 import io.github.kongweiguang.livekit.agents.testing.FakeClock;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import java.time.Duration;
 import java.util.List;
@@ -228,14 +230,22 @@ class TurnControllerAndBargeInRegressionTest {
             Duration awayTimeout,
             TurnController.Callbacks callbacks,
             TurnController.InterruptionSource interruptionSource) {
+        TurnHandlingOptions handling = TurnHandlingOptions.builder()
+                .turnMode(mode == TurnMode.EOT ? TurnMode.AUTO : mode)
+                .endpointing(endpointing)
+                .build();
         return loop.submit(() -> new TurnController(
                 loop,
                 mode,
-                endpointing,
+                handling,
                 awayTimeout,
                 true,
+                new Vad.Capabilities(true, false, false),
+                16_000,
+                "en",
                 callbacks,
                 interruptionSource,
+                null,
                 clock)).join();
     }
 

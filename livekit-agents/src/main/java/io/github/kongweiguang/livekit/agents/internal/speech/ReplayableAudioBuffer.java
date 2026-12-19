@@ -27,6 +27,8 @@ public final class ReplayableAudioBuffer {
     private final ArrayDeque<Entry> entries = new ArrayDeque<>();
     private long totalAppendedSamples;
     private long bufferedSamples;
+    private long nextSlotId = 1L;
+    private long bufferEpoch;
 
     /** Creates a buffer retaining up to 60 seconds of unplayed PCM16 audio per channel. */
     public ReplayableAudioBuffer(int sampleRate, int numChannels) {
@@ -51,6 +53,17 @@ public final class ReplayableAudioBuffer {
 
     /** Appends one output-geometry PCM16 frame and evicts the oldest samples if capacity is exceeded. */
     public void append(AudioFrame frame) {
+        Slot slot = reserve(frame);
+        if (slot != null) {
+            settle(slot, true);
+        }
+    }
+
+    /**
+     * Reserves a logical sample position in submission order before asynchronous native completion
+     * settles, preventing out-of-order futures from reordering replayed PCM on resume.
+     */
+    public Slot reserve(AudioFrame frame) {
         Objects.requireNonNull(frame, "frame");
         if (frame.sampleRate() != sampleRate || frame.numChannels() != numChannels) {
             throw new IllegalArgumentException(
@@ -60,14 +73,38 @@ public final class ReplayableAudioBuffer {
         }
         int samples = frame.samplesPerChannel();
         if (samples == 0) {
-            return;
+            return null;
         }
         long startSample = totalAppendedSamples;
         long endSample = Math.addExact(startSample, samples);
         totalAppendedSamples = endSample;
-        entries.addLast(new Entry(startSample, endSample, frame));
+        long slotId = nextSlotId++;
+        entries.addLast(new Entry(slotId, startSample, endSample, frame));
         bufferedSamples += samples;
         evictOverflow();
+        return new Slot(slotId, bufferEpoch);
+    }
+
+    /**
+     * Settles a previously reserved slot. Successful frames keep their reserved submission order;
+     * failed frames are excluded from future replay slices. Stale slots from cleared segments are
+     * ignored safely.
+     */
+    public void settle(Slot slot, boolean succeeded) {
+        if (slot == null || slot.bufferEpoch != bufferEpoch) {
+            return;
+        }
+        for (Entry entry : entries) {
+            if (entry.slotId == slot.slotId) {
+                if (succeeded) {
+                    entry.settled = true;
+                } else if (!entry.failed) {
+                    entry.failed = true;
+                    bufferedSamples = Math.max(0L, bufferedSamples - entry.sampleCount());
+                }
+                return;
+            }
+        }
     }
 
     /** Drops or trims any prefix strictly before {@code playedSamples}. */
@@ -77,6 +114,10 @@ public final class ReplayableAudioBuffer {
         }
         while (!entries.isEmpty()) {
             Entry head = entries.peekFirst();
+            if (head.failed) {
+                entries.pollFirst();
+                continue;
+            }
             if (head.endSample <= playedSamples) {
                 entries.pollFirst();
                 bufferedSamples -= head.sampleCount();
@@ -86,7 +127,9 @@ public final class ReplayableAudioBuffer {
                 int skip = (int) (playedSamples - head.startSample);
                 AudioFrame sliced = sliceFrame(head.frame, skip);
                 entries.pollFirst();
-                entries.addFirst(new Entry(playedSamples, head.endSample, sliced));
+                Entry replacement = new Entry(head.slotId, playedSamples, head.endSample, sliced);
+                replacement.settled = head.settled;
+                entries.addFirst(replacement);
                 bufferedSamples -= skip;
             }
             break;
@@ -104,7 +147,7 @@ public final class ReplayableAudioBuffer {
         }
         List<AudioFrame> result = new ArrayList<>(entries.size());
         for (Entry entry : entries) {
-            if (entry.endSample <= cursor) {
+            if (entry.failed || entry.endSample <= cursor) {
                 continue;
             }
             if (entry.startSample >= cursor) {
@@ -122,6 +165,7 @@ public final class ReplayableAudioBuffer {
         entries.clear();
         totalAppendedSamples = 0L;
         bufferedSamples = 0L;
+        bufferEpoch++;
     }
 
     /** Returns the number of per-channel samples currently retained in this buffer. */
@@ -137,6 +181,10 @@ public final class ReplayableAudioBuffer {
     private void evictOverflow() {
         while (bufferedSamples > maxBufferedSamples && !entries.isEmpty()) {
             Entry head = entries.peekFirst();
+            if (head.failed) {
+                entries.pollFirst();
+                continue;
+            }
             long excess = bufferedSamples - maxBufferedSamples;
             long headLength = head.sampleCount();
             if (headLength <= excess) {
@@ -146,7 +194,9 @@ public final class ReplayableAudioBuffer {
                 int skip = (int) excess;
                 AudioFrame sliced = sliceFrame(head.frame, skip);
                 entries.pollFirst();
-                entries.addFirst(new Entry(head.startSample + skip, head.endSample, sliced));
+                Entry replacement = new Entry(head.slotId, head.startSample + skip, head.endSample, sliced);
+                replacement.settled = head.settled;
+                entries.addFirst(replacement);
                 bufferedSamples -= skip;
             }
         }
@@ -165,8 +215,33 @@ public final class ReplayableAudioBuffer {
         return userData.isEmpty() ? sliced : sliced.withUserData(userData);
     }
 
-    private record Entry(long startSample, long endSample, AudioFrame frame) {
-        long sampleCount() {
+    /** Opaque handle identifying a submission-order slot reserved in this buffer. */
+    public static final class Slot {
+        private final long slotId;
+        private final long bufferEpoch;
+
+        private Slot(long slotId, long bufferEpoch) {
+            this.slotId = slotId;
+            this.bufferEpoch = bufferEpoch;
+        }
+    }
+
+    private static final class Entry {
+        private final long slotId;
+        private final long startSample;
+        private final long endSample;
+        private final AudioFrame frame;
+        private boolean settled;
+        private boolean failed;
+
+        private Entry(long slotId, long startSample, long endSample, AudioFrame frame) {
+            this.slotId = slotId;
+            this.startSample = startSample;
+            this.endSample = endSample;
+            this.frame = frame;
+        }
+
+        private long sampleCount() {
             return endSample - startSample;
         }
     }

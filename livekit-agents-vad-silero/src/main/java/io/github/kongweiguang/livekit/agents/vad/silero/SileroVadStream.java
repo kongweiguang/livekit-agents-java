@@ -14,9 +14,11 @@ import io.github.kongweiguang.livekit.agents.vad.silero.internal.LinearResampler
 import io.github.kongweiguang.livekit.agents.vad.silero.internal.SileroModelState;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -27,6 +29,12 @@ import java.util.concurrent.locks.ReentrantLock;
  * speech/silence accumulation, sample indices, and inference timings are emitted on every event,
  * while audio caching is delegated to the shared core ring buffer. Input sample-rate changes
  * rebuild the internal linear resampler seamlessly without dropping frames.
+ *
+ * <p><strong>Locking invariant:</strong> {@code stateLock} is intentionally held across window
+ * inference and bounded {@code output.send(...)} so concurrent callers cannot reorder events or
+ * emit after {@code output.complete()}. {@link #close()} and token cancellation bypass {@code
+ * stateLock} and abort {@code output} directly, guaranteeing blocked producers wake promptly
+ * without deadlock.
  */
 final class SileroVadStream implements Vad.VadStream {
     private static final int EVENT_CHANNEL_CAPACITY = 512;
@@ -48,9 +56,9 @@ final class SileroVadStream implements Vad.VadStream {
     private final double minSilenceSeconds;
     private final double activationThreshold;
     private final double deactivationThreshold;
-    private final double windowDuration;
 
-    private volatile CancellationToken.Registration cancellationRegistration;
+    private final AtomicReference<CancellationToken.Registration> cancellationRegistration =
+            new AtomicReference<>();
     private int inputSampleRate;
     private LinearResampler resampler;
 
@@ -76,8 +84,27 @@ final class SileroVadStream implements Vad.VadStream {
         this.minSilenceSeconds = toSeconds(options.minSilenceDuration());
         this.activationThreshold = options.activationThreshold();
         this.deactivationThreshold = options.deactivationThreshold();
-        this.windowDuration = modelState.windowSize() / (double) options.sampleRate();
-        this.cancellationRegistration = cancellationToken.onCancel(this::onCancellation);
+    }
+
+    /**
+     * Attaches the stream cancellation callback after {@code SileroVad} adds this stream to
+     * {@code activeStreams}, preventing a synchronous cancel during open from leaking the stream.
+     */
+    void attachCancellation() {
+        CancellationToken.Registration registration =
+                cancellationToken.onCancel(this::onCancellation);
+        if (closed.get() || inputEnded.get()) {
+            registration.close();
+            return;
+        }
+        CancellationToken.Registration previous = cancellationRegistration.getAndSet(registration);
+        if (previous != null) {
+            previous.close();
+        }
+    }
+
+    boolean isClosed() {
+        return closed.get();
     }
 
     @Override
@@ -136,8 +163,9 @@ final class SileroVadStream implements Vad.VadStream {
     }
 
     /**
-     * Drains any complete tail windows and emits a closing {@code END_OF_SPEECH} if speech was
-     * still active at EOF before completing the output stream.
+     * Drains all complete pending windows, zero-pads and scores one final partial window when
+     * speech is still active at EOF, and emits a closing {@code END_OF_SPEECH} if speech has not
+     * already ended before completing the output stream.
      */
     @Override
     public void endInput() {
@@ -151,6 +179,17 @@ final class SileroVadStream implements Vad.VadStream {
             }
             inputEnded.set(true);
             drainReadyWindows();
+            if (pubSpeaking
+                    && !inferenceSamples.isEmpty()
+                    && !closed.get()
+                    && !cancellationToken.isCancelled()) {
+                int remainder = inferenceSamples.size();
+                // Zero-pad the incomplete trailing window so final speech frames are evaluated
+                // before closing out the active utterance at EOF.
+                inferenceSamples.pollInto(window, remainder);
+                Arrays.fill(window, remainder, window.length, 0.0f);
+                processWindow(remainder);
+            }
             if (pubSpeaking && !closed.get() && !cancellationToken.isCancelled()) {
                 double finalSpeech = Math.max(0.0, pubSpeechDuration - silenceThresholdDuration);
                 pubSpeaking = false;
@@ -196,7 +235,7 @@ final class SileroVadStream implements Vad.VadStream {
     }
 
     private void closeRegistration() {
-        CancellationToken.Registration registration = cancellationRegistration;
+        CancellationToken.Registration registration = cancellationRegistration.getAndSet(null);
         if (registration != null) {
             registration.close();
         }
@@ -236,12 +275,18 @@ final class SileroVadStream implements Vad.VadStream {
                 throw new CancellationException("Silero VAD stream is closed");
             }
             inferenceSamples.pollInto(window, modelState.windowSize());
-            processWindow();
+            processWindow(modelState.windowSize());
         }
     }
 
-    /** Executes one Silero window with hysteresis, raw silence/speech tracking, and timings. */
-    private void processWindow() {
+    /**
+     * Executes one Silero window with hysteresis, raw silence/speech tracking, and timings.
+     *
+     * @param validSamples number of real audio samples inside {@link #window}; equals
+     *     {@code windowSize} for normal frames and {@code remainder} for zero-padded EOF tails so
+     *     reported sample indices and durations never include synthetic padding.
+     */
+    private void processWindow(int validSamples) {
         modelState.prepareInput(window);
         long inferStartNanos = System.nanoTime();
         float raw = vad.score(modelState);
@@ -256,26 +301,27 @@ final class SileroVadStream implements Vad.VadStream {
         }
         double eventProbability = clamp(probability);
 
-        pubCurrentSample += modelState.windowSize();
+        double stepDuration = validSamples / (double) options.sampleRate();
+        pubCurrentSample += validSamples;
         Duration timestamp = samplesToDuration(pubCurrentSample, options.sampleRate());
 
         boolean isSpeech = probability >= activationThreshold
                 || (pubSpeaking && probability > deactivationThreshold);
         if (pubSpeaking) {
-            pubSpeechDuration += windowDuration;
+            pubSpeechDuration += stepDuration;
         } else {
-            pubSilenceDuration += windowDuration;
+            pubSilenceDuration += stepDuration;
         }
         /*
          * Silence after the last speech window only counts once speech resumes; subtracting it
          * prevents trailing silence from inflating speechDuration and triggering false barge-in.
          */
         double trailingSilence =
-                isSpeech ? 0.0 : silenceThresholdDuration + windowDuration;
+                isSpeech ? 0.0 : silenceThresholdDuration + stepDuration;
         double reportedSpeechDuration =
                 Math.max(0.0, pubSpeechDuration - trailingSilence);
-        double currentRawSpeech = isSpeech ? speechThresholdDuration + windowDuration : 0.0;
-        double currentRawSilence = isSpeech ? 0.0 : silenceThresholdDuration + windowDuration;
+        double currentRawSpeech = isSpeech ? speechThresholdDuration + stepDuration : 0.0;
+        double currentRawSilence = isSpeech ? 0.0 : silenceThresholdDuration + stepDuration;
 
         send(new VadEvent(
                 VadEvent.Type.INFERENCE_DONE,
@@ -290,7 +336,7 @@ final class SileroVadStream implements Vad.VadStream {
                 inferenceDuration));
 
         if (isSpeech) {
-            speechThresholdDuration += windowDuration;
+            speechThresholdDuration += stepDuration;
             silenceThresholdDuration = 0.0;
             if (!pubSpeaking && speechThresholdDuration >= minSpeechSeconds) {
                 pubSpeaking = true;
@@ -309,7 +355,7 @@ final class SileroVadStream implements Vad.VadStream {
                         inferenceDuration));
             }
         } else {
-            silenceThresholdDuration += windowDuration;
+            silenceThresholdDuration += stepDuration;
             speechThresholdDuration = 0.0;
             if (pubSpeaking && silenceThresholdDuration >= minSilenceSeconds) {
                 pubSpeaking = false;

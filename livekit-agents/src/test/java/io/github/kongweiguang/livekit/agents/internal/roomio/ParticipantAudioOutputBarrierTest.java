@@ -13,6 +13,7 @@ import io.github.kongweiguang.livekit.agents.internal.speech.PlaybackResult;
 import io.github.kongweiguang.livekit.agents.internal.speech.PlaybackSegment;
 import io.github.kongweiguang.livekit.agents.internal.speech.ReplayableAudioBuffer;
 import io.github.kongweiguang.livekit.agents.roomio.RoomOptions;
+import io.github.kongweiguang.livekit.agents.voice.AudioOutput.RecoveryOutcome;
 import io.github.kongweiguang.livekit.agents.voice.PlaybackFinishedEvent;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import java.lang.reflect.Field;
@@ -559,6 +560,228 @@ class ParticipantAudioOutputBarrierTest {
         disabled.close();
     }
 
+    /** P0-05 (B15): revoked playback generations are rejected immediately at admission and flush. */
+    @Test
+    void generationFencedCaptureAndFlushRejectRevokedGenerationAfterClear() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        output.start().get(1, TimeUnit.SECONDS);
+
+        long gen1 = output.beginSegmentGeneration();
+        output.clearBufferAndWait().get(1, TimeUnit.SECONDS);
+
+        CompletableFuture<Void> staleCapture = output.captureFrame(frame(960), gen1);
+        CompletableFuture<Void> staleFlush = output.flush(gen1);
+        assertThat(staleCapture).isCompletedExceptionally();
+        assertThat(staleFlush).isCompletedExceptionally();
+        assertThatThrownBy(staleCapture::join)
+                .isInstanceOf(java.util.concurrent.CancellationException.class)
+                .hasMessage("Audio output generation revoked");
+        assertThat(transport.source.frames).isEmpty();
+
+        long gen2 = output.beginSegmentGeneration();
+        CompletableFuture<Void> pending = new CompletableFuture<>();
+        transport.source.captureResults.add(pending);
+        CompletableFuture<Void> fresh = output.captureFrame(frame(960), gen2);
+        assertThat(transport.source.firstCapture.await(1, TimeUnit.SECONDS)).isTrue();
+        assertThat(output.queuedDuration()).isEqualTo(Duration.ofMillis(20));
+        pending.complete(null);
+        fresh.get(1, TimeUnit.SECONDS);
+        output.flush(gen2).get(1, TimeUnit.SECONDS);
+        assertThat(transport.source.frames).hasSize(1);
+        output.close();
+    }
+
+    /**
+     * P1-07: pause-timeout recovery settles active capture, pause, resume, and waiter futures
+     * without stranding callers, then emits RecoveryOutcome(true, null) once rebuilt.
+     */
+    @Test
+    void pauseTimeoutRecoverySettlesActiveCapturesAndEmitsRecoveryOutcome() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.createFreshSourceOnSubsequentCalls = true;
+        CompletableFuture<Void> wedged = new CompletableFuture<>();
+        transport.source.captureResults.add(wedged);
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        List<RecoveryOutcome> outcomes = new CopyOnWriteArrayList<>();
+        CountDownLatch recovered = new CountDownLatch(1);
+        output.onRecoveryOutcome(outcome -> {
+            outcomes.add(outcome);
+            if (outcome.recovered()) {
+                recovered.countDown();
+            }
+        });
+        output.start().get(1, TimeUnit.SECONDS);
+
+        CompletableFuture<Void> strandedCapture = output.captureFrame(frame(960));
+        assertThat(transport.source.firstCapture.await(1, TimeUnit.SECONDS)).isTrue();
+
+        CompletableFuture<PlaybackFinishedEvent> pause = output.pausePlayout();
+        CompletableFuture<Void> resume = output.resumePlayout();
+
+        assertThatThrownBy(() -> pause.get(2, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class);
+        assertThatThrownBy(() -> resume.get(2, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class);
+        assertThatThrownBy(() -> strandedCapture.get(2, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class);
+        assertThat(recovered.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(outcomes).singleElement().satisfies(outcome -> {
+            assertThat(outcome.recovered()).isTrue();
+            assertThat(outcome.cause()).isNull();
+        });
+
+        output.captureFrame(frame(960)).get(1, TimeUnit.SECONDS);
+        assertThat(transport.sources).hasSize(2);
+        assertThat(transport.sources.get(1).frames).hasSize(1);
+        output.close();
+    }
+
+    /**
+     * P1-08: clearing while RECOVERING with an async publication pending must not discard the
+     * replacement source publication, and trackId() refreshes to the newly published track ID.
+     */
+    @Test
+    void clearDuringAsyncRecoveryPublicationKeepsReplacementAndRefreshesTrackId() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.createFreshSourceOnSubsequentCalls = true;
+        CompletableFuture<Void> wedged = new CompletableFuture<>();
+        transport.source.captureResults.add(wedged);
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        List<RecoveryOutcome> outcomes = new CopyOnWriteArrayList<>();
+        output.onRecoveryOutcome(outcomes::add);
+        output.start().get(1, TimeUnit.SECONDS);
+        String originalTrackId = output.trackId().get(1, TimeUnit.SECONDS);
+        output.captureFrame(frame(960));
+        assertThat(transport.source.firstCapture.await(1, TimeUnit.SECONDS)).isTrue();
+
+        CompletableFuture<PublicationPort> asyncRecoveryPublish = new CompletableFuture<>();
+        CountDownLatch recoveryPublishStarted = new CountDownLatch(1);
+        transport.nextPublishOverride = () -> {
+            recoveryPublishStarted.countDown();
+            return asyncRecoveryPublish;
+        };
+
+        CompletableFuture<PlaybackFinishedEvent> barrier = output.clearBufferAndWait();
+        assertThatThrownBy(() -> barrier.get(2, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class);
+        assertThat(recoveryPublishStarted.await(2, TimeUnit.SECONDS)).isTrue();
+
+        // Issue another clear while RECOVERING before asyncRecoveryPublish finishes.
+        PlaybackFinishedEvent midRecoveryClear =
+                output.clearBufferAndWait().get(1, TimeUnit.SECONDS);
+        assertThat(midRecoveryClear.interrupted()).isTrue();
+
+        FakePublication replacementPublication = new FakePublication();
+        asyncRecoveryPublish.complete(replacementPublication);
+
+        CompletableFuture<Void> postRecoveryCapture = output.captureFrame(frame(960));
+        postRecoveryCapture.get(2, TimeUnit.SECONDS);
+
+        assertThat(replacementPublication.unpublished).isFalse();
+        String refreshedTrackId = output.trackId().get(1, TimeUnit.SECONDS);
+        assertThat(refreshedTrackId).isEqualTo(replacementPublication.trackId());
+        assertThat(refreshedTrackId).isNotEqualTo(originalTrackId);
+        assertThat(outcomes).singleElement().satisfies(outcome -> assertThat(outcome.recovered()).isTrue());
+        output.close();
+    }
+
+    /** P0-01: terminal recovery failure emits RecoveryOutcome(false, cause) after bounded retries. */
+    @Test
+    void permanentRecoveryFailureEmitsNegativeRecoveryOutcome() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        CompletableFuture<Void> wedged = new CompletableFuture<>();
+        transport.source.captureResults.add(wedged);
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        CountDownLatch failedOutcome = new CountDownLatch(1);
+        List<RecoveryOutcome> outcomes = new CopyOnWriteArrayList<>();
+        output.onRecoveryOutcome(outcome -> {
+            outcomes.add(outcome);
+            if (!outcome.recovered()) {
+                failedOutcome.countDown();
+            }
+        });
+        output.start().get(1, TimeUnit.SECONDS);
+        output.captureFrame(frame(960));
+        assertThat(transport.source.firstCapture.await(1, TimeUnit.SECONDS)).isTrue();
+
+        transport.failNextCreateAudioSource.set(true);
+        CompletableFuture<PlaybackFinishedEvent> barrier = output.clearBufferAndWait();
+        assertThatThrownBy(() -> barrier.get(2, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class);
+        assertThat(failedOutcome.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(outcomes).singleElement().satisfies(outcome -> {
+            assertThat(outcome.recovered()).isFalse();
+            assertThat(outcome.cause()).isInstanceOf(IllegalStateException.class);
+        });
+        output.close();
+    }
+
+    /** Section 6.3: out-of-order native capture completions preserve submission order on replay. */
+    @Test
+    void outOfOrderNativeCaptureCompletionPreservesSubmissionOrderOnReplay() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        CompletableFuture<Void> futureA = new CompletableFuture<>();
+        CompletableFuture<Void> futureB = new CompletableFuture<>();
+        transport.source.captureResults.add(futureA);
+        transport.source.captureResults.add(futureB);
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults());
+        output.start().get(1, TimeUnit.SECONDS);
+
+        short[] pcmA = rampPcm(0, 960);
+        short[] pcmB = rampPcm(960, 960);
+        output.captureFrame(AudioFrame.fromPcm16(pcmA, 48_000, 1));
+        output.captureFrame(AudioFrame.fromPcm16(pcmB, 48_000, 1));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        while (transport.source.frames.size() < 2 && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        assertThat(transport.source.frames).hasSize(2);
+
+        // Complete B before A!
+        futureB.complete(null);
+        futureA.complete(null);
+        // Pause at 0 played samples so replay returns both A and B.
+        transport.source.queuedDuration = 1920.0 / 48_000.0;
+        PlaybackFinishedEvent paused = output.pausePlayout().get(1, TimeUnit.SECONDS);
+        assertThat(paused.playedSamples()).isZero();
+
+        int framesBeforeResume = transport.source.frames.size();
+        output.resumePlayout().get(1, TimeUnit.SECONDS);
+        List<AudioFrame> replayed = transport.source.frames.subList(
+                framesBeforeResume, transport.source.frames.size());
+        short[] replayedPcm = flatten(replayed);
+        assertThat(replayedPcm).hasSize(1920);
+        for (int i = 0; i < replayedPcm.length; i++) {
+            assertThat(replayedPcm[i]).isEqualTo((short) i);
+        }
+        output.close();
+    }
+
+    /** B16: subscriber wait timeout fails cleanly while control clears remain non-blocking. */
+    @Test
+    void subscriberWaitTimeoutFailsCleanlyWhileControlsRemainNonBlocking() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        transport.subscription = new CompletableFuture<>();
+        ParticipantAudioOutput output = new ParticipantAudioOutput(
+                transport, RoomOptions.defaults(), Duration.ofMillis(80));
+        CompletableFuture<Void> subscribed = output.start();
+
+        CompletableFuture<Void> queued = output.captureFrame(frame(480));
+        PlaybackFinishedEvent cleared = output.clearBufferAndWait().get(1, TimeUnit.SECONDS);
+        assertThat(cleared.interrupted()).isTrue();
+        assertThat(queued).isCancelled();
+
+        assertThatThrownBy(() -> subscribed.get(2, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(TimeoutException.class);
+        output.close();
+    }
+
     private static AudioFrame frame(int samples) {
         return AudioFrame.fromPcm16(new short[samples], 48_000, 1);
     }
@@ -593,6 +816,8 @@ class ParticipantAudioOutputBarrierTest {
         private volatile CompletableFuture<Void> subscription =
                 CompletableFuture.completedFuture(null);
         private volatile CompletableFuture<PublicationPort> publishResult;
+        private volatile java.util.function.Supplier<CompletableFuture<PublicationPort>>
+                nextPublishOverride;
 
         @Override
         public AudioSourcePort createAudioSource(int sampleRate, int numChannels, int queueSizeMs) {
@@ -610,6 +835,10 @@ class ParticipantAudioOutputBarrierTest {
         public CompletableFuture<PublicationPort> publishAudioTrack(
                 AudioSourcePort source, String trackName) {
             publishCalled.countDown();
+            var override = nextPublishOverride;
+            if (override != null && !publications.isEmpty()) {
+                return override.get();
+            }
             if (publishResult != null) {
                 return publishResult;
             }

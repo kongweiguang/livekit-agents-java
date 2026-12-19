@@ -11,9 +11,11 @@ import io.github.kongweiguang.livekit.agents.SessionOptions;
 import io.github.kongweiguang.livekit.agents.chat.ChatContext;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem;
 import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
+import io.github.kongweiguang.livekit.agents.chat.ChatRole;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.AsyncChannel;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
+import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptOutputTail;
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer;
 import io.github.kongweiguang.livekit.agents.internal.roomio.TranscriptSynchronizer.SynchronizationResult;
 import io.github.kongweiguang.livekit.agents.internal.speech.DefaultSpeechHandle;
@@ -49,7 +51,9 @@ import java.util.function.Consumer;
  *
  * <p>Provider stream handoff is coordinated under {@link #streamLock}: an interruption that wins
  * before a provider returns closes the late stream immediately without spawning workers, and
- * {@link #close()} always closes every registered stream before joining worker tasks.
+ * {@link #close()} always closes every registered stream before joining worker tasks. Both
+ * synchronized and unsynchronized caption writes route through bounded {@link TranscriptOutputTail}
+ * isolation so slow or throwing {@link TextOutput} sinks never stall playback or history commits.
  */
 public final class SpeechRun implements AutoCloseable {
     private static final int TEXT_CHANNEL_CAPACITY = 8;
@@ -71,12 +75,15 @@ public final class SpeechRun implements AutoCloseable {
     private final StringBuilder assistantText = new StringBuilder();
     private final ReentrantLock streamLock = new ReentrantLock();
     private final TranscriptSynchronizer synchronizer;
+    private final TranscriptOutputTail unsyncOutputTail;
 
     private volatile AsyncStream<String> textStream;
+    private PreemptiveGeneration.SpeculativeMatch pendingSpeculativeMatch;
     private AsyncStream<LlmChunk> pendingSpeculativeStream;
     private TtsStream ttsStream;
     private AsyncStream<LlmChunk> llmStream;
     private volatile AutoCloseable playheadRegistration;
+    private volatile long segmentGeneration;
     private volatile boolean normalCompletion;
     private volatile boolean aborted;
     private volatile boolean paused;
@@ -106,10 +113,24 @@ public final class SpeechRun implements AutoCloseable {
                 && environment.audioOutput() != null
                 && environment.audioOutput().supportsPlayheadReporting()
                 ? new TranscriptSynchronizer(
-                        environment.textOutput(), environment.errorReporter())
+                        environment.textOutput(),
+                        TranscriptOutputTail.DEFAULT_AWAIT_TIMEOUT,
+                        environment.errorReporter(),
+                        environment.syncTranscription())
                 : null;
-        this.textStream = request.textStream();
-        this.pendingSpeculativeStream = request.speculativeLlmStream();
+        // P1-09: Isolate unsynchronized TextOutput writes via the same bounded FIFO worker.
+        this.unsyncOutputTail = this.synchronizer == null && environment.textOutput() != null
+                ? new TranscriptOutputTail(
+                        environment.textOutput(),
+                        TranscriptOutputTail.DEFAULT_AWAIT_TIMEOUT,
+                        environment.errorReporter())
+                : null;
+        // P0-08: Atomically claim ownership of any request-attached streams on execution start.
+        this.textStream = request.claimTextStream();
+        this.pendingSpeculativeMatch = request.claimSpeculativeMatch();
+        this.pendingSpeculativeStream = this.pendingSpeculativeMatch != null
+                ? this.pendingSpeculativeMatch.stream()
+                : request.claimSpeculativeLlmStream();
         this.parentRegistration = parent.onCancel(this::abort);
     }
 
@@ -119,7 +140,7 @@ public final class SpeechRun implements AutoCloseable {
             beginSynchronizedSegment();
             startTtsWorkers();
             String fullText;
-            AsyncStream<String> stream = request.textStream();
+            AsyncStream<String> stream = textStream;
             if (stream != null) {
                 fullText = streamText(stream);
             } else {
@@ -146,7 +167,7 @@ public final class SpeechRun implements AutoCloseable {
             startTtsWorkers();
             if (providers.llm() == null
                     && agent.llmNode().isEmpty()
-                    && request.speculativeLlmStream() == null) {
+                    && !hasPendingSpeculative()) {
                 emitDirectText(request.text());
                 return finishSpeech();
             }
@@ -194,9 +215,9 @@ public final class SpeechRun implements AutoCloseable {
             if (ttsEnabled) {
                 textInput.send(delta, cancellation);
             }
-            if (synchronizer == null && environment.textOutput() != null) {
+            if (unsyncOutputTail != null) {
                 streamedTranscription = true;
-                await(environment.textOutput().sendTranscription(delta, false), cancellation);
+                unsyncOutputTail.sendTranscription(delta, false);
             }
         }
         return accumulated.toString();
@@ -214,16 +235,33 @@ public final class SpeechRun implements AutoCloseable {
         if (ttsEnabled) {
             textInput.send(text, cancellation);
         }
-        if (synchronizer == null && environment.textOutput() != null) {
-            await(environment.textOutput().captureText(text), cancellation);
+        if (unsyncOutputTail != null) {
+            CompletableFuture<Void> caption = unsyncOutputTail.captureText(text);
+            if (!ttsEnabled) {
+                try {
+                    await(caption, cancellation);
+                } catch (CancellationException cancelled) {
+                    throw cancelled;
+                } catch (Throwable ignored) {
+                    // Non-fatal caption error already isolated by TranscriptOutputTail (P1-09).
+                }
+            }
         }
     }
 
-    /** Opens one streaming completion or reuses a verified pre-generated speculative stream. */
+    /**
+     * Opens one streaming completion or reuses a speculative stream only after revalidating its
+     * immutable snapshot against live agent identity, instructions, generation, and history (P1-11).
+     */
     private AsyncStream<LlmChunk> openLlmStream(ChatContext context) {
-        AsyncStream<LlmChunk> speculative = detachSpeculativeStream();
-        if (speculative != null) {
-            return registerLlmStream(speculative);
+        DetachedSpeculative detached = detachSpeculative();
+        if (detached.match() != null) {
+            if (isSpeculativeMatchValid(detached.match(), context)) {
+                return registerLlmStream(detached.match().stream());
+            }
+            closeQuietly(detached.match().stream());
+        } else if (detached.stream() != null) {
+            return registerLlmStream(detached.stream());
         }
         LlmRequest llmRequest = buildLlmRequest(agent, context, cancellation);
         AsyncStream<LlmChunk> stream;
@@ -242,12 +280,54 @@ public final class SpeechRun implements AutoCloseable {
         return registerLlmStream(opened);
     }
 
-    private AsyncStream<LlmChunk> detachSpeculativeStream() {
+    /**
+     * Revalidates a claimed speculative match immediately before consumption.
+     *
+     * <p>At execution time the committed user message has already been appended to
+     * {@code liveContext}, so {@code liveContext.items()} must equal the snapshot's pre-commit
+     * items followed by exactly that single matching {@link ChatRole#USER} message. Any
+     * intervening announcement, extra user turn, handoff, or instruction change invalidates reuse.
+     */
+    private boolean isSpeculativeMatchValid(
+            PreemptiveGeneration.SpeculativeMatch match, ChatContext liveContext) {
+        ReplySnapshot snapshot = match.snapshot();
+        if (agent.llmNode().isPresent()
+                || snapshot.activityGeneration() != request.activityGeneration()
+                || !snapshot.agentId().equals(agent.id())
+                || !snapshot.instructions().equals(agent.instructions())) {
+            return false;
+        }
+        List<ChatItem> preItems = snapshot.chatContextItems();
+        List<ChatItem> liveItems = liveContext.items();
+        if (liveItems.size() != preItems.size() + 1) {
+            return false;
+        }
+        if (!liveItems.subList(0, preItems.size()).equals(preItems)) {
+            return false;
+        }
+        ChatItem last = liveItems.get(preItems.size());
+        return last instanceof ChatMessage message
+                && message.role() == ChatRole.USER
+                && message.content().equals(snapshot.transcript());
+    }
+
+    private boolean hasPendingSpeculative() {
         streamLock.lock();
         try {
+            return pendingSpeculativeMatch != null || pendingSpeculativeStream != null;
+        } finally {
+            streamLock.unlock();
+        }
+    }
+
+    private DetachedSpeculative detachSpeculative() {
+        streamLock.lock();
+        try {
+            PreemptiveGeneration.SpeculativeMatch match = pendingSpeculativeMatch;
             AsyncStream<LlmChunk> stream = pendingSpeculativeStream;
+            pendingSpeculativeMatch = null;
             pendingSpeculativeStream = null;
-            return stream;
+            return new DetachedSpeculative(match, stream);
         } finally {
             streamLock.unlock();
         }
@@ -269,9 +349,9 @@ public final class SpeechRun implements AutoCloseable {
         if (ttsEnabled) {
             textInput.send(delta, cancellation);
         }
-        if (synchronizer == null && environment.textOutput() != null) {
+        if (unsyncOutputTail != null) {
             streamedTranscription = true;
-            await(environment.textOutput().sendTranscription(delta, false), cancellation);
+            unsyncOutputTail.sendTranscription(delta, false);
         }
     }
 
@@ -286,20 +366,33 @@ public final class SpeechRun implements AutoCloseable {
                 : normalResult().committedText();
     }
 
-    /** Starts a fresh output/synchronizer segment so playhead cursors always begin at zero (B14). */
+    /** Starts a fresh fenced output/synchronizer segment so playhead cursors begin at zero (B14, B15). */
     private void beginSynchronizedSegment() {
+        AudioOutput output = environment.audioOutput();
         if (synchronizer == null) {
+            if (output != null) {
+                segmentGeneration = output.beginSegmentGeneration();
+            }
+            if (unsyncOutputTail != null) {
+                unsyncOutputTail.reset();
+            }
             return;
         }
-        // B14: Reset segment playhead accounting before subscribing to playhead snapshots.
-        environment.audioOutput().beginSegment();
+        // B14/B15: Reset segment playhead accounting and capture its generation fence before TTS.
+        segmentGeneration = output.beginSegmentGeneration();
+        synchronizer.beginSegment();
         if (environment.textOutput() != null) {
-            await(environment.textOutput().startSegment(), cancellation);
+            try {
+                await(synchronizer.startOutputSegment(), cancellation);
+            } catch (CancellationException cancelled) {
+                throw cancelled;
+            } catch (Throwable ignored) {
+                // Non-fatal startSegment error already isolated by TranscriptOutputTail.
+            }
             cancellation.throwIfCancelled();
         }
-        synchronizer.beginSegment();
         segmentStarted = true;
-        playheadRegistration = environment.audioOutput().onPlayhead(position -> {
+        playheadRegistration = output.onPlayhead(position -> {
             if (!paused) {
                 synchronizer.advancePlayhead(position);
             }
@@ -380,8 +473,9 @@ public final class SpeechRun implements AutoCloseable {
         }
     }
 
-    /** Drains synthesized audio/timed text from one registered TTS stream into the output barrier. */
+    /** Drains synthesized audio/timed text using the segment's monotonic generation fence (B15). */
     private void drainTtsAudio(TtsStream stream) {
+        long generation = segmentGeneration;
         AsyncStream<TtsEvent> events = stream.events();
         while (true) {
             Optional<TtsEvent> next = events.next();
@@ -390,7 +484,7 @@ public final class SpeechRun implements AutoCloseable {
                     /* TTS production is complete even if conversion/playout is still draining. */
                     synchronizer.endAudio();
                 }
-                await(environment.audioOutput().flush(), cancellation);
+                await(environment.audioOutput().flush(generation), cancellation);
                 return;
             }
             TtsEvent event = next.get();
@@ -398,7 +492,8 @@ public final class SpeechRun implements AutoCloseable {
                 if (synchronizer != null) {
                     synchronizer.pushAudioDuration(audio.frame().duration());
                 }
-                await(environment.audioOutput().captureFrame(audio.frame()), cancellation);
+                await(environment.audioOutput().captureFrame(audio.frame(), generation),
+                        cancellation);
             } else if (event instanceof TimedText timedText && synchronizer != null) {
                 synchronizer.pushTimedText(timedText);
             }
@@ -468,9 +563,8 @@ public final class SpeechRun implements AutoCloseable {
         }
         if (synchronizer != null) {
             synchronizer.endText();
-        } else if (environment.textOutput() != null
-                && (ttsEnabled || streamedTranscription)) {
-            await(environment.textOutput().flush(), cancellation);
+        } else if (unsyncOutputTail != null && (ttsEnabled || streamedTranscription)) {
+            unsyncOutputTail.flush();
         }
     }
 
@@ -573,14 +667,17 @@ public final class SpeechRun implements AutoCloseable {
 
     /**
      * Waits bounded for caption output after history has already been committed; failures are
-     * isolated via the non-fatal error reporter and never thrown (B18).
+     * isolated via the non-fatal error reporter and never thrown (B18, P1-09).
      */
     public void awaitCaptionOutput() {
-        if (synchronizer == null) {
-            return;
-        }
         try {
-            synchronizer.awaitOutput();
+            if (synchronizer != null) {
+                if (!isAborted() || segmentStarted) {
+                    synchronizer.awaitOutput();
+                }
+            } else if (unsyncOutputTail != null && !isAborted()) {
+                unsyncOutputTail.await();
+            }
         } catch (Throwable failure) {
             environment.errorReporter().accept(Exceptions.unwrap(failure));
         }
@@ -694,6 +791,7 @@ public final class SpeechRun implements AutoCloseable {
                 closing.add(pendingSpeculativeStream);
                 pendingSpeculativeStream = null;
             }
+            pendingSpeculativeMatch = null;
             if (textStream != null) {
                 closing.add(textStream);
                 textStream = null;
@@ -753,6 +851,10 @@ public final class SpeechRun implements AutoCloseable {
         }
     }
 
+    private record DetachedSpeculative(
+            PreemptiveGeneration.SpeculativeMatch match, AsyncStream<LlmChunk> stream) {
+    }
+
     /** Shared immutable services; I/O remains nullable for headless sessions. */
     public record Environment(
             SessionOptions options,
@@ -760,12 +862,24 @@ public final class SpeechRun implements AutoCloseable {
             AudioOutput audioOutput,
             TextOutput textOutput,
             StateTransition transition,
-            Consumer<Throwable> errorReporter) {
+            Consumer<Throwable> errorReporter,
+            boolean syncTranscription) {
         public Environment {
             Objects.requireNonNull(options, "options");
             Objects.requireNonNull(tasks, "tasks");
             Objects.requireNonNull(transition, "transition");
             Objects.requireNonNull(errorReporter, "errorReporter");
+        }
+
+        /** Convenience constructor defaulting {@code syncTranscription} to {@code true}. */
+        public Environment(
+                SessionOptions options,
+                TaskGroup tasks,
+                AudioOutput audioOutput,
+                TextOutput textOutput,
+                StateTransition transition,
+                Consumer<Throwable> errorReporter) {
+            this(options, tasks, audioOutput, textOutput, transition, errorReporter, true);
         }
     }
 

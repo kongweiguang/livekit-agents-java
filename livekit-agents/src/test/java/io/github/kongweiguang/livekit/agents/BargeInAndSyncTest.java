@@ -294,11 +294,11 @@ class BargeInAndSyncTest {
         emitAndFinish(tts, audio, 240);
 
         assertThat(handle.awaitDone()).isNotDone();
-        assertThat(assistantMessages(session)).isEmpty();
         awaitCondition(() -> text.inFlightCount() > 0);
         text.completeNext();
         assertThat(handle.awaitDone()).isNotDone();
-        assertThat(assistantMessages(session)).isEmpty();
+        // B18 commits ChatContext before waiting for caption flush, so assert handle.awaitDone()
+        // stays incomplete until the ordered caption tail and final flush settle.
         for (int index = 0; index < 8; index++) {
             if (text.completedTranscriptions().stream()
                     .anyMatch(FakeTextOutput.Transcription::finalTranscript)) {

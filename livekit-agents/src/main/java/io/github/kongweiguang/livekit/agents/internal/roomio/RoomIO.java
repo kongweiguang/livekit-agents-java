@@ -45,6 +45,7 @@ public final class RoomIO implements AutoCloseable {
     private final ParticipantAudioOutput output;
     private final TranscriptPublisher agentTranscription;
     private final TranscriptPublisher userTranscription;
+    private final TranscriptOutputTail agentOutputTail;
     private final TextOutput agentTextOutput;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -87,7 +88,7 @@ public final class RoomIO implements AutoCloseable {
         this.userTranscription = options.transcriptionEnabled()
                 ? new TranscriptPublisher(transport, localIdentity, null, false)
                 : null;
-        this.agentTextOutput = agentTranscription == null ? null : new TextOutput() {
+        TextOutput rawAgentTextOutput = agentTranscription == null ? null : new TextOutput() {
             @Override public CompletableFuture<Void> sendText(String text) {
                 return withAgentTrack(id -> agentTranscription.sendText(text));
             }
@@ -97,7 +98,36 @@ public final class RoomIO implements AutoCloseable {
             @Override public CompletableFuture<Void> startSegment() {
                 return withAgentTrack(id -> agentTranscription.startSegment());
             }
+            @Override public CompletableFuture<Void> flush() {
+                return withAgentTrack(id -> agentTranscription.flush());
+            }
             @Override public void close() { agentTranscription.close(); }
+        };
+        this.agentOutputTail = rawAgentTextOutput == null
+                ? null
+                : new TranscriptOutputTail(
+                        rawAgentTextOutput,
+                        TranscriptOutputTail.DEFAULT_AWAIT_TIMEOUT,
+                        hooks::reportError);
+        this.agentTextOutput = agentOutputTail == null ? null : new TextOutput() {
+            @Override public CompletableFuture<Void> sendText(String text) {
+                return agentOutputTail.sendText(text);
+            }
+            @Override public CompletableFuture<Void> captureText(String text) {
+                return agentOutputTail.captureText(text);
+            }
+            @Override public CompletableFuture<Void> sendTranscription(String text, boolean finalTranscript) {
+                return agentOutputTail.sendTranscription(text, finalTranscript);
+            }
+            @Override public CompletableFuture<Void> startSegment() {
+                return agentOutputTail.startSegment();
+            }
+            @Override public CompletableFuture<Void> flush() {
+                return agentOutputTail.flush();
+            }
+            @Override public void close() {
+                agentOutputTail.closeAsync();
+            }
         };
         this.input.onTrackChanged(this::onInputTrackChanged);
         this.input.onParticipantLinked(this::onParticipantLinked);
@@ -128,6 +158,19 @@ public final class RoomIO implements AutoCloseable {
     }
     /** Awaits publication track attribution, never a remote subscriber; null if disabled. */
     public TextOutput textOutput() { return agentTextOutput; }
+    /** Returns whether RoomOptions requests playhead-synchronized agent captions. */
+    public boolean syncTranscription() { return options.syncTranscription(); }
+    /**
+     * Builds a {@link TranscriptSynchronizer} wired to this RoomIO's {@code syncTranscription}
+     * setting so unsynchronized captions emit immediately while playhead truncation stays active.
+     */
+    public TranscriptSynchronizer createTranscriptSynchronizer(Consumer<Throwable> errorReporter) {
+        return new TranscriptSynchronizer(
+                agentTextOutput,
+                TranscriptOutputTail.DEFAULT_AWAIT_TIMEOUT,
+                errorReporter != null ? errorReporter : hooks::reportError,
+                options.syncTranscription());
+    }
     public ParticipantAudioInput audioInput() { return input; }
     public ParticipantAudioOutput audioOutput() { return output; }
     public Optional<ParticipantInfo> linkedParticipant() { return input.linkedParticipant(); }

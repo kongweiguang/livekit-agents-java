@@ -6,6 +6,7 @@ package io.github.kongweiguang.livekit.agents.internal.roomio;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.voice.TextOutput;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
@@ -15,33 +16,42 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Ordered asynchronous caption writes and a bounded, non-fatal terminal-flush boundary.
+ * Ordered asynchronous caption I/O worker with bounded per-operation timeouts and full failure
+ * isolation.
  *
- * <p>Caption transport failures or timeouts are captured and reported as non-fatal errors so they
- * never abort or discard authoritative {@code PlaybackResult} history commits.
+ * <p>All external {@link TextOutput} calls ({@code startSegment}, {@code captureText},
+ * {@code sendTranscription}, {@code flush}, {@code close}) execute on a dedicated virtual-thread
+ * FIFO drain outside caller and playhead locks. Both synchronous hangs/exceptions and incomplete
+ * returned futures are bounded by {@link #awaitTimeout} and reported as non-fatal errors so they
+ * never block playback or abort authoritative {@code PlaybackResult} history commits.
  */
-final class TranscriptOutputTail {
+public final class TranscriptOutputTail {
     private static final Logger LOGGER = LoggerFactory.getLogger(TranscriptOutputTail.class);
-    static final Duration DEFAULT_AWAIT_TIMEOUT = Duration.ofSeconds(5);
+    public static final Duration DEFAULT_AWAIT_TIMEOUT = Duration.ofSeconds(5);
 
     private final TextOutput textOutput;
     private final Duration awaitTimeout;
     private final Consumer<Throwable> errorCallback;
+    private final ReentrantLock queueLock = new ReentrantLock();
+    private final ArrayDeque<QueuedOp> queue = new ArrayDeque<>();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final AtomicBoolean errorReported = new AtomicBoolean();
+    private boolean draining;
     private volatile CompletableFuture<Void> tail = CompletableFuture.completedFuture(null);
     private volatile long generation;
 
-    TranscriptOutputTail(TextOutput textOutput) {
+    public TranscriptOutputTail(TextOutput textOutput) {
         this(textOutput, DEFAULT_AWAIT_TIMEOUT, null);
     }
 
-    TranscriptOutputTail(
+    public TranscriptOutputTail(
             TextOutput textOutput, Duration awaitTimeout, Consumer<Throwable> errorCallback) {
         this.textOutput = textOutput;
         this.awaitTimeout = Objects.requireNonNull(awaitTimeout, "awaitTimeout");
@@ -51,77 +61,226 @@ final class TranscriptOutputTail {
         this.errorCallback = errorCallback;
     }
 
-    /** Clears a previous segment's failure while preserving ordering behind pending writes. */
-    void reset() {
-        generation++;
-        failure.set(null);
-        errorReported.set(false);
-        tail = tail.handle((ignored, thrown) -> null);
+    /** Clears a previous segment's failure while preserving FIFO ordering behind pending writes. */
+    public void reset() {
+        queueLock.lock();
+        try {
+            generation++;
+            failure.set(null);
+            errorReported.set(false);
+            tail = tail.handle((ignored, thrown) -> null);
+        } finally {
+            queueLock.unlock();
+        }
     }
 
-    /** Called after the synchronizer lock is released; later writes chain in dispatch order. */
+    /** Rotates the external caption segment asynchronously with bounded timeout and isolation. */
+    public CompletableFuture<Void> startSegment() {
+        if (textOutput == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return enqueue("startSegment", textOutput::startSegment);
+    }
+
+    /** Captures a complete text message asynchronously with bounded timeout and isolation. */
+    public CompletableFuture<Void> captureText(String text) {
+        Objects.requireNonNull(text, "text");
+        if (textOutput == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return enqueue("captureText", () -> textOutput.captureText(text));
+    }
+
+    /** Publishes one complete text message asynchronously with bounded timeout and isolation. */
+    public CompletableFuture<Void> sendText(String text) {
+        Objects.requireNonNull(text, "text");
+        if (textOutput == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return enqueue("sendText", () -> textOutput.sendText(text));
+    }
+
+    /** Sends one transcription delta asynchronously with bounded timeout and isolation. */
+    public CompletableFuture<Void> sendTranscription(String text, boolean finalTranscript) {
+        Objects.requireNonNull(text, "text");
+        if (textOutput == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return enqueue(
+                "sendTranscription", () -> textOutput.sendTranscription(text, finalTranscript));
+    }
+
+    /** Flushes the external caption segment asynchronously with bounded timeout and isolation. */
+    public CompletableFuture<Void> flush() {
+        if (textOutput == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return enqueue("flush", textOutput::flush);
+    }
+
+    /** Closes the external caption output asynchronously with bounded timeout and isolation. */
+    public CompletableFuture<Void> closeAsync() {
+        if (textOutput == null) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return enqueue("close", () -> {
+            textOutput.close();
+            return CompletableFuture.completedFuture(null);
+        });
+    }
+
+    /** Dispatches one ordered caption delta/final write without ever touching {@link TextOutput} on the caller thread. */
     void send(String text, boolean finalTranscript) {
         if (textOutput == null) {
             return;
         }
-        long sendGeneration = generation;
-        CompletableFuture<Void> next = tail.handle((ignored, previousFailure) -> null)
-                .thenCompose(ignored -> {
-                    try {
-                        if (finalTranscript) {
-                            if (!text.isEmpty()) {
-                                return textOutput.sendTranscription(text, false)
-                                        .thenCompose(written -> textOutput.flush());
-                            }
-                            return textOutput.flush();
-                        }
-                        return textOutput.sendTranscription(text, false);
-                    } catch (Throwable thrown) {
-                        return CompletableFuture.failedFuture(thrown);
-                    }
-                });
-        tail = next.whenComplete((ignored, thrown) -> {
-            if (thrown != null && sendGeneration == generation) {
-                Throwable unwrapped = Exceptions.unwrap(thrown);
-                failure.compareAndSet(null, unwrapped);
-                reportErrorOnce(unwrapped);
+        if (finalTranscript) {
+            if (!text.isEmpty()) {
+                enqueue("sendTranscription+flush", () -> textOutput.sendTranscription(text, false)
+                        .thenCompose(written -> textOutput.flush()));
+            } else {
+                enqueue("flush", textOutput::flush);
             }
-        });
+        } else {
+            enqueue("sendTranscription", () -> textOutput.sendTranscription(text, false));
+        }
     }
 
     /**
      * Waits up to {@link #awaitTimeout} for accepted caption writes and isolates any transport
      * failure or timeout without throwing.
      */
-    void await() {
+    public void await() {
         long awaitGeneration = generation;
+        CompletableFuture<Void> snapshot = tail;
         try {
-            tail.get(awaitTimeout.toNanos(), TimeUnit.NANOSECONDS);
+            snapshot.get(awaitTimeout.toNanos(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException timeout) {
             if (awaitGeneration == generation) {
                 TimeoutException boundedTimeout = new TimeoutException(
                         "Timed out waiting for caption output after " + awaitTimeout);
-                failure.compareAndSet(null, boundedTimeout);
-                reportErrorOnce(boundedTimeout);
+                recordError(awaitGeneration, boundedTimeout);
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            if (awaitGeneration == generation) {
-                failure.compareAndSet(null, interrupted);
-                reportErrorOnce(interrupted);
-            }
+            recordError(awaitGeneration, interrupted);
         } catch (ExecutionException | CancellationException failed) {
-            if (awaitGeneration == generation) {
-                Throwable cause = Exceptions.unwrap(failed);
-                failure.compareAndSet(null, cause);
-                reportErrorOnce(cause);
-            }
+            recordError(awaitGeneration, Exceptions.unwrap(failed));
         }
     }
 
     /** Returns the first non-fatal caption error recorded for the current segment, if any. */
     Optional<Throwable> lastError() {
         return Optional.ofNullable(failure.get());
+    }
+
+    private CompletableFuture<Void> enqueue(
+            String opName, Supplier<CompletableFuture<Void>> action) {
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        queueLock.lock();
+        try {
+            QueuedOp op = new QueuedOp(opName, generation, action, done);
+            queue.addLast(op);
+            tail = done;
+            scheduleDrainLocked();
+        } finally {
+            queueLock.unlock();
+        }
+        return done;
+    }
+
+    private void scheduleDrainLocked() {
+        if (draining || queue.isEmpty()) {
+            return;
+        }
+        draining = true;
+        QueuedOp next = queue.pollFirst();
+        dispatchOp(next);
+    }
+
+    private void dispatchOp(QueuedOp op) {
+        AtomicBoolean settled = new AtomicBoolean();
+        AtomicReference<CompletableFuture<?>> nativeFuture = new AtomicReference<>();
+        AtomicReference<Thread> workerRef = new AtomicReference<>();
+        long timeoutNanos = awaitTimeout.toNanos();
+
+        Runnable advance = () -> {
+            queueLock.lock();
+            try {
+                draining = false;
+                scheduleDrainLocked();
+            } finally {
+                queueLock.unlock();
+            }
+        };
+
+        CompletableFuture.delayedExecutor(timeoutNanos, TimeUnit.NANOSECONDS).execute(() -> {
+            if (!settled.compareAndSet(false, true)) {
+                return;
+            }
+            CompletableFuture<?> inFlight = nativeFuture.get();
+            if (inFlight != null) {
+                inFlight.cancel(false);
+            }
+            Thread worker = workerRef.get();
+            if (worker != null) {
+                worker.interrupt();
+            }
+            TimeoutException timeout = new TimeoutException(
+                    "Timed out executing caption operation '" + op.name + "' after "
+                            + awaitTimeout);
+            recordError(op.generation, timeout);
+            op.done.completeExceptionally(timeout);
+            advance.run();
+        });
+
+        Thread.ofVirtual().name("transcript-output-worker").start(() -> {
+            workerRef.set(Thread.currentThread());
+            if (settled.get()) {
+                return;
+            }
+            CompletableFuture<Void> returned;
+            try {
+                returned = op.action.get();
+                if (returned == null) {
+                    returned = CompletableFuture.completedFuture(null);
+                }
+            } catch (Throwable thrown) {
+                if (settled.compareAndSet(false, true)) {
+                    Throwable cause = Exceptions.unwrap(thrown);
+                    recordError(op.generation, cause);
+                    op.done.completeExceptionally(cause);
+                    advance.run();
+                }
+                return;
+            }
+            nativeFuture.set(returned);
+            if (settled.get()) {
+                returned.cancel(false);
+                return;
+            }
+            returned.whenComplete((ignored, thrown) -> {
+                if (!settled.compareAndSet(false, true)) {
+                    return;
+                }
+                if (thrown != null) {
+                    Throwable cause = Exceptions.unwrap(thrown);
+                    recordError(op.generation, cause);
+                    op.done.completeExceptionally(cause);
+                } else {
+                    op.done.complete(null);
+                }
+                advance.run();
+            });
+        });
+    }
+
+    private void recordError(long opGeneration, Throwable cause) {
+        if (opGeneration != generation) {
+            return;
+        }
+        failure.compareAndSet(null, cause);
+        reportErrorOnce(cause);
     }
 
     private void reportErrorOnce(Throwable cause) {
@@ -137,5 +296,12 @@ final class TranscriptOutputTail {
         } else {
             LOGGER.warn("Non-fatal transcript output error", cause);
         }
+    }
+
+    private record QueuedOp(
+            String name,
+            long generation,
+            Supplier<CompletableFuture<Void>> action,
+            CompletableFuture<Void> done) {
     }
 }

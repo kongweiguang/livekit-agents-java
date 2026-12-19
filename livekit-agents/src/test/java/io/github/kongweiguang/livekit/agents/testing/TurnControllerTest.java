@@ -6,7 +6,10 @@ package io.github.kongweiguang.livekit.agents.testing;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.kongweiguang.livekit.agents.UserState;
+import io.github.kongweiguang.livekit.agents.chat.ChatContext;
+import io.github.kongweiguang.livekit.agents.chat.ChatItem.ChatMessage;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
+import io.github.kongweiguang.livekit.agents.internal.turn.ReplySnapshot;
 import io.github.kongweiguang.livekit.agents.internal.turn.TurnController;
 import io.github.kongweiguang.livekit.agents.internal.turn.TurnController.EotOutcome;
 import io.github.kongweiguang.livekit.agents.internal.turn.TurnController.EotPredictionRequest;
@@ -20,17 +23,21 @@ import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent.Type;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
+import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalDouble;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -80,7 +87,7 @@ class TurnControllerTest {
     }
 
     @Test
-    void resumedSpeechCancelsPendingEndpointAndKeepsTurnAttribution() {
+    void resumedSpeechCancelsPendingEndpointAndWaitsForNewRevisionFinal() {
         controller = controller(TurnMode.VAD, endpointing(100, 500, 200), true, 10_000);
         onLoop(() -> {
             controller.onVadEvent(new VadEvent(Type.START_OF_SPEECH));
@@ -92,10 +99,42 @@ class TurnControllerTest {
         onLoop(() -> controller.onVadEvent(new VadEvent(Type.START_OF_SPEECH)));
         advance(Duration.ofSeconds(1));
         assertThat(recorder.commits).isEmpty();
+        assertThat(recorder.cancelSpeculativeCount.get()).isGreaterThanOrEqualTo(1);
 
+        // EOS for resumed speech must NOT commit stale revision-1 "hello" at minDelay (100ms).
         onLoop(() -> controller.onVadEvent(new VadEvent(Type.END_OF_SPEECH)));
         advance(Duration.ofMillis(100));
+        assertThat(recorder.commits).isEmpty();
+
+        // Once the bounded STT final timeout expires (100 + 200 = 300ms), commit proceeds.
+        advance(Duration.ofMillis(200));
         assertThat(recorder.commits).containsExactly("hello");
+    }
+
+    @Test
+    void p006BookAFlightPauseResumeToBeijingDoesNotCommitStalePrefixEarly() {
+        controller = controller(TurnMode.VAD, endpointing(100, 1_000, 400), true, 10_000);
+
+        onLoop(() -> {
+            controller.onVadEvent(new VadEvent(Type.START_OF_SPEECH));
+            controller.onSttEvent(SpeechEvent.finalTranscript("Book a flight"), "en");
+            controller.onVadEvent(new VadEvent(Type.END_OF_SPEECH));
+        });
+        advance(Duration.ofMillis(50));
+
+        // User resumes and finishes speaking before STT produces any interim/final for segment B.
+        onLoop(() -> {
+            controller.onVadEvent(new VadEvent(Type.START_OF_SPEECH));
+            controller.onVadEvent(new VadEvent(Type.END_OF_SPEECH));
+        });
+
+        // At minDelay (100ms): stale "Book a flight" MUST NOT commit prematurely.
+        advance(Duration.ofMillis(100));
+        assertThat(recorder.commits).isEmpty();
+
+        // Fresh final for the resumed speech revision commits the combined turn immediately.
+        onLoop(() -> controller.onSttEvent(SpeechEvent.finalTranscript("to Beijing"), "en"));
+        assertThat(recorder.commits).containsExactly("Book a flight to Beijing");
     }
 
     @Test
@@ -373,19 +412,338 @@ class TurnControllerTest {
                 .containsExactly("what is the weather");
     }
 
+    @Test
+    void p004ClearUserTurnAndEmptyCompletionAndCloseResolvePausedCandidate() {
+        InterruptionOptions opts = InterruptionOptions.builder()
+                .enabled(true)
+                .minDuration(Duration.ofMillis(100))
+                .resumeFalseInterruption(true)
+                .falseInterruptionTimeout(Duration.ofSeconds(2))
+                .build();
+        controller = controllerWithOptions(
+                TurnMode.VAD,
+                endpointing(100, 500, 200),
+                true,
+                10_000,
+                "auto",
+                () -> new TurnController.ActiveInterruption(7L, opts, true),
+                null);
+
+        // Scenario A: pause candidate followed by clearUserTurn() must resume playback.
+        onLoop(() -> {
+            controller.onAgentSpeechStart();
+            controller.onVadEvent(vad(Type.START_OF_SPEECH, 1024, 64, 0, 64, 0, 0));
+            controller.onVadEvent(vad(Type.INFERENCE_DONE, 2048, 128, 0, 128, 0, 0));
+            controller.clearUserTurn();
+        });
+        assertThat(recorder.resumedGenerations).containsExactly(7L);
+        assertThat(recorder.cancelSpeculativeCount.get()).isGreaterThanOrEqualTo(1);
+
+        // Scenario B: falseInterruptionTimeout (2s) > maxDelay (500ms) with empty transcript.
+        onLoop(() -> {
+            controller.onVadEvent(vad(Type.START_OF_SPEECH, 4096, 64, 0, 64, 0, 0));
+            controller.onVadEvent(vad(Type.INFERENCE_DONE, 5120, 128, 0, 128, 0, 0));
+            controller.onVadEvent(vad(Type.END_OF_SPEECH, 6144, 128, 0, 0, 0, 0));
+        });
+        advance(Duration.ofMillis(500));
+        assertThat(recorder.resumedGenerations).containsExactly(7L, 7L);
+
+        // Shutdown while paused must confirm/abort cleanly so output owner is never stranded.
+        onLoop(() -> {
+            controller.onVadEvent(vad(Type.START_OF_SPEECH, 8192, 64, 0, 64, 0, 0));
+            controller.onVadEvent(vad(Type.INFERENCE_DONE, 9216, 128, 0, 128, 0, 0));
+            controller.close();
+        });
+        assertThat(recorder.confirmedGenerations).containsExactly(7L);
+        controller = null;
+    }
+
+    @Test
+    void p103PreemptiveEotUsesRawSilenceForCanonicalLastSpeechSample() {
+        AtomicReference<EotPredictionRequest> firstReq = new AtomicReference<>();
+        controller = eotController(
+                endpointing(300, 2500, 300),
+                (req, cb) -> {
+                    firstReq.set(req);
+                    cb.accept(EotOutcome.completed(new TurnDetector.Prediction(
+                            req.requestId(),
+                            req.turnId(),
+                            req.speechRevision(),
+                            0.9,
+                            OptionalDouble.empty(),
+                            0.5,
+                            Duration.ofMillis(10),
+                            "test-eot")));
+                    return () -> { };
+                });
+
+        // 500ms speech (samples 0..8000), then 224ms tentative silence where public silenceDuration == 0.
+        onLoop(() -> {
+            controller.onVadEvent(vad(Type.START_OF_SPEECH, 1024, 64, 0, 64, 0, 0));
+            controller.onVadEvent(vad(Type.INFERENCE_DONE, 11_584, 500, 0, 0, 224, 0));
+        });
+        // 11584 - (224 * 16 = 3584) = 8000 samples (500ms), NOT 11584 (724ms).
+        assertThat(firstReq.get()).isNotNull();
+        assertThat(firstReq.get().turnSamples()).isEqualTo(8_000L);
+        assertThat(onLoop(() -> controller.snapshot().lastSpeechEndSample())).isEqualTo(8_000L);
+
+        // Confirmed EOS at 8000 + 256ms (4096 samples) = 12096 agrees on the exact same sample.
+        onLoop(() -> controller.onVadEvent(vad(Type.END_OF_SPEECH, 12_096, 500, 256, 0, 256, 0)));
+        assertThat(onLoop(() -> controller.snapshot().lastSpeechEndSample())).isEqualTo(8_000L);
+    }
+
+    @Test
+    void p104SampleClockPreventsEndpointingDriftUnderLoopBacklog() {
+        Instant origin = clock.instant();
+        controller = controller(TurnMode.VAD, endpointing(500, 1_000, 500), true, 10_000);
+        onLoop(() -> controller.setSampleClock(
+                sampleIndex -> origin.plusMillis(sampleIndex / 16)));
+
+        // Speech starts at sample 0, ends at sample 16000 (media time 1000ms).
+        onLoop(() -> {
+            controller.onVadEvent(vad(Type.START_OF_SPEECH, 1024, 64, 0, 64, 0, 0));
+            controller.onSttEvent(SpeechEvent.finalTranscript("no drift"), "en");
+        });
+        // Simulate 200ms SessionLoop backlog: EOS at media 1256ms, loop processes at 1456ms.
+        advance(Duration.ofMillis(1_456));
+        onLoop(() -> controller.onVadEvent(vad(Type.END_OF_SPEECH, 20_096, 1_000, 256, 0, 256, 0)));
+
+        // Anchored to media sample 1000ms -> minDeadline is exactly 1500ms (44ms remaining, NOT 244ms).
+        TurnSnapshot snap = onLoop(() -> controller.snapshot());
+        assertThat(snap.minDeadline()).isEqualTo(origin.plusMillis(1_500));
+        assertThat(recorder.commits).isEmpty();
+
+        advance(Duration.ofMillis(43));
+        assertThat(recorder.commits).isEmpty();
+        advance(Duration.ofMillis(1));
+        assertThat(recorder.commits).containsExactly("no drift");
+    }
+
+    @Test
+    void p104SampleClockCommitsImmediatelyWhenBacklogPassesDeadline() {
+        Instant origin = clock.instant();
+        controller = controller(TurnMode.VAD, endpointing(300, 1_000, 300), true, 10_000);
+        onLoop(() -> controller.setSampleClock(
+                sampleIndex -> origin.plusMillis(sampleIndex / 16)));
+
+        onLoop(() -> {
+            controller.onVadEvent(vad(Type.START_OF_SPEECH, 1024, 64, 0, 64, 0, 0));
+            controller.onSttEvent(SpeechEvent.finalTranscript("instant"), "en");
+        });
+        // 400ms backlog puts arrival at 1656ms > 1300ms deadline -> commits immediately on EOS.
+        advance(Duration.ofMillis(1_656));
+        onLoop(() -> controller.onVadEvent(vad(Type.END_OF_SPEECH, 20_096, 1_000, 256, 0, 256, 0)));
+        assertThat(recorder.commits).containsExactly("instant");
+    }
+
+    @Test
+    void p105LateSttFinalInEotModeDoesNotOpenNewTurn() {
+        controller = eotController(endpointing(100, 500, 200), (req, cb) -> () -> { });
+
+        onLoop(() -> controller.onSttEvent(SpeechEvent.finalTranscript("stale final"), "en"));
+
+        assertThat(onLoop(() -> controller.state())).isEqualTo(TurnController.State.IDLE);
+        assertThat(recorder.commits).isEmpty();
+    }
+
+    @Test
+    void p106LateBackchannelFinalDiscardsTurnAndResumesWithoutReopening() {
+        InterruptionOptions opts = InterruptionOptions.builder()
+                .enabled(true)
+                .minDuration(Duration.ofMillis(200))
+                .resumeFalseInterruption(true)
+                .falseInterruptionTimeout(Duration.ofSeconds(2))
+                .build();
+        controller = controllerWithOptions(
+                TurnMode.EOT,
+                endpointing(200, 1_000, 500),
+                true,
+                10_000,
+                "auto",
+                () -> new TurnController.ActiveInterruption(9L, opts, true),
+                (req, cb) -> () -> { });
+
+        // User overlaps briefly -> pauses candidate -> EOS arrives before late STT final "嗯".
+        onLoop(() -> {
+            controller.onAgentSpeechStart();
+            controller.onVadEvent(vad(Type.START_OF_SPEECH, 1024, 64, 0, 64, 0, 0));
+            controller.onVadEvent(vad(Type.INFERENCE_DONE, 3584, 224, 0, 224, 0, 0));
+            controller.onVadEvent(vad(Type.END_OF_SPEECH, 4096, 224, 256, 0, 256, 0));
+            controller.onSttEvent(SpeechEvent.finalTranscript("嗯"), "zh");
+        });
+
+        assertThat(recorder.backchannels).containsExactly("嗯");
+        assertThat(recorder.resumedGenerations).containsExactly(9L);
+        assertThat(recorder.cancelSpeculativeCount.get()).isGreaterThanOrEqualTo(1);
+        assertThat(onLoop(() -> controller.state())).isEqualTo(TurnController.State.IDLE);
+        assertThat(recorder.transcripts).isEmpty();
+        assertThat(recorder.commits).isEmpty();
+    }
+
+    @Test
+    void p106BackchannelBelowMinDurationAndWordsIsDiscarded() {
+        InterruptionOptions opts = InterruptionOptions.builder()
+                .enabled(true)
+                .minDuration(Duration.ofMillis(500))
+                .minWords(2)
+                .resumeFalseInterruption(false)
+                .build();
+        controller = controllerWithOptions(
+                TurnMode.VAD,
+                endpointing(100, 500, 300),
+                true,
+                10_000,
+                "auto",
+                () -> new TurnController.ActiveInterruption(3L, opts, true),
+                null);
+
+        onLoop(() -> {
+            controller.onAgentSpeechStart();
+            controller.onVadEvent(vad(Type.START_OF_SPEECH, 1024, 64, 0, 64, 0, 0));
+            controller.onVadEvent(vad(Type.END_OF_SPEECH, 2048, 128, 256, 0, 256, 0));
+            controller.onSttEvent(SpeechEvent.finalTranscript("嗯"), "zh");
+        });
+
+        assertThat(recorder.backchannels).containsExactly("嗯");
+        assertThat(onLoop(() -> controller.state())).isEqualTo(TurnController.State.IDLE);
+        assertThat(recorder.commits).isEmpty();
+    }
+
+    @Test
+    void p204BackchannelBoundaryEndSuppressesSingleAmbiguousWord() {
+        InterruptionOptions opts = InterruptionOptions.builder()
+                .enabled(true)
+                .minDuration(Duration.ofMillis(100))
+                .resumeFalseInterruption(true)
+                .falseInterruptionTimeout(Duration.ofSeconds(2))
+                .backchannelBoundary(Duration.ofMillis(200), Duration.ofSeconds(1))
+                .build();
+        AtomicReference<Duration> remaining = new AtomicReference<>(Duration.ofMillis(500));
+        controller = controllerWithOptions(
+                TurnMode.VAD,
+                endpointing(100, 500, 200),
+                true,
+                10_000,
+                "auto",
+                () -> new TurnController.ActiveInterruption(4L, opts, true),
+                null);
+        Supplier<Duration> supplier = remaining::get;
+        onLoop(() -> controller.setRemainingAgentAudioSupplier(supplier));
+
+        // Past start boundary (1s elapsed), but inside end boundary (500ms remaining <= 1s).
+        onLoop(() -> controller.onAgentSpeechStart());
+        advance(Duration.ofSeconds(1));
+        onLoop(() -> {
+            controller.onVadEvent(vad(Type.START_OF_SPEECH, 1024, 64, 0, 64, 0, 0));
+            controller.onVadEvent(vad(Type.INFERENCE_DONE, 2048, 128, 0, 128, 0, 0));
+            controller.onSttEvent(SpeechEvent.finalTranscript("weather"), "en");
+        });
+        assertThat(recorder.confirmedGenerations).isEmpty();
+
+        // Once outside end boundary (5s remaining > 1s), the same ambiguous word confirms barge-in.
+        remaining.set(Duration.ofSeconds(5));
+        onLoop(() -> controller.onVadEvent(vad(Type.INFERENCE_DONE, 3072, 192, 0, 192, 0, 0)));
+        assertThat(recorder.confirmedGenerations).containsExactly(4L);
+    }
+
+    @Test
+    void p206DetectedLanguageClearsAcrossTurnsAndConfiguredFallbackStaysDistinct() {
+        controller = controllerWithOptions(
+                TurnMode.VAD,
+                endpointing(100, 500, 200),
+                true,
+                10_000,
+                "en",
+                () -> null,
+                null);
+
+        onLoop(() -> {
+            controller.onVadEvent(new VadEvent(Type.START_OF_SPEECH));
+            controller.onSttEvent(
+                    new SpeechEvent(
+                            SpeechEvent.Type.INTERIM_TRANSCRIPT,
+                            new SpeechData("你好", 0.9, "zh")),
+                    "auto");
+            controller.onSttEvent(SpeechEvent.finalTranscript("你好"), "auto");
+        });
+        assertThat(onLoop(() -> controller.snapshot().detectedLanguage())).isEqualTo("zh");
+
+        onLoop(() -> controller.onVadEvent(new VadEvent(Type.END_OF_SPEECH)));
+        advance(Duration.ofMillis(100));
+        assertThat(onLoop(() -> controller.snapshot().detectedLanguage())).isNull();
+
+        // Next turn with no detected language emits configured fallback without setting detectedLanguage.
+        onLoop(() -> {
+            controller.onVadEvent(new VadEvent(Type.START_OF_SPEECH));
+            controller.onSttEvent(SpeechEvent.finalTranscript("hello"), "auto");
+        });
+        assertThat(onLoop(() -> controller.snapshot().detectedLanguage())).isNull();
+        assertThat(recorder.transcripts.getLast()).isEqualTo(new Transcript("hello", true, "en"));
+    }
+
+    @Test
+    void p111ReplySnapshotMatchesVerifiesAllFields() {
+        ChatContext ctx = ChatContext.empty().withItem(ChatMessage.user("hi"));
+        ChatContext otherCtx = ChatContext.empty().withItem(ChatMessage.user("different"));
+        ReplySnapshot base = ReplySnapshot.of(1, 2, 3, 4, "agent-a", "be brief", "book", ctx);
+
+        assertThat(base.matches(ReplySnapshot.of(1, 2, 3, 4, "agent-a", "be brief", "book", ctx)))
+                .isTrue();
+        assertThat(base.matches(ReplySnapshot.of(9, 2, 3, 4, "agent-a", "be brief", "book", ctx)))
+                .isFalse();
+        assertThat(base.matches(ReplySnapshot.of(1, 9, 3, 4, "agent-a", "be brief", "book", ctx)))
+                .isFalse();
+        assertThat(base.matches(ReplySnapshot.of(1, 2, 9, 4, "agent-a", "be brief", "book", ctx)))
+                .isFalse();
+        assertThat(base.matches(ReplySnapshot.of(1, 2, 3, 9, "agent-a", "be brief", "book", ctx)))
+                .isFalse();
+        assertThat(base.matches(ReplySnapshot.of(1, 2, 3, 4, "agent-b", "be brief", "book", ctx)))
+                .isFalse();
+        assertThat(base.matches(ReplySnapshot.of(1, 2, 3, 4, "agent-a", "other", "book", ctx)))
+                .isFalse();
+        assertThat(base.matches(ReplySnapshot.of(1, 2, 3, 4, "agent-a", "be brief", "cancel", ctx)))
+                .isFalse();
+        assertThat(base.matches(ReplySnapshot.of(1, 2, 3, 4, "agent-a", "be brief", "book", otherCtx)))
+                .isFalse();
+        assertThat(base.matchesGeneration(
+                1, 2, 4, "agent-a", "be brief", "book", ctx.items())).isTrue();
+    }
+
     private TurnController controller(
             TurnMode mode,
             EndpointingOptions endpointing,
             boolean sttEnabled,
             long awayMillis) {
+        return controllerWithOptions(
+                mode, endpointing, sttEnabled, awayMillis, "auto", () -> null, null);
+    }
+
+    private TurnController controllerWithOptions(
+            TurnMode mode,
+            EndpointingOptions endpointing,
+            boolean sttEnabled,
+            long awayMillis,
+            String configuredLanguage,
+            TurnController.InterruptionSource interruptionSource,
+            TurnController.EotCoordinator coordinator) {
+        TurnHandlingOptions handling = TurnHandlingOptions.builder()
+                .turnMode(mode == TurnMode.EOT ? TurnMode.AUTO : mode)
+                .endpointing(endpointing)
+                .eotMinSilenceDuration(Duration.ofMillis(200))
+                .eotPredictionTimeout(Duration.ofSeconds(1))
+                .build();
         return loop.submit(() -> new TurnController(
                 loop,
                 mode,
-                endpointing,
+                handling,
                 Duration.ofMillis(awayMillis),
                 sttEnabled,
+                new Vad.Capabilities(mode != TurnMode.STT, true, true),
+                16_000,
+                configuredLanguage,
                 recorder,
-                () -> null,
+                interruptionSource,
+                coordinator,
                 clock)).join();
     }
 
@@ -473,6 +831,10 @@ class TurnControllerTest {
         private final List<PreemptiveGenerationEvent> preemptiveGenerations =
                 new CopyOnWriteArrayList<>();
         private final List<PreemptiveStaleEvent> preemptiveStales = new CopyOnWriteArrayList<>();
+        private final List<Long> resumedGenerations = new CopyOnWriteArrayList<>();
+        private final List<Long> confirmedGenerations = new CopyOnWriteArrayList<>();
+        private final List<String> backchannels = new CopyOnWriteArrayList<>();
+        private final AtomicInteger cancelSpeculativeCount = new AtomicInteger();
 
         @Override
         public void onUserStateChanged(UserState state) {
@@ -487,6 +849,22 @@ class TurnControllerTest {
         @Override
         public void onTurnCompleted(String text) {
             commits.add(text);
+        }
+
+        @Override
+        public void onResumeFalseInterruption(long speechGeneration) {
+            resumedGenerations.add(speechGeneration);
+        }
+
+        @Override
+        public CompletableFuture<Void> onConfirmInterruption(long speechGeneration) {
+            confirmedGenerations.add(speechGeneration);
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public void onBackchannelDetected(String text, OptionalDouble probability) {
+            backchannels.add(text);
         }
 
         @Override
@@ -507,6 +885,11 @@ class TurnControllerTest {
         @Override
         public void onPreemptiveStale(PreemptiveStaleEvent event) {
             preemptiveStales.add(event);
+        }
+
+        @Override
+        public void onCancelSpeculative() {
+            cancelSpeculativeCount.incrementAndGet();
         }
     }
 }

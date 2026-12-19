@@ -84,7 +84,7 @@ public final class SessionReplyScheduler {
 
     /** Drops stale automatic replies silently when close or handoff wins the race. */
     public void scheduleAutomatic(CommittedTurn turn) {
-        scheduleAutomatic(turn, null);
+        scheduleAutomatic(turn, (PreemptiveGeneration.SpeculativeMatch) null);
     }
 
     /**
@@ -113,11 +113,47 @@ public final class SessionReplyScheduler {
             return true;
         }));
         if (!scheduled && speculativeLlmStream != null) {
-            try {
-                speculativeLlmStream.close();
-            } catch (Throwable ignored) {
-                // Speculative teardown is best-effort.
+            closeQuietly(speculativeLlmStream);
+        }
+    }
+
+    /**
+     * Schedules an automatic reply carrying an immutable {@link PreemptiveGeneration.SpeculativeMatch}
+     * so {@code SpeechRun} can revalidate immediately before consuming the speculative stream (P1-11).
+     */
+    public void scheduleAutomatic(
+            CommittedTurn turn, PreemptiveGeneration.SpeculativeMatch speculativeMatch) {
+        boolean scheduled = Exceptions.join(loop.submit(() -> {
+            if (closeCoordinator.isClosing()
+                    || !runtimeState.started()
+                    || runtimeState.handoffInProgress()
+                    || runtimeState.activityGeneration() != turn.activityGeneration()) {
+                return false;
             }
+            DefaultSpeechHandle handle = speechScheduler.schedule(new SpeechRequest(
+                    turn.message().content(),
+                    null,
+                    0,
+                    true,
+                    turn.activityGeneration(),
+                    true,
+                    turn.agent(),
+                    null,
+                    null,
+                    speculativeMatch));
+            events.emit(new SessionEvent.SpeechCreated(handle));
+            return true;
+        }));
+        if (!scheduled && speculativeMatch != null) {
+            closeQuietly(speculativeMatch.stream());
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable closeable) {
+        try {
+            closeable.close();
+        } catch (Throwable ignored) {
+            // Speculative teardown is best-effort.
         }
     }
 

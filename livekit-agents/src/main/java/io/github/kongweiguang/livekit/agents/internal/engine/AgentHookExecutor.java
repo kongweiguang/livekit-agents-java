@@ -13,7 +13,9 @@ import io.github.kongweiguang.livekit.agents.internal.concurrent.Exceptions;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TaskGroup;
 import io.github.kongweiguang.livekit.agents.internal.engine.TurnEngine.CommittedTurn;
 import io.github.kongweiguang.livekit.agents.voice.StopResponseException;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.PriorityQueue;
@@ -28,6 +30,14 @@ import java.util.function.Consumer;
  * the transition; startup and user-turn hooks retain failure isolation, emitting {@code
  * ErrorOccurred} and treating an ordinary user-turn failure as a silent reply stop. In a user-turn
  * hook, {@link StopResponseException} is control flow rather than an error.
+ *
+ * <p><strong>Serialization, fencing &amp; reentrancy (P0-09, P1-14):</strong> User-turn hooks are
+ * reserved atomically on the session loop via {@link #reserveUserTurn(CommittedTurn)} so concurrent
+ * callers serialize strictly in commit order. Queued hooks carry the active hook epoch and
+ * {@code activityGeneration}; {@link #invalidateGeneration(long)} and {@link #close()} drain and
+ * cancel queued stale hooks before user code can run. Reentrant {@code generateReply(...)} calls
+ * from inside {@code onUserTurnCompleted} are detected via {@link #isRunningUserTurnHook()} and
+ * deferred off the hook thread to avoid self-deadlock.
  */
 public final class AgentHookExecutor {
     private final AgentSession session;
@@ -35,10 +45,14 @@ public final class AgentHookExecutor {
     private final EventDispatcher events;
     private final Map<String, Object> userdata;
     private final ThreadLocal<String> activeLifecycleHook = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> runningUserTurnHook = new ThreadLocal<>();
     private final ReentrantLock userTurnLock = new ReentrantLock();
     private final PriorityQueue<QueuedUserTurn> pendingUserTurns =
             new PriorityQueue<>(USER_TURN_ORDER);
     private boolean userTurnRunning;
+    private boolean closed;
+    private long hookEpoch;
+    private long minValidGeneration;
     private long nextUserTurnSequence;
 
     private static final Comparator<QueuedUserTurn> USER_TURN_ORDER = Comparator
@@ -95,6 +109,64 @@ public final class AgentHookExecutor {
     }
 
     /**
+     * Returns whether the current thread is executing an {@code onUserTurnCompleted} hook.
+     *
+     * <p>Reentrant {@code generateReply} calls must return a deferred handle rather than blocking
+     * on a hook slot queued behind the currently executing callback.
+     */
+    public boolean isRunningUserTurnHook() {
+        return Boolean.TRUE.equals(runningUserTurnHook.get());
+    }
+
+    /**
+     * Reserves a serialized user-turn hook slot atomically at commit time (typically on the
+     * session loop). Call {@link #invokeUserTurn(UserTurnReservation)} immediately afterward to
+     * dispatch execution off-loop without losing commit ordering.
+     */
+    public UserTurnReservation reserveUserTurn(CommittedTurn turn) {
+        Objects.requireNonNull(turn, "turn");
+        CompletableFuture<HookOutcome> result = new CompletableFuture<>();
+        boolean runImmediately = false;
+        QueuedUserTurn queued;
+        userTurnLock.lock();
+        try {
+            if (closed || turn.activityGeneration() < minValidGeneration) {
+                result.complete(HookOutcome.STOP);
+                return new UserTurnReservation(turn, result, false);
+            }
+            if (!userTurnRunning && pendingUserTurns.isEmpty()) {
+                if (turn.agent().onUserTurnCompleted().isEmpty()) {
+                    result.complete(HookOutcome.PROCEED);
+                    return new UserTurnReservation(turn, result, false);
+                }
+                userTurnRunning = true;
+                runImmediately = true;
+                queued = new QueuedUserTurn(
+                        turn, hookEpoch, nextUserTurnSequence++, result);
+            } else {
+                queued = new QueuedUserTurn(
+                        turn, hookEpoch, nextUserTurnSequence++, result);
+                pendingUserTurns.add(queued);
+            }
+        } finally {
+            userTurnLock.unlock();
+        }
+        return new UserTurnReservation(turn, result, runImmediately, queued);
+    }
+
+    /**
+     * Dispatches a previously reserved user-turn slot off-loop. Safe to call on or off the session
+     * loop because queue ordering was already fixed by {@link #reserveUserTurn(CommittedTurn)}.
+     */
+    public CompletableFuture<HookOutcome> invokeUserTurn(UserTurnReservation reservation) {
+        Objects.requireNonNull(reservation, "reservation");
+        if (reservation.runImmediately()) {
+            startUserTurnTask(reservation.queued());
+        }
+        return reservation.result();
+    }
+
+    /**
      * Runs one user-turn callback with its commit-time agent, message, and history snapshot.
      *
      * <p>Adjacent turns are strictly serialized in {@code turnId}/submission order using lock-free
@@ -104,31 +176,87 @@ public final class AgentHookExecutor {
      * letting a hook failure escape the turn.
      */
     public CompletableFuture<HookOutcome> invokeUserTurn(CommittedTurn turn) {
-        Objects.requireNonNull(turn, "turn");
-        CompletableFuture<HookOutcome> result = new CompletableFuture<>();
-        boolean runImmediately = false;
+        return invokeUserTurn(reserveUserTurn(turn));
+    }
+
+    /**
+     * Cancels all currently queued user-turn hooks belonging to {@code failedOrOldGeneration} or
+     * earlier without waiting for an executing hook to finish. Used when handoff begins so queued
+     * old-agent hooks never invoke user code after transition starts (P1-14).
+     */
+    public void invalidateGeneration(long failedOrOldGeneration) {
+        List<QueuedUserTurn> cancelled = new ArrayList<>();
         userTurnLock.lock();
         try {
-            if (!userTurnRunning && pendingUserTurns.isEmpty()) {
-                if (turn.agent().onUserTurnCompleted().isEmpty()) {
-                    return CompletableFuture.completedFuture(HookOutcome.PROCEED);
+            hookEpoch++;
+            if (failedOrOldGeneration >= 0) {
+                minValidGeneration = Math.max(minValidGeneration, failedOrOldGeneration + 1);
+            }
+            var iterator = pendingUserTurns.iterator();
+            while (iterator.hasNext()) {
+                QueuedUserTurn queued = iterator.next();
+                if (queued.turn().activityGeneration() <= failedOrOldGeneration
+                        || queued.epoch() < hookEpoch) {
+                    iterator.remove();
+                    cancelled.add(queued);
                 }
-                userTurnRunning = true;
-                runImmediately = true;
-            } else {
-                pendingUserTurns.add(new QueuedUserTurn(turn, nextUserTurnSequence++, result));
             }
         } finally {
             userTurnLock.unlock();
         }
-        if (runImmediately) {
-            startUserTurnTask(turn, result);
+        for (QueuedUserTurn queued : cancelled) {
+            queued.result().complete(HookOutcome.STOP);
         }
-        return result;
+    }
+
+    /**
+     * Permanently cancels all queued user-turn hooks on session close so user code never starts
+     * after shutdown begins.
+     */
+    public void close() {
+        List<QueuedUserTurn> cancelled;
+        userTurnLock.lock();
+        try {
+            closed = true;
+            hookEpoch++;
+            cancelled = new ArrayList<>(pendingUserTurns);
+            pendingUserTurns.clear();
+        } finally {
+            userTurnLock.unlock();
+        }
+        for (QueuedUserTurn queued : cancelled) {
+            queued.result().complete(HookOutcome.STOP);
+        }
+    }
+
+    /**
+     * Cancels queued hooks for the current epoch without permanently raising
+     * {@link #minValidGeneration}, allowing future turns if a handoff rolls back before swap.
+     */
+    public void cancelQueuedForHandoff() {
+        List<QueuedUserTurn> cancelled;
+        userTurnLock.lock();
+        try {
+            hookEpoch++;
+            cancelled = new ArrayList<>(pendingUserTurns);
+            pendingUserTurns.clear();
+        } finally {
+            userTurnLock.unlock();
+        }
+        for (QueuedUserTurn queued : cancelled) {
+            queued.result().complete(HookOutcome.STOP);
+        }
     }
 
     /** Dispatches a single serialized user-turn hook off-loop without holding {@link #userTurnLock}. */
-    private void startUserTurnTask(CommittedTurn turn, CompletableFuture<HookOutcome> result) {
+    private void startUserTurnTask(QueuedUserTurn queued) {
+        CommittedTurn turn = queued.turn();
+        CompletableFuture<HookOutcome> result = queued.result();
+        if (isInvalidated(queued)) {
+            result.complete(HookOutcome.STOP);
+            drainNextUserTurn();
+            return;
+        }
         if (turn.agent().onUserTurnCompleted().isEmpty()) {
             result.complete(HookOutcome.PROCEED);
             drainNextUserTurn();
@@ -139,8 +267,10 @@ public final class AgentHookExecutor {
         try {
             tasks.spawn("agent-onUserTurnCompleted", token -> {
                 HookOutcome outcome = HookOutcome.PROCEED;
+                Boolean previousRunning = runningUserTurnHook.get();
+                runningUserTurnHook.set(Boolean.TRUE);
                 try {
-                    if (token.isCancelled()) {
+                    if (token.isCancelled() || isInvalidated(queued)) {
                         outcome = HookOutcome.STOP;
                     } else {
                         turn.agent().onUserTurnCompleted().orElseThrow().onUserTurnCompleted(
@@ -152,6 +282,11 @@ public final class AgentHookExecutor {
                     events.emit(new SessionEvent.ErrorOccurred(Exceptions.unwrap(failure)));
                     outcome = HookOutcome.STOP;
                 } finally {
+                    if (previousRunning == null) {
+                        runningUserTurnHook.remove();
+                    } else {
+                        runningUserTurnHook.set(previousRunning);
+                    }
                     result.complete(outcome);
                     drainNextUserTurn();
                 }
@@ -162,10 +297,22 @@ public final class AgentHookExecutor {
         }
     }
 
+    private boolean isInvalidated(QueuedUserTurn queued) {
+        userTurnLock.lock();
+        try {
+            return closed
+                    || queued.epoch() != hookEpoch
+                    || queued.turn().activityGeneration() < minValidGeneration;
+        } finally {
+            userTurnLock.unlock();
+        }
+    }
+
     /** Advances to the next queued user turn after the previous turn's outcome has been published. */
     private void drainNextUserTurn() {
         while (true) {
             QueuedUserTurn next;
+            boolean invalidated;
             userTurnLock.lock();
             try {
                 next = pendingUserTurns.poll();
@@ -173,14 +320,21 @@ public final class AgentHookExecutor {
                     userTurnRunning = false;
                     return;
                 }
+                invalidated = closed
+                        || next.epoch() != hookEpoch
+                        || next.turn().activityGeneration() < minValidGeneration;
             } finally {
                 userTurnLock.unlock();
+            }
+            if (invalidated) {
+                next.result().complete(HookOutcome.STOP);
+                continue;
             }
             if (next.turn().agent().onUserTurnCompleted().isEmpty()) {
                 next.result().complete(HookOutcome.PROCEED);
                 continue;
             }
-            startUserTurnTask(next.turn(), next.result());
+            startUserTurnTask(next);
             return;
         }
     }
@@ -231,9 +385,52 @@ public final class AgentHookExecutor {
         STOP
     }
 
+    /** Reservation token fixing a user-turn hook's serialization slot on commit. */
+    public static final class UserTurnReservation {
+        private final CommittedTurn turn;
+        private final CompletableFuture<HookOutcome> result;
+        private final boolean runImmediately;
+        private final QueuedUserTurn queued;
+
+        private UserTurnReservation(
+                CommittedTurn turn,
+                CompletableFuture<HookOutcome> result,
+                boolean runImmediately) {
+            this(turn, result, runImmediately, null);
+        }
+
+        private UserTurnReservation(
+                CommittedTurn turn,
+                CompletableFuture<HookOutcome> result,
+                boolean runImmediately,
+                QueuedUserTurn queued) {
+            this.turn = turn;
+            this.result = result;
+            this.runImmediately = runImmediately;
+            this.queued = queued;
+        }
+
+        public CommittedTurn turn() {
+            return turn;
+        }
+
+        CompletableFuture<HookOutcome> result() {
+            return result;
+        }
+
+        boolean runImmediately() {
+            return runImmediately;
+        }
+
+        QueuedUserTurn queued() {
+            return queued;
+        }
+    }
+
     /** Queued user-turn hook entry ordered by monotonic turnId and submission sequence. */
     private record QueuedUserTurn(
             CommittedTurn turn,
+            long epoch,
             long sequence,
             CompletableFuture<HookOutcome> result) {
     }

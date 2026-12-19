@@ -9,10 +9,12 @@ import io.github.kongweiguang.livekit.agents.UserState;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.SessionLoop;
 import io.github.kongweiguang.livekit.agents.internal.concurrent.TimerScheduler;
 import io.github.kongweiguang.livekit.agents.model.Stt.SpeechEvent;
+import io.github.kongweiguang.livekit.agents.model.Vad;
 import io.github.kongweiguang.livekit.agents.model.Vad.VadEvent;
 import io.github.kongweiguang.livekit.agents.testing.FakeClock;
 import io.github.kongweiguang.livekit.agents.voice.EndpointingOptions;
 import io.github.kongweiguang.livekit.agents.voice.InterruptionOptions;
+import io.github.kongweiguang.livekit.agents.voice.TurnHandlingOptions;
 import io.github.kongweiguang.livekit.agents.voice.TurnMode;
 import java.time.Duration;
 import java.util.List;
@@ -63,10 +65,16 @@ class BargeInTrackerTest {
         controller = loop.submit(() -> new TurnController(
                 loop,
                 TurnMode.STT,
-                EndpointingOptions.fixed(
-                        Duration.ZERO, Duration.ofMillis(500), Duration.ofMillis(100)),
+                TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.STT)
+                        .endpointing(EndpointingOptions.fixed(
+                                Duration.ZERO, Duration.ofMillis(500), Duration.ofMillis(100)))
+                        .build(),
                 Duration.ofSeconds(10),
                 true,
+                new Vad.Capabilities(true, true, true),
+                16_000,
+                "en",
                 new TurnController.Callbacks() {
                     @Override
                     public void onUserStateChanged(UserState state) {
@@ -88,6 +96,7 @@ class BargeInTrackerTest {
                     }
                 },
                 () -> new TurnController.ActiveInterruption(7, options, true),
+                null,
                 clock)).join();
 
         loop.submit(() -> {
@@ -180,10 +189,18 @@ class BargeInTrackerTest {
         controller = loop.submit(() -> new TurnController(
                 loop,
                 TurnMode.VAD,
-                EndpointingOptions.fixed(
-                        Duration.ofMillis(200), Duration.ofMillis(1000), Duration.ofMillis(200)),
+                TurnHandlingOptions.builder()
+                        .turnMode(TurnMode.VAD)
+                        .endpointing(EndpointingOptions.fixed(
+                                Duration.ofMillis(200),
+                                Duration.ofMillis(1000),
+                                Duration.ofMillis(200)))
+                        .build(),
                 Duration.ofSeconds(10),
                 true,
+                new Vad.Capabilities(true, true, true),
+                16_000,
+                "zh",
                 new TurnController.Callbacks() {
                     @Override
                     public void onUserStateChanged(UserState state) {
@@ -221,6 +238,7 @@ class BargeInTrackerTest {
                     }
                 },
                 () -> new TurnController.ActiveInterruption(5, options, true),
+                null,
                 clock)).join();
 
         // 1. User utters brief "嗯" -> candidate pause -> resumes & discards backchannel

@@ -38,6 +38,9 @@ class OrtSmartTurnModelTest {
         assertThat(defaults.maxWindowSeconds()).isEqualTo(8);
         assertThat(defaults.sampleRate()).isEqualTo(16_000);
         assertThat(defaults.intraOpThreads()).isBetween(1, 4);
+        assertThat(defaults.maxConcurrentInferences())
+                .isEqualTo(SmartTurnOptions.defaultMaxConcurrentInferences())
+                .isBetween(1, 4);
         assertThat(defaults.expectedSha256()).isNull();
         assertThat(defaults.resolvedModelFile()).isNull();
 
@@ -64,7 +67,11 @@ class OrtSmartTurnModelTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> SmartTurnOptions.builder().maxWindowSeconds(0).build())
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SmartTurnOptions.builder().maxWindowSeconds(31).build())
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> SmartTurnOptions.builder().intraOpThreads(0).build())
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> SmartTurnOptions.builder().maxConcurrentInferences(0).build())
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> SmartTurnOptions.builder().expectedSha256("deadbeef").build())
                 .isInstanceOf(IllegalArgumentException.class);
@@ -104,6 +111,50 @@ class OrtSmartTurnModelTest {
         assertThatThrownBy(() -> OrtSmartTurnModel.load(corrupt, options))
                 .isInstanceOf(IOException.class)
                 .hasMessageContaining("Failed to load Smart Turn ONNX model");
+    }
+
+    @Test
+    void loadValidatesInputAndOutputGeometryFailFast() throws Exception {
+        SmartTurnOptions options8s = SmartTurnOptions.builder()
+                .maxWindowSeconds(8)
+                .intraOpThreads(1)
+                .build();
+
+        // 1. Wrong input name
+        Path wrongName = tempDir.resolve("wrong-name.onnx");
+        Files.write(wrongName, buildMinimalSmartTurnOnnxModel("audio", 1, 1, 80, 800, 1));
+        assertThatThrownBy(() -> OrtSmartTurnModel.load(wrongName, options8s))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("missing required input 'input_features'");
+
+        // 2. Wrong frame count (model expects 400, options expect 800)
+        Path wrongFrames = tempDir.resolve("wrong-frames.onnx");
+        Files.write(wrongFrames, buildMinimalSmartTurnOnnxModel("input_features", 1, 1, 80, 400, 1));
+        assertThatThrownBy(() -> OrtSmartTurnModel.load(wrongFrames, options8s))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("incompatible shape");
+
+        // 3. Wrong mel dimension (40 instead of 80)
+        Path wrongMels = tempDir.resolve("wrong-mels.onnx");
+        Files.write(wrongMels, buildMinimalSmartTurnOnnxModel("input_features", 1, 1, 40, 800, 1));
+        assertThatThrownBy(() -> OrtSmartTurnModel.load(wrongMels, options8s))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("incompatible shape");
+
+        // 4. Wrong output element type (INT64 = 7 instead of FLOAT = 1)
+        Path wrongOutputType = tempDir.resolve("wrong-output-type.onnx");
+        Files.write(wrongOutputType, buildMinimalSmartTurnOnnxModel("input_features", 1, 1, 80, 800, 7));
+        assertThatThrownBy(() -> OrtSmartTurnModel.load(wrongOutputType, options8s))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("must be a FLOAT tensor");
+
+        // 5. Dynamic batch and frames (-1, 80, -1) are accepted
+        Path dynamicModel = tempDir.resolve("dynamic.onnx");
+        Files.write(dynamicModel, buildMinimalSmartTurnOnnxModel("input_features", 1, -1, 80, -1, 1));
+        try (OrtSmartTurnModel loaded = OrtSmartTurnModel.load(dynamicModel, options8s)) {
+            assertThat(loaded.outputFrames()).isEqualTo(800);
+            assertThat(loaded.predict(new float[80 * 800])).isCloseTo(0.5, within(1e-6));
+        }
     }
 
     @Test
@@ -165,6 +216,16 @@ class OrtSmartTurnModelTest {
      * {@code input_features[1, 80, frames] -> ReduceMean(axes=[1,2], keepdims=1) -> Sigmoid -> prob[1, 1, 1]}.
      */
     private static byte[] buildMinimalSmartTurnOnnxModel(int frames) {
+        return buildMinimalSmartTurnOnnxModel("input_features", 1, 1, 80, frames, 1);
+    }
+
+    private static byte[] buildMinimalSmartTurnOnnxModel(
+            String inputName,
+            int inputElemType,
+            long batchDim,
+            long melDim,
+            long frameDim,
+            int outputElemType) {
         byte[] axesAttr = proto(out -> {
             writeString(out, 1, "axes");
             writeVarintField(out, 8, 1);
@@ -177,24 +238,40 @@ class OrtSmartTurnModelTest {
             writeVarintField(out, 20, 2); // INT
         });
         byte[] reduceMeanNode = proto(out -> {
-            writeString(out, 1, "input_features");
+            writeString(out, 1, inputName);
             writeString(out, 2, "mean");
             writeString(out, 4, "ReduceMean");
             writeBytes(out, 5, axesAttr);
             writeBytes(out, 5, keepdimsAttr);
         });
-        byte[] sigmoidNode = proto(out -> {
-            writeString(out, 1, "mean");
-            writeString(out, 2, "prob");
-            writeString(out, 4, "Sigmoid");
-        });
+        byte[] tailNode;
+        if (outputElemType == 1) {
+            tailNode = proto(out -> {
+                writeString(out, 1, "mean");
+                writeString(out, 2, "prob");
+                writeString(out, 4, "Sigmoid");
+            });
+        } else {
+            byte[] toAttr = proto(out -> {
+                writeString(out, 1, "to");
+                writeVarintField(out, 3, outputElemType);
+                writeVarintField(out, 20, 2); // INT
+            });
+            tailNode = proto(out -> {
+                writeString(out, 1, "mean");
+                writeString(out, 2, "prob");
+                writeString(out, 4, "Cast");
+                writeBytes(out, 5, toAttr);
+            });
+        }
 
-        byte[] inputInfo = valueInfo("input_features", 1, 80, frames);
-        byte[] outputInfo = valueInfo("prob", 1, 1, 1);
+        byte[] inputInfo = valueInfo(inputName, inputElemType, batchDim, melDim, frameDim);
+        byte[] outputInfo = valueInfo("prob", outputElemType, 1, 1, 1);
 
+        byte[] finalTail = tailNode;
         byte[] graph = proto(out -> {
             writeBytes(out, 1, reduceMeanNode);
-            writeBytes(out, 1, sigmoidNode);
+            writeBytes(out, 1, finalTail);
             writeString(out, 2, "smart_turn_test");
             writeBytes(out, 11, inputInfo);
             writeBytes(out, 12, outputInfo);
@@ -208,14 +285,20 @@ class OrtSmartTurnModelTest {
         });
     }
 
-    private static byte[] valueInfo(String name, long... dims) {
+    private static byte[] valueInfo(String name, int elemType, long... dims) {
         byte[] shape = proto(out -> {
-            for (long dim : dims) {
-                writeBytes(out, 1, proto(d -> writeVarintField(d, 1, dim)));
+            for (int i = 0; i < dims.length; i++) {
+                long dim = dims[i];
+                int axis = i;
+                if (dim < 0) {
+                    writeBytes(out, 1, proto(d -> writeString(d, 2, "dyn_" + axis + "_" + name)));
+                } else {
+                    writeBytes(out, 1, proto(d -> writeVarintField(d, 1, dim)));
+                }
             }
         });
         byte[] tensorType = proto(out -> {
-            writeVarintField(out, 1, 1); // FLOAT
+            writeVarintField(out, 1, elemType);
             writeBytes(out, 2, shape);
         });
         byte[] typeProto = proto(out -> writeBytes(out, 1, tensorType));

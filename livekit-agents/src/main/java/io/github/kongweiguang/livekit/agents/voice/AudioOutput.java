@@ -23,12 +23,32 @@ public interface AudioOutput extends AutoCloseable {
 
     CompletableFuture<Void> captureFrame(AudioFrame frame);
 
+    /** Outcome delivered when an audio output source recovery transaction completes. */
+    record RecoveryOutcome(boolean recovered, Throwable cause) {
+    }
+
     /**
      * Flushes delayed resampler samples and a final partial frame. Outputs without buffered
      * conversion state can retain this no-op default.
      */
     default CompletableFuture<Void> flush() {
         return CompletableFuture.completedFuture(null);
+    }
+
+    /**
+     * Generation-fenced {@link #flush()} that rejects revoked speech generations instead of
+     * leaking trailing samples into a replacement segment.
+     */
+    default CompletableFuture<Void> flush(long generation) {
+        return flush();
+    }
+
+    /**
+     * Generation-fenced {@link #captureFrame(AudioFrame)} that rejects revoked speech generations
+     * at admission and execution so interrupted producers cannot emit post-clear audio.
+     */
+    default CompletableFuture<Void> captureFrame(AudioFrame frame, long generation) {
+        return captureFrame(frame);
     }
 
     /** Clears queued audio without assuming that already submitted native captures are cancelled. */
@@ -55,6 +75,15 @@ public interface AudioOutput extends AutoCloseable {
      * reset to zero. Outputs without explicit segment tracking can retain this no-op default.
      */
     default void beginSegment() {
+    }
+
+    /**
+     * Marks the start of a new logical speech segment and returns its monotonic generation token
+     * for fenced {@link #captureFrame(AudioFrame, long)} and {@link #flush(long)} submissions.
+     */
+    default long beginSegmentGeneration() {
+        beginSegment();
+        return 0L;
     }
 
     /** Returns whether this output supports non-destructive pause and zero-duplicate resume. */
@@ -85,11 +114,25 @@ public interface AudioOutput extends AutoCloseable {
         return Duration.ZERO;
     }
 
+    /** Returns an estimate of unplayed queued and in-flight audio duration for the current segment. */
+    default Duration queuedDuration() {
+        return Duration.ZERO;
+    }
+
     /**
      * Registers for playhead snapshots. The callback must be non-blocking and thread-safe; the
      * returned registration removes it and is safe to close repeatedly.
      */
     default AutoCloseable onPlayhead(Consumer<Duration> listener) {
+        Objects.requireNonNull(listener, "listener");
+        return () -> { };
+    }
+
+    /**
+     * Registers for source recovery outcomes so schedulers can lift or finalize output fences.
+     * The listener must be non-blocking and thread-safe; closing removes it idempotently.
+     */
+    default AutoCloseable onRecoveryOutcome(Consumer<RecoveryOutcome> listener) {
         Objects.requireNonNull(listener, "listener");
         return () -> { };
     }

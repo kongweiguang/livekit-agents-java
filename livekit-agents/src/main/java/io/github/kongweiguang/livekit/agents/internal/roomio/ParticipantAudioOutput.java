@@ -22,6 +22,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -31,6 +32,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
@@ -51,6 +53,9 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private static final int FRAME_SIZE_MS = 20;
     private static final long RECONCILE_TIMEOUT_MS = 250;
     private static final long CLOSE_TIMEOUT_MS = 2_000;
+    private static final Duration DEFAULT_SUBSCRIBER_WAIT_TIMEOUT = Duration.ofSeconds(15);
+    private static final int MAX_RECOVERY_ATTEMPTS = 2;
+    private static final long UNFENCED_GENERATION = -1L;
     private static final Cmd CLOSE = new Cmd(() -> { }, null, null, false);
 
     private enum State {
@@ -69,23 +74,30 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private final RoomTransport transport;
     private final int sampleRate;
     private final int numChannels;
+    private final long subscriberWaitTimeoutMs;
     private final AudioOutputPipeline pipeline;
     private final AudioPlayheadReporter playhead = new AudioPlayheadReporter();
     private final PlayoutWaitTracker playoutWaitTracker = new PlayoutWaitTracker();
     private final LinkedBlockingQueue<Cmd> commands = new LinkedBlockingQueue<>();
+    private final CopyOnWriteArrayList<Consumer<RecoveryOutcome>> recoveryListeners =
+            new CopyOnWriteArrayList<>();
     private final ReentrantLock stateLock = new ReentrantLock();
     private final AtomicBoolean playheadPollQueued = new AtomicBoolean();
     private final CompletableFuture<Void> subscribed = new CompletableFuture<>();
-    private final CompletableFuture<String> trackId = new CompletableFuture<>();
+    private final AtomicReference<CompletableFuture<String>> trackIdRef =
+            new AtomicReference<>(new CompletableFuture<>());
     private final CompletableFuture<Void> closeDone = new CompletableFuture<>();
     private boolean accepting = true;
     private boolean started;
+    private long activePlaybackGeneration;
+    private long lastRevokedGeneration;
     private volatile ExecutorService owner;
     private volatile ScheduledExecutorService timer;
     private volatile Thread ownerThread;
     private volatile CompletableFuture<Void> unpublishFuture;
     private volatile long globalSubmittedSamples;
     private volatile double queuedDurationSeconds;
+    private volatile long segmentQueuedDurationNanos;
 
     // Owner-confined state below this line.
     private State state = State.ACTIVE;
@@ -97,6 +109,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private AudioSourcePort source;
     private PublicationPort publication;
     private long generation;
+    private long sourceRecoveryEpoch;
+    private int recoveryAttempt;
     private long segmentId;
     private long globalLogicalSubmittedSamples;
     private long globalPlayedSamples;
@@ -111,16 +125,28 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private long generationBaseSegmentSamples;
     private long pausedSegmentSamples;
     private ScheduledFuture<?> reconcileTimer;
+    private ScheduledFuture<?> subscriberTimer;
     private CompletableFuture<PlaybackFinishedEvent> pendingBarrierFuture;
     private long pendingBarrierPlayedSamples;
     private CompletableFuture<Void> pendingResumeFuture;
 
     /** Creates an unstarted output; owner/timer threads and timer task start lazily in start(). */
     public ParticipantAudioOutput(RoomTransport transport, RoomOptions options) {
+        this(transport, options, DEFAULT_SUBSCRIBER_WAIT_TIMEOUT);
+    }
+
+    /** Creates an unstarted output with an explicit bounded timeout for remote subscription. */
+    public ParticipantAudioOutput(
+            RoomTransport transport, RoomOptions options, Duration subscriberWaitTimeout) {
         this.transport = Objects.requireNonNull(transport, "transport");
         Objects.requireNonNull(options, "options");
+        Objects.requireNonNull(subscriberWaitTimeout, "subscriberWaitTimeout");
+        if (subscriberWaitTimeout.isZero() || subscriberWaitTimeout.isNegative()) {
+            throw new IllegalArgumentException("subscriberWaitTimeout must be positive");
+        }
         this.sampleRate = options.outputSampleRate();
         this.numChannels = options.outputChannels();
+        this.subscriberWaitTimeoutMs = Math.max(1L, subscriberWaitTimeout.toMillis());
         this.pipeline = new AudioOutputPipeline(transport, sampleRate, numChannels);
         this.replayBuffer = new ReplayableAudioBuffer(sampleRate, numChannels);
     }
@@ -135,9 +161,9 @@ public final class ParticipantAudioOutput implements AudioOutput {
         return numChannels;
     }
 
-    /** Completes after publication (before subscription), or fails when closed. */
+    /** Completes after publication (before subscription), refreshed on recovery, or fails on close. */
     public CompletableFuture<String> trackId() {
-        return trackId;
+        return trackIdRef.get();
     }
 
     /** Completes after the first remote subscriber, or fails when closed. */
@@ -169,6 +195,23 @@ public final class ParticipantAudioOutput implements AudioOutput {
     @Override
     public Duration playedDuration() {
         return playhead.playedDuration();
+    }
+
+    @Override
+    public Duration queuedDuration() {
+        return Duration.ofNanos(segmentQueuedDurationNanos);
+    }
+
+    @Override
+    public AutoCloseable onRecoveryOutcome(Consumer<RecoveryOutcome> listener) {
+        Objects.requireNonNull(listener, "listener");
+        recoveryListeners.add(listener);
+        AtomicBoolean removed = new AtomicBoolean();
+        return () -> {
+            if (removed.compareAndSet(false, true)) {
+                recoveryListeners.remove(listener);
+            }
+        };
     }
 
     @Override
@@ -211,19 +254,55 @@ public final class ParticipantAudioOutput implements AudioOutput {
 
     @Override
     public void beginSegment() {
-        enqueue(new Cmd(this::handleBeginSegment, null, null, true));
+        beginSegmentGeneration();
+    }
+
+    /**
+     * Atomically advances the monotonic playback generation so any prior segment producers are
+     * rejected immediately at admission once this segment begins.
+     */
+    @Override
+    public long beginSegmentGeneration() {
+        stateLock.lock();
+        try {
+            if (!accepting) {
+                return activePlaybackGeneration;
+            }
+            long nextGeneration = ++activePlaybackGeneration;
+            commands.offer(new Cmd(this::handleBeginSegment, null, null, true));
+            return nextGeneration;
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     @Override
     public CompletableFuture<Void> captureFrame(AudioFrame frame) {
         Objects.requireNonNull(frame, "frame");
-        return enqueueCapture(new CaptureOp(frame, false));
+        return enqueueCapture(new CaptureOp(frame, false, UNFENCED_GENERATION));
+    }
+
+    @Override
+    public CompletableFuture<Void> captureFrame(AudioFrame frame, long generation) {
+        Objects.requireNonNull(frame, "frame");
+        if (generation < 0L) {
+            return CompletableFuture.failedFuture(revokedGeneration());
+        }
+        return enqueueCapture(new CaptureOp(frame, false, generation));
     }
 
     /** Flushes resampler state and the final partial frame without waiting for playout. */
     @Override
     public CompletableFuture<Void> flush() {
-        return enqueueCapture(new CaptureOp(null, true));
+        return enqueueCapture(new CaptureOp(null, true, UNFENCED_GENERATION));
+    }
+
+    @Override
+    public CompletableFuture<Void> flush(long generation) {
+        if (generation < 0L) {
+            return CompletableFuture.failedFuture(revokedGeneration());
+        }
+        return enqueueCapture(new CaptureOp(null, true, generation));
     }
 
     private CompletableFuture<Void> enqueueCapture(CaptureOp capture) {
@@ -233,15 +312,26 @@ public final class ParticipantAudioOutput implements AudioOutput {
                 played -> completeCapture(
                         capture, new CancellationException("Audio buffer cleared")),
                 true);
-        return enqueue(cmd) ? capture.future : failedClosed();
+        stateLock.lock();
+        try {
+            if (!accepting) {
+                return failedClosed();
+            }
+            if (capture.playbackGeneration != UNFENCED_GENERATION
+                    && capture.playbackGeneration != activePlaybackGeneration) {
+                return CompletableFuture.failedFuture(revokedGeneration());
+            }
+            commands.offer(cmd);
+            return capture.future;
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     /** Clears queued audio immediately on the owner without waiting for remote subscription. */
     public CompletableFuture<Void> clearBuffer() {
         ClearOp clear = new ClearOp(false);
-        return enqueue(new Cmd(() -> handleClear(clear), clear::fail, null, false))
-                ? clear.clearFuture
-                : failedClosed();
+        return enqueueClear(clear) ? clear.clearFuture : failedClosed();
     }
 
     /**
@@ -251,9 +341,27 @@ public final class ParticipantAudioOutput implements AudioOutput {
     @Override
     public CompletableFuture<PlaybackFinishedEvent> clearBufferAndWait() {
         ClearOp clear = new ClearOp(true);
-        return enqueue(new Cmd(() -> handleClear(clear), clear::fail, null, false))
-                ? clear.strongFuture
-                : failedClosed();
+        return enqueueClear(clear) ? clear.strongFuture : failedClosed();
+    }
+
+    /**
+     * Advances and revokes the active playback generation under {@code stateLock} at clear
+     * admission so suspended old TTS producers cannot sneak a frame into the next generation.
+     */
+    private boolean enqueueClear(ClearOp clear) {
+        Cmd cmd = new Cmd(() -> handleClear(clear), clear::fail, null, false);
+        stateLock.lock();
+        try {
+            if (!accepting) {
+                return false;
+            }
+            long nextGeneration = ++activePlaybackGeneration;
+            lastRevokedGeneration = nextGeneration - 1L;
+            commands.offer(cmd);
+            return true;
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     /** Pauses playout non-destructively and retains unplayed audio for zero-duplicate resume. */
@@ -356,9 +464,10 @@ public final class ParticipantAudioOutput implements AudioOutput {
         CancellationException cancellation = closedCancellation();
         drainQueuedCommands(cancellation);
         subscribed.completeExceptionally(cancellation);
-        trackId.completeExceptionally(cancellation);
+        trackIdRef.get().completeExceptionally(cancellation);
         pipeline.clear();
         replayBuffer.clear();
+        segmentQueuedDurationNanos = 0L;
         closeDone.complete(null);
     }
 
@@ -440,7 +549,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private void failOwner(Throwable failure) {
         Throwable cause = Exceptions.unwrap(failure);
         subscribed.completeExceptionally(cause);
-        trackId.completeExceptionally(cause);
+        trackIdRef.get().completeExceptionally(cause);
         stateLock.lock();
         try {
             accepting = false;
@@ -462,32 +571,13 @@ public final class ParticipantAudioOutput implements AudioOutput {
         closing = true;
         state = State.CLOSED;
         reconcileKind = ReconcileKind.NONE;
-        paused = false;
-        cancelReconcileTimer();
-        CancellationException cancellation = closedCancellation();
+        sourceRecoveryEpoch++;
+        cancelSubscriberTimer();
         drainQueuedCommands(terminalCause);
-        while (!pending.isEmpty()) {
-            pending.pollFirst().fail(terminalCause);
-        }
-        for (CaptureOp capture : List.copyOf(activeCaptures)) {
-            completeCapture(capture, terminalCause);
-        }
-        activeCaptures.clear();
-        inFlight.clear();
-        failSegmentWaiters(terminalCause);
-        playoutWaitTracker.failAll(terminalCause);
-        if (pendingBarrierFuture != null) {
-            pendingBarrierFuture.completeExceptionally(terminalCause);
-            pendingBarrierFuture = null;
-        }
-        if (pendingResumeFuture != null) {
-            pendingResumeFuture.completeExceptionally(terminalCause);
-            pendingResumeFuture = null;
-        }
+        retireGeneration(terminalCause, true, true);
         subscribed.completeExceptionally(terminalCause);
-        trackId.completeExceptionally(terminalCause);
+        trackIdRef.get().completeExceptionally(terminalCause);
         pipeline.close();
-        replayBuffer.clear();
         PublicationPort oldPublication = publication;
         publication = null;
         if (oldPublication != null) {
@@ -500,11 +590,77 @@ public final class ParticipantAudioOutput implements AudioOutput {
         closeQuietly(source);
         source = null;
         queuedDurationSeconds = 0.0;
+        segmentQueuedDurationNanos = 0L;
         playhead.close();
-        if (cancellation != terminalCause && !closeDone.isDone()) {
-            closeDone.complete(null);
+        closeDone.complete(null);
+    }
+
+    /**
+     * Retires the current logical playback generation in one place so clear timeouts, pause
+     * timeouts, and close settle every capture, waiter, pause/resume future, and barrier without
+     * stranding callers.
+     */
+    private void retireGeneration(Throwable cause, boolean failAllWaiters, boolean clearPending) {
+        revokeActiveGeneration();
+        paused = false;
+        cancelReconcileTimer();
+        if (clearPending) {
+            while (!pending.isEmpty()) {
+                pending.pollFirst().fail(cause);
+            }
+        }
+        for (CaptureOp capture : List.copyOf(activeCaptures)) {
+            completeCapture(capture, cause);
+        }
+        activeCaptures.clear();
+        inFlight.clear();
+        if (failAllWaiters) {
+            for (SegmentWaitEntry entry : List.copyOf(segmentWaiters)) {
+                if (entry.waiter != null && !entry.waiter.done) {
+                    playoutWaitTracker.completeExceptionally(entry.waiter, cause);
+                } else {
+                    entry.callerFuture.completeExceptionally(cause);
+                }
+                segmentWaiters.remove(entry);
+            }
+            playoutWaitTracker.failAll(cause);
         } else {
-            closeDone.complete(null);
+            failSegmentWaiters(cause);
+            completeClearedPlayouts(cause);
+        }
+        if (pendingBarrierFuture != null) {
+            pendingBarrierFuture.completeExceptionally(cause);
+            pendingBarrierFuture = null;
+        }
+        if (pendingResumeFuture != null) {
+            pendingResumeFuture.completeExceptionally(cause);
+            pendingResumeFuture = null;
+        }
+        pipeline.clear();
+        resetSegmentState();
+        queuedDurationSeconds = 0.0;
+        segmentQueuedDurationNanos = 0L;
+    }
+
+    private void revokeActiveGeneration() {
+        stateLock.lock();
+        try {
+            long nextGeneration = ++activePlaybackGeneration;
+            lastRevokedGeneration = nextGeneration - 1L;
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    private boolean isCaptureGenerationRevoked(CaptureOp capture) {
+        if (capture.playbackGeneration == UNFENCED_GENERATION) {
+            return false;
+        }
+        stateLock.lock();
+        try {
+            return capture.playbackGeneration <= lastRevokedGeneration;
+        } finally {
+            stateLock.unlock();
         }
     }
 
@@ -581,13 +737,18 @@ public final class ParticipantAudioOutput implements AudioOutput {
         }
         try {
             publication = result;
-            trackId.complete(result.trackId());
+            trackIdRef.get().complete(result.trackId());
+            long subEpoch = sourceRecoveryEpoch;
             CompletableFuture<Void> subscription = Objects.requireNonNull(
                     result.waitForSubscription(), "waitForSubscription future");
+            if (!subscription.isDone()) {
+                scheduleSubscriberTimeout(subEpoch, false);
+            }
             subscription.whenComplete((ignored, subscriptionFailure) -> enqueue(Cmd.control(() -> {
-                if (closing) {
+                if (closing || subEpoch != sourceRecoveryEpoch) {
                     return;
                 }
+                cancelSubscriberTimer();
                 if (subscriptionFailure != null) {
                     failOwner(subscriptionFailure);
                     return;
@@ -636,6 +797,10 @@ public final class ParticipantAudioOutput implements AudioOutput {
         if (capture.done) {
             return;
         }
+        if (isCaptureGenerationRevoked(capture)) {
+            completeCapture(capture, revokedGeneration());
+            return;
+        }
         activeCaptures.add(capture);
         try {
             List<AudioFrame> frames =
@@ -643,6 +808,10 @@ public final class ParticipantAudioOutput implements AudioOutput {
             for (AudioFrame frame : frames) {
                 if (closing) {
                     completeCapture(capture, closedCancellation());
+                    return;
+                }
+                if (isCaptureGenerationRevoked(capture)) {
+                    completeCapture(capture, revokedGeneration());
                     return;
                 }
                 submitFrame(capture, frame, true);
@@ -668,9 +837,10 @@ public final class ParticipantAudioOutput implements AudioOutput {
         }
         long samples = frame.samplesPerChannel();
         generationCapturedSamples += samples;
+        ReplayableAudioBuffer.Slot replaySlot = recordInSegment ? replayBuffer.reserve(frame) : null;
         AudioSourcePort activeSource = source;
         NativeCapture nativeCapture = new NativeCapture(
-                capture, generation, activeSource, frame, samples, recordInSegment);
+                capture, generation, activeSource, frame, samples, recordInSegment, replaySlot);
         inFlight.add(nativeCapture);
         CompletableFuture<Void> future;
         try {
@@ -680,6 +850,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
             future = CompletableFuture.failedFuture(failure);
         }
         queuedDurationSeconds = activeSource.queuedDurationSeconds();
+        updateQueuedDuration();
         if (future.isDone()) {
             Throwable immediateFailure = null;
             try {
@@ -706,14 +877,19 @@ public final class ParticipantAudioOutput implements AudioOutput {
             if (nativeCapture.generation == generation && (capture == null || !capture.done)) {
                 generationSubmittedSamples += nativeCapture.samples;
                 if (nativeCapture.recordInSegment) {
-                    acceptIntoSegment(nativeCapture.frame, nativeCapture.samples);
+                    acceptIntoSegment(nativeCapture.replaySlot, nativeCapture.samples);
                 }
             } else if (nativeCapture.recordInSegment
                     && state == State.RECONCILING
                     && reconcileKind == ReconcileKind.PAUSE) {
-                acceptIntoSegment(nativeCapture.frame, nativeCapture.samples);
+                acceptIntoSegment(nativeCapture.replaySlot, nativeCapture.samples);
+            } else if (nativeCapture.replaySlot != null) {
+                replayBuffer.settle(nativeCapture.replaySlot, false);
             }
         } else {
+            if (nativeCapture.replaySlot != null) {
+                replayBuffer.settle(nativeCapture.replaySlot, false);
+            }
             if (nativeCapture.generation == generation) {
                 generationCapturedSamples = Math.max(
                         0L, generationCapturedSamples - nativeCapture.samples);
@@ -723,13 +899,14 @@ public final class ParticipantAudioOutput implements AudioOutput {
             }
         }
         releasePlayhead();
+        updateQueuedDuration();
         if (capture != null && !capture.done) {
             capture.remaining--;
         }
     }
 
-    private void acceptIntoSegment(AudioFrame frame, long samples) {
-        replayBuffer.append(frame);
+    private void acceptIntoSegment(ReplayableAudioBuffer.Slot replaySlot, long samples) {
+        replayBuffer.settle(replaySlot, true);
         globalLogicalSubmittedSamples += samples;
         currentSegment = currentSegment.withAdditionalSamples(samples);
     }
@@ -807,6 +984,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
             source.clearQueue();
         }
         queuedDurationSeconds = 0.0;
+        segmentQueuedDurationNanos = 0L;
 
         boolean needReconcile = !inFlight.isEmpty();
         if (needReconcile) {
@@ -888,6 +1066,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
             source.clearQueue();
         }
         queuedDurationSeconds = 0.0;
+        segmentQueuedDurationNanos = 0L;
 
         if (!inFlight.isEmpty()) {
             state = State.RECONCILING;
@@ -988,8 +1167,9 @@ public final class ParticipantAudioOutput implements AudioOutput {
     }
 
     /**
-     * Fails the timed-out clear/pause barrier, destroys the wedged native AudioSource, isolates
-     * the old generation, and rebuilds + republishes a fresh AudioSource on the owner thread.
+     * Fails the timed-out clear/pause barrier, retires the active generation (settling every
+     * capture, waiter, pause/resume future, and barrier), destroys the wedged AudioSource, and
+     * rebuilds + republishes a fresh AudioSource on the owner thread.
      */
     private void handleReconcileTimeout(long barrierGeneration) {
         if (state != State.RECONCILING || barrierGeneration != generation || closing) {
@@ -998,21 +1178,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
         reconcileTimer = null;
         TimeoutException timeout = new TimeoutException(
                 "Previous native audio capture did not settle before the clear barrier timeout");
-        CompletableFuture<PlaybackFinishedEvent> barrier = pendingBarrierFuture;
-        pendingBarrierFuture = null;
-        if (barrier != null) {
-            barrier.completeExceptionally(timeout);
-        }
-        if (pendingResumeFuture != null) {
-            pendingResumeFuture.completeExceptionally(timeout);
-            pendingResumeFuture = null;
-        }
-        if (reconcileKind == ReconcileKind.PAUSE) {
-            paused = false;
-            failSegmentWaiters(timeout);
-        }
-        completeClearedPlayouts(timeout);
-
+        boolean failAllWaiters = reconcileKind == ReconcileKind.PAUSE;
+        retireGeneration(timeout, failAllWaiters, false);
         enterRecoveryState();
         rebuildSourceOnOwner();
     }
@@ -1021,14 +1188,23 @@ public final class ParticipantAudioOutput implements AudioOutput {
         state = State.RECOVERING;
         reconcileKind = ReconcileKind.NONE;
         generation++;
+        sourceRecoveryEpoch++;
+        recoveryAttempt = 0;
+        cancelSubscriberTimer();
         inFlight.clear();
         AudioSourcePort oldSource = source;
         source = null;
         PublicationPort oldPublication = publication;
         publication = null;
+        /* Replace a completed trackId future so captions after recovery use the new track ID. */
+        CompletableFuture<String> currentTrackId = trackIdRef.get();
+        if (currentTrackId.isDone()) {
+            trackIdRef.set(new CompletableFuture<>());
+        }
         closeQuietly(oldSource);
         unpublishQuietly(oldPublication);
         queuedDurationSeconds = 0.0;
+        segmentQueuedDurationNanos = 0L;
         pipeline.clear();
         resetSegmentState();
     }
@@ -1037,22 +1213,24 @@ public final class ParticipantAudioOutput implements AudioOutput {
         if (closing) {
             return;
         }
-        long recoveryGeneration = generation;
+        long recoveryEpoch = sourceRecoveryEpoch;
+        recoveryAttempt++;
+        AudioSourcePort candidate = null;
         try {
-            AudioSourcePort newSource = Objects.requireNonNull(
+            candidate = Objects.requireNonNull(
                     transport.createAudioSource(sampleRate, numChannels, QUEUE_SIZE_MS),
                     "createAudioSource returned null");
-            source = newSource;
+            source = candidate;
             CompletableFuture<PublicationPort> published = Objects.requireNonNull(
-                    transport.publishAudioTrack(newSource, LiveKitWire.AUDIO_TRACK_NAME),
+                    transport.publishAudioTrack(candidate, LiveKitWire.AUDIO_TRACK_NAME),
                     "publishAudioTrack future");
             if (published.isDone()) {
                 PublicationPort result = published.join();
-                handleRecoveredPublished(recoveryGeneration, result, null);
+                handleRecoveredPublished(recoveryEpoch, result, null);
             } else {
                 published.whenComplete((result, failure) -> {
                     Cmd cmd = new Cmd(
-                            () -> handleRecoveredPublished(recoveryGeneration, result, failure),
+                            () -> handleRecoveredPublished(recoveryEpoch, result, failure),
                             cause -> unpublishQuietly(result),
                             null,
                             false);
@@ -1062,42 +1240,66 @@ public final class ParticipantAudioOutput implements AudioOutput {
                 });
             }
         } catch (Throwable failure) {
-            LOGGER.warn("Audio output source recovery failed", failure);
-            failOwner(failure);
+            handleRecoveryFailure(recoveryEpoch, failure);
         }
     }
 
+    private void handleRecoveryFailure(long recoveryEpoch, Throwable failure) {
+        if (closing || recoveryEpoch != sourceRecoveryEpoch) {
+            return;
+        }
+        Throwable cause = Exceptions.unwrap(failure);
+        closeQuietly(source);
+        source = null;
+        if (recoveryAttempt < MAX_RECOVERY_ATTEMPTS) {
+            LOGGER.warn("Audio output source recovery attempt {} failed; retrying", recoveryAttempt, cause);
+            rebuildSourceOnOwner();
+            return;
+        }
+        LOGGER.warn("Audio output source recovery failed permanently after {} attempts",
+                recoveryAttempt, cause);
+        emitRecoveryOutcome(new RecoveryOutcome(false, cause));
+        failOwner(cause);
+    }
+
     private void handleRecoveredPublished(
-            long recoveryGeneration, PublicationPort result, Throwable failure) {
-        if (closing || recoveryGeneration != generation) {
+            long recoveryEpoch, PublicationPort result, Throwable failure) {
+        if (closing || recoveryEpoch != sourceRecoveryEpoch) {
             unpublishQuietly(result);
             return;
         }
         if (failure != null) {
-            failOwner(failure);
+            handleRecoveryFailure(recoveryEpoch, failure);
             return;
         }
         if (result == null) {
-            failOwner(new IllegalStateException("Missing audio publication during recovery"));
+            handleRecoveryFailure(
+                    recoveryEpoch,
+                    new IllegalStateException("Missing audio publication during recovery"));
             return;
         }
         try {
             publication = result;
+            trackIdRef.get().complete(result.trackId());
             CompletableFuture<Void> subscription = Objects.requireNonNull(
                     result.waitForSubscription(), "waitForSubscription future");
             if (subscription.isDone()) {
                 subscription.join();
                 subscribedFlag = true;
                 state = State.ACTIVE;
+                emitRecoveryOutcome(new RecoveryOutcome(true, null));
                 drainPending();
             } else {
                 subscribedFlag = false;
                 state = State.ACTIVE;
+                scheduleSubscriberTimeout(recoveryEpoch, true);
+                emitRecoveryOutcome(new RecoveryOutcome(true, null));
                 subscription.whenComplete((ignored, subscriptionFailure) -> enqueue(
                         Cmd.control(() -> {
-                            if (closing || recoveryGeneration != generation) {
+                            if (closing || recoveryEpoch != sourceRecoveryEpoch) {
                                 return;
                             }
+                            cancelSubscriberTimer();
                             if (subscriptionFailure != null) {
                                 failOwner(subscriptionFailure);
                                 return;
@@ -1109,7 +1311,50 @@ public final class ParticipantAudioOutput implements AudioOutput {
                         })));
             }
         } catch (Throwable recoveryFailure) {
-            failOwner(recoveryFailure);
+            handleRecoveryFailure(recoveryEpoch, recoveryFailure);
+        }
+    }
+
+    private void scheduleSubscriberTimeout(long expectedEpoch, boolean duringRecovery) {
+        cancelSubscriberTimer();
+        ScheduledExecutorService scheduler = timer;
+        if (scheduler == null) {
+            return;
+        }
+        subscriberTimer = scheduler.schedule(
+                () -> enqueue(Cmd.control(() -> handleSubscriberTimeout(expectedEpoch, duringRecovery))),
+                subscriberWaitTimeoutMs,
+                TimeUnit.MILLISECONDS);
+    }
+
+    private void handleSubscriberTimeout(long expectedEpoch, boolean duringRecovery) {
+        if (closing || subscribedFlag || expectedEpoch != sourceRecoveryEpoch) {
+            return;
+        }
+        subscriberTimer = null;
+        TimeoutException timeout = new TimeoutException(
+                "Timed out waiting for remote audio subscriber after "
+                        + subscriberWaitTimeoutMs + "ms");
+        if (duringRecovery) {
+            emitRecoveryOutcome(new RecoveryOutcome(false, timeout));
+        }
+        failOwner(timeout);
+    }
+
+    private void cancelSubscriberTimer() {
+        if (subscriberTimer != null) {
+            subscriberTimer.cancel(false);
+            subscriberTimer = null;
+        }
+    }
+
+    private void emitRecoveryOutcome(RecoveryOutcome outcome) {
+        for (Consumer<RecoveryOutcome> listener : recoveryListeners) {
+            try {
+                listener.accept(outcome);
+            } catch (Throwable failure) {
+                LOGGER.warn("Audio recovery outcome listener failed", failure);
+            }
         }
     }
 
@@ -1270,6 +1515,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
         generationCapturedSamples = 0L;
         generationBaseSegmentSamples = 0L;
         pausedSegmentSamples = 0L;
+        segmentQueuedDurationNanos = 0L;
         playhead.reset();
     }
 
@@ -1305,7 +1551,21 @@ public final class ParticipantAudioOutput implements AudioOutput {
         long segmentPlayed = currentSegment.relativePlayedSamples(globalPlayedSamples);
         playhead.snapshot(segmentPlayed, sampleRate);
         replayBuffer.trimPlayedPrefix(segmentPlayed);
+        updateQueuedDuration();
         playhead.publish();
+    }
+
+    private void updateQueuedDuration() {
+        if (closing || state == State.CLOSED) {
+            segmentQueuedDurationNanos = 0L;
+            return;
+        }
+        long segmentPlayed = currentSegment.relativePlayedSamples(globalPlayedSamples);
+        long unplayedSamples = Math.max(
+                0L, (generationBaseSegmentSamples + generationCapturedSamples) - segmentPlayed);
+        long nativeQueuedSamples = Math.max(0L, Math.round(queuedDurationSeconds * sampleRate));
+        long effectiveSamples = Math.max(unplayedSamples, nativeQueuedSamples);
+        segmentQueuedDurationNanos = durationOfSamples(effectiveSamples).toNanos();
     }
 
     private void completeClearedPlayouts(Throwable failure) {
@@ -1344,6 +1604,10 @@ public final class ParticipantAudioOutput implements AudioOutput {
         return new CancellationException("Audio output is closed");
     }
 
+    private static CancellationException revokedGeneration() {
+        return new CancellationException("Audio output generation revoked");
+    }
+
     private static <T> CompletableFuture<T> failedClosed() {
         return CompletableFuture.failedFuture(closedCancellation());
     }
@@ -1374,14 +1638,16 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private static final class CaptureOp {
         private final AudioFrame frame;
         private final boolean flush;
+        private final long playbackGeneration;
         private final CompletableFuture<Void> future = new CompletableFuture<>();
         private boolean done;
         private int remaining;
         private Throwable failure;
 
-        private CaptureOp(AudioFrame frame, boolean flush) {
+        private CaptureOp(AudioFrame frame, boolean flush, long playbackGeneration) {
             this.frame = frame;
             this.flush = flush;
+            this.playbackGeneration = playbackGeneration;
         }
     }
 
@@ -1422,6 +1688,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
             AudioSourcePort source,
             AudioFrame frame,
             long samples,
-            boolean recordInSegment) {
+            boolean recordInSegment,
+            ReplayableAudioBuffer.Slot replaySlot) {
     }
 }

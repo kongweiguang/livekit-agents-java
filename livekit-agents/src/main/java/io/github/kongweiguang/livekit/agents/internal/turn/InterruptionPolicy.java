@@ -30,7 +30,14 @@ public final class InterruptionPolicy {
         this.backchannelPolicy = Objects.requireNonNull(backchannelPolicy, "backchannelPolicy");
     }
 
-    /** Evaluates the current overlap state against {@link InterruptionOptions} and backchannel cues. */
+    /**
+     * Evaluates the current overlap state against {@link InterruptionOptions} and backchannel cues.
+     *
+     * <p>Backchannel classification runs independently of {@code minDuration}/{@code minWords} so
+     * short finished acknowledgements (e.g. "嗯", "uh-huh") are discarded rather than becoming
+     * ordinary user turns (P1-06). Explicit interruption vocabulary (e.g. "stop", "停") bypasses
+     * {@code minWords} suppression and confirms immediately once {@code minDuration} is met.
+     */
     public Decision evaluate(Context context) {
         Objects.requireNonNull(context, "context");
         TurnController.ActiveInterruption active = context.active();
@@ -40,14 +47,15 @@ public final class InterruptionPolicy {
             return Decision.none("interruption_disabled");
         }
         InterruptionOptions options = active.options();
+        Assessment assessment = backchannelPolicy.evaluate(
+                context.transcript(),
+                context.speechDuration(),
+                context.backchannelProbability(),
+                context.sinceAgentSpeechStart(),
+                context.untilAgentSpeechEnd(),
+                options);
 
         if (context.inPausedCandidate()) {
-            Assessment assessment = backchannelPolicy.evaluate(
-                    context.transcript(),
-                    context.speechDuration(),
-                    context.backchannelProbability(),
-                    context.sinceAgentSpeechStart(),
-                    options);
             if (!context.speechActive() && assessment.verdict() == Verdict.BACKCHANNEL) {
                 return new Decision(Action.RESUME_FALSE_INTERRUPTION, assessment, "backchannel");
             }
@@ -62,28 +70,27 @@ public final class InterruptionPolicy {
             return Decision.none("awaiting_pause_resolution");
         }
 
-        if (context.speechDuration().compareTo(options.minDuration()) < 0) {
-            return Decision.none("below_min_duration");
-        }
-        if (options.minWords() > 0 && context.wordCount() < options.minWords()) {
-            return Decision.none("below_min_words");
-        }
-
-        Assessment assessment = backchannelPolicy.evaluate(
-                context.transcript(),
-                context.speechDuration(),
-                context.backchannelProbability(),
-                context.sinceAgentSpeechStart(),
-                options);
-
-        if (!options.resumeFalseInterruption()) {
-            return new Decision(
-                    Action.CONFIRM_INTERRUPTION, assessment, "immediate_interruption");
-        }
-
         if (!context.speechActive() && assessment.verdict() == Verdict.BACKCHANNEL) {
             return new Decision(
                     Action.IGNORE_BACKCHANNEL, assessment, "ended_as_backchannel");
+        }
+
+        boolean isExplicitInterrupt = assessment.verdict() == Verdict.NOT_BACKCHANNEL
+                && "explicit_interrupt".equals(assessment.reason());
+
+        if (context.speechDuration().compareTo(options.minDuration()) < 0) {
+            return Decision.none("below_min_duration");
+        }
+        if (options.minWords() > 0 && context.wordCount() < options.minWords()
+                && !isExplicitInterrupt) {
+            return Decision.none("below_min_words");
+        }
+
+        if (!options.resumeFalseInterruption() || isExplicitInterrupt) {
+            return new Decision(
+                    Action.CONFIRM_INTERRUPTION,
+                    assessment,
+                    isExplicitInterrupt ? "explicit_interrupt" : "immediate_interruption");
         }
 
         return new Decision(Action.PAUSE_CANDIDATE, assessment, "candidate_pause");
@@ -101,6 +108,7 @@ public final class InterruptionPolicy {
                 context.speechDuration(),
                 context.backchannelProbability(),
                 context.sinceAgentSpeechStart(),
+                context.untilAgentSpeechEnd(),
                 active.options());
         if (context.speechActive() || assessment.verdict() == Verdict.NOT_BACKCHANNEL) {
             return new Decision(
@@ -139,7 +147,32 @@ public final class InterruptionPolicy {
             boolean speechActive,
             boolean inPausedCandidate,
             OptionalDouble backchannelProbability,
-            Duration sinceAgentSpeechStart) {
+            Duration sinceAgentSpeechStart,
+            Duration untilAgentSpeechEnd) {
+
+        /** Convenience constructor omitting trailing remaining-audio duration. */
+        public Context(
+                TurnController.ActiveInterruption active,
+                boolean reliableVad,
+                Duration speechDuration,
+                int wordCount,
+                String transcript,
+                boolean speechActive,
+                boolean inPausedCandidate,
+                OptionalDouble backchannelProbability,
+                Duration sinceAgentSpeechStart) {
+            this(
+                    active,
+                    reliableVad,
+                    speechDuration,
+                    wordCount,
+                    transcript,
+                    speechActive,
+                    inPausedCandidate,
+                    backchannelProbability,
+                    sinceAgentSpeechStart,
+                    null);
+        }
     }
 
     public record Decision(Action action, Assessment backchannelAssessment, String reason) {

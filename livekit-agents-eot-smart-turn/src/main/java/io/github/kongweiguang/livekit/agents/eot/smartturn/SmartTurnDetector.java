@@ -16,6 +16,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
@@ -26,11 +28,15 @@ import org.slf4j.LoggerFactory;
  *
  * <p>One {@code SmartTurnDetector} owns a single thread-safe {@link OrtSmartTurnModel} session and
  * immutable {@link WhisperFeatureExtractor}, sharing them across all concurrent {@link
- * SmartTurnStream} instances with zero duplicate model memory. Each stream maintains its own
- * 16 kHz mono normalizer, bounded 8-second ring buffer, and generation-tagged cancellation state.
+ * SmartTurnStream} instances with zero duplicate model memory. Inference admission is bounded
+ * detector-wide by a fair {@link Semaphore} sized to {@link
+ * SmartTurnOptions#maxConcurrentInferences()} so queued or cancelled requests do not allocate PCM
+ * copies, FFT scratch buffers, or saturate native CPU threads. Each stream maintains its own
+ * 16 kHz mono normalizer, bounded ring buffer, and generation-tagged cancellation state.
  */
 public final class SmartTurnDetector implements TurnDetector {
     private static final Logger LOGGER = LoggerFactory.getLogger(SmartTurnDetector.class);
+    private static final long PERMIT_POLL_MILLIS = 10L;
 
     public static final String MODEL_NAME = "smart-turn-v3.2-cpu";
 
@@ -38,6 +44,7 @@ public final class SmartTurnDetector implements TurnDetector {
     private final OrtSmartTurnModel model;
     private final WhisperFeatureExtractor featureExtractor;
     private final InferenceBackend inferenceBackend;
+    private final Semaphore inferencePermits;
     private final ReentrantLock lifecycleLock = new ReentrantLock();
     private final Set<SmartTurnStream> activeStreams = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -56,6 +63,7 @@ public final class SmartTurnDetector implements TurnDetector {
         this.model = model;
         this.featureExtractor = Objects.requireNonNull(featureExtractor, "featureExtractor");
         this.inferenceBackend = Objects.requireNonNull(inferenceBackend, "inferenceBackend");
+        this.inferencePermits = new Semaphore(options.maxConcurrentInferences(), true);
     }
 
     /**
@@ -95,7 +103,7 @@ public final class SmartTurnDetector implements TurnDetector {
 
     /**
      * Downloads the model into {@code cacheRoot} using {@code downloader} with cooperative
-     * cancellation, then loads it with default options.
+     * cancellation, then loads it with default options sharing the downloader's expected SHA-256.
      */
     public static SmartTurnDetector downloadAndLoad(
             Path cacheRoot,
@@ -106,7 +114,10 @@ public final class SmartTurnDetector implements TurnDetector {
         Objects.requireNonNull(downloader, "downloader");
         Objects.requireNonNull(cancellationToken, "cancellationToken");
         Path modelFile = downloader.download(cacheRoot, cancellationToken);
-        return fromModelFile(modelFile);
+        return builder()
+                .modelFile(modelFile)
+                .expectedSha256(downloader.expectedSha256())
+                .build();
     }
 
     /** Loads a {@code SmartTurnDetector} from validated {@link SmartTurnOptions}. */
@@ -148,7 +159,12 @@ public final class SmartTurnDetector implements TurnDetector {
         return new Capabilities(true, false, false, SmartTurnOptions.SUPPORTED_SAMPLE_RATE);
     }
 
-    /** Opens an isolated per-session stream sharing this detector's underlying ONNX model. */
+    /**
+     * Opens an isolated per-session stream sharing this detector's underlying ONNX model.
+     *
+     * <p>The stream is registered in {@code activeStreams} before attaching its cancellation hook
+     * so concurrent cancellation during open always unregisters the stream cleanly.
+     */
     @Override
     public SmartTurnStream openStream(
             StreamOptions streamOptions, CancellationToken cancellationToken) {
@@ -164,11 +180,19 @@ public final class SmartTurnDetector implements TurnDetector {
             SmartTurnStream stream =
                     new SmartTurnStream(this, options, streamOptions, cancellationToken);
             activeStreams.add(stream);
-            if (cancellationToken.isCancelled()) {
+            try {
+                stream.attachCancellation();
+                if (cancellationToken.isCancelled() || stream.isClosed()) {
+                    stream.close();
+                    activeStreams.remove(stream);
+                    throw new CancellationException("Operation cancelled");
+                }
+                return stream;
+            } catch (Throwable failure) {
+                activeStreams.remove(stream);
                 stream.close();
-                throw new CancellationException("Operation cancelled");
+                throw failure;
             }
-            return stream;
         } finally {
             lifecycleLock.unlock();
         }
@@ -177,6 +201,11 @@ public final class SmartTurnDetector implements TurnDetector {
     /** Returns {@code true} after {@link #close()} has been invoked. */
     public boolean isClosed() {
         return closed.get();
+    }
+
+    /** Package-private test seam asserting closed or cancelled streams never leak in registry. */
+    int activeStreamCount() {
+        return activeStreams.size();
     }
 
     /**
@@ -206,6 +235,35 @@ public final class SmartTurnDetector implements TurnDetector {
         if (model != null) {
             model.close();
         }
+    }
+
+    /**
+     * Cooperatively acquires one detector-wide inference permit before expensive PCM snapshot and
+     * Whisper feature allocations, aborting promptly when the request, stream, or detector closes.
+     */
+    boolean acquireInferencePermit(
+            CancellationToken.Source requestSource, AtomicBoolean streamClosed) {
+        while (true) {
+            if (requestSource.isCancelled() || streamClosed.get() || closed.get()) {
+                return false;
+            }
+            try {
+                if (inferencePermits.tryAcquire(PERMIT_POLL_MILLIS, TimeUnit.MILLISECONDS)) {
+                    if (requestSource.isCancelled() || streamClosed.get() || closed.get()) {
+                        inferencePermits.release();
+                        return false;
+                    }
+                    return true;
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+    }
+
+    void releaseInferencePermit() {
+        inferencePermits.release();
     }
 
     float[] extractFeatures(short[] pcm16) {
@@ -264,50 +322,82 @@ public final class SmartTurnDetector implements TurnDetector {
             return this;
         }
 
+        /** Sets the ONNX Runtime intra-op thread count per inference call. */
         public Builder intraOpThreads(int intraOpThreads) {
             options.intraOpThreads(intraOpThreads);
             return this;
         }
 
+        /**
+         * Sets the detector-wide maximum number of concurrent inferences permitted before callers
+         * wait cooperatively (and before PCM/FFT buffers are allocated).
+         */
+        public Builder maxConcurrentInferences(int maxConcurrentInferences) {
+            options.maxConcurrentInferences(maxConcurrentInferences);
+            return this;
+        }
+
+        /** Sets the expected SHA-256 hex digest, propagated into any configured downloader. */
         public Builder expectedSha256(String expectedSha256) {
             options.expectedSha256(expectedSha256);
             return this;
         }
 
+        /** Sets the directory containing {@value SmartTurnOptions#DEFAULT_MODEL_FILENAME}. */
         public Builder modelDirectory(Path modelDirectory) {
             options.modelDirectory(modelDirectory);
             return this;
         }
 
+        /** Sets an explicit ONNX model file path, overriding {@link #modelDirectory(Path)}. */
         public Builder modelFile(Path modelFile) {
             options.modelFile(modelFile);
             return this;
         }
 
+        /** Sets the downloader used by {@link #build()} to fetch or validate the model artifact. */
         public Builder downloader(SmartTurnModelDownloader downloader) {
             this.downloader = downloader;
             return this;
         }
 
+        /** Sets the cooperative cancellation token used during model download in {@link #build()}. */
         public Builder cancellationToken(CancellationToken cancellationToken) {
             this.cancellationToken =
                     Objects.requireNonNull(cancellationToken, "cancellationToken");
             return this;
         }
 
-        /** Builds options, downloads the model if a downloader was provided, and loads ONNX. */
+        /**
+         * Builds options, propagates {@link #expectedSha256(String)} between builder and
+         * downloader so both enforce the exact same integrity expectation, downloads if needed,
+         * and loads ONNX.
+         */
         public SmartTurnDetector build() throws IOException {
             SmartTurnOptions builtOptions = options.build();
             if (downloader == null) {
                 return load(builtOptions);
             }
-            Path modelPath = builtOptions.resolvedModelFile();
-            if (modelPath != null) {
-                modelPath = downloader.downloadToFile(modelPath, cancellationToken);
-            } else {
-                modelPath = downloader.downloadToDefaultCache(cancellationToken);
+            SmartTurnModelDownloader effectiveDownloader = downloader;
+            SmartTurnOptions effectiveOptions = builtOptions;
+            if (builtOptions.expectedSha256() != null) {
+                if (!builtOptions.expectedSha256().equals(downloader.expectedSha256())) {
+                    effectiveDownloader = downloader.toBuilder()
+                            .expectedSha256(builtOptions.expectedSha256())
+                            .build();
+                }
+            } else if (downloader.expectedSha256() != null) {
+                effectiveOptions = builtOptions.toBuilder()
+                        .expectedSha256(downloader.expectedSha256())
+                        .build();
             }
-            SmartTurnOptions resolved = builtOptions.toBuilder().modelFile(modelPath).build();
+            Path modelPath = effectiveOptions.resolvedModelFile();
+            if (modelPath != null) {
+                modelPath = effectiveDownloader.downloadToFile(modelPath, cancellationToken);
+            } else {
+                modelPath = effectiveDownloader.downloadToDefaultCache(cancellationToken);
+            }
+            SmartTurnOptions resolved = effectiveOptions.toBuilder().modelFile(modelPath).build();
             return load(resolved);
         }
     }

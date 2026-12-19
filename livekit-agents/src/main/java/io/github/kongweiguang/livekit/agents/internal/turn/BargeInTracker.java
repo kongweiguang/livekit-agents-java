@@ -18,6 +18,7 @@ import java.util.ArrayDeque;
 import java.util.Objects;
 import java.util.OptionalDouble;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 
 /**
  * Loop-confined barge-in evaluator, false-interruption pause/resume tracker, and barrier-ordered
@@ -27,8 +28,21 @@ import java.util.concurrent.CompletableFuture;
  * speech durations ({@code speechDuration} / {@code rawAccumulatedSpeech}) advance tracked speech;
  * wall-clock silence is never added. Wall-clock timers run only in STT-only (no VAD) mode or for
  * {@link InterruptionOptions#falseInterruptionTimeout()} while paused.
+ *
+ * <p>Fixes P0-04: leaving {@code PAUSED_CANDIDATE} always resolves the paused playback generation
+ * explicitly via {@link #releaseCandidateOnTurnEnd(boolean, boolean)} (resume on clear/empty
+ * completion, confirm on non-empty commit or shutdown abort) so the audio owner can never remain
+ * suspended indefinitely.
  */
 final class BargeInTracker {
+    /** Explicit outcome returned after evaluating a transcript against barge-in/backchannel policy. */
+    enum TranscriptOutcome {
+        NONE,
+        PAUSED,
+        CONFIRMED,
+        BACKCHANNEL_DISCARDED
+    }
+
     private final SessionLoop loop;
     private final Clock clock;
     private final InterruptionSource interruptionSource;
@@ -39,6 +53,7 @@ final class BargeInTracker {
 
     private boolean reliableVad;
     private Runnable onBackchannelDiscarded;
+    private Supplier<Duration> remainingAgentAudioSupplier;
 
     private boolean active;
     private boolean speechEnded;
@@ -96,6 +111,11 @@ final class BargeInTracker {
 
     void setOnBackchannelDiscarded(Runnable onBackchannelDiscarded) {
         this.onBackchannelDiscarded = onBackchannelDiscarded;
+    }
+
+    /** Supplies remaining queued/in-flight agent audio duration for {@code backchannelBoundaryEnd}. */
+    void setRemainingAgentAudioSupplier(Supplier<Duration> supplier) {
+        this.remainingAgentAudioSupplier = supplier;
     }
 
     void onAgentSpeechStart(Instant startedAt) {
@@ -192,8 +212,16 @@ final class BargeInTracker {
 
     /** Evaluates the effective policy and performs at most one interruption transition per generation. */
     void evaluate() {
+        evaluateOutcome();
+    }
+
+    /**
+     * Evaluates the effective policy and returns the explicit transition outcome so callers can
+     * abort further transcript mutation when a backchannel is discarded (P1-06).
+     */
+    TranscriptOutcome evaluateOutcome() {
         if (!active || closed) {
-            return;
+            return TranscriptOutcome.NONE;
         }
         if (!speechEnded && !reliableVad) {
             update(Duration.ZERO);
@@ -201,16 +229,56 @@ final class BargeInTracker {
         ActiveInterruption activePolicy = interruptionSource.active();
         if (activePolicy == null) {
             if (inPausedCandidate) {
-                cancelPauseCandidateState();
+                releaseCandidateOnTurnEnd(false, false);
             }
-            return;
+            return TranscriptOutcome.NONE;
         }
         if (lastInterruptedGeneration == activePolicy.speechGeneration()) {
-            return;
+            return TranscriptOutcome.NONE;
         }
 
         Decision decision = policy.evaluate(buildContext(activePolicy));
-        applyDecision(activePolicy, decision);
+        return applyDecision(activePolicy, decision);
+    }
+
+    /**
+     * Explicitly resolves any active {@code PAUSED_CANDIDATE} before clearing or ending a turn
+     * (P0-04).
+     *
+     * <p>When {@code isClosing} is true, confirms/aborts the paused generation best-effort so the
+     * output owner cannot stay paused during shutdown. Otherwise, non-empty turns confirm the
+     * interruption and empty/cleared turns resume the paused playback generation.
+     */
+    void releaseCandidateOnTurnEnd(boolean hasTranscript, boolean isClosing) {
+        if (!inPausedCandidate) {
+            return;
+        }
+        ActiveInterruption activePolicy = interruptionSource.active();
+        long generation = pausedCandidateGeneration != Long.MIN_VALUE
+                ? pausedCandidateGeneration
+                : (activePolicy != null ? activePolicy.speechGeneration() : Long.MIN_VALUE);
+        if (isClosing) {
+            cancelMinDurationTimer();
+            cancelPauseCandidateState();
+            if (generation != Long.MIN_VALUE) {
+                lastInterruptedGeneration = generation;
+                try {
+                    callbacks.onConfirmInterruption(generation);
+                } catch (Throwable ignored) {
+                    // Best-effort shutdown release so output owner cannot remain paused.
+                }
+            }
+            return;
+        }
+        if (hasTranscript) {
+            confirmPausedCandidate(generation);
+        } else {
+            cancelMinDurationTimer();
+            cancelPauseCandidateState();
+            if (generation != Long.MIN_VALUE) {
+                callbacks.onResumeFalseInterruption(generation);
+            }
+        }
     }
 
     /**
@@ -221,15 +289,20 @@ final class BargeInTracker {
         if (closed || !inPausedCandidate) {
             return;
         }
-        ActiveInterruption activePolicy = interruptionSource.active();
-        long targetGeneration = activePolicy != null
-                ? activePolicy.speechGeneration()
-                : pausedCandidateGeneration;
-        confirmPausedCandidate(targetGeneration);
+        releaseCandidateOnTurnEnd(true, false);
     }
 
     boolean isInPausedCandidate() {
         return inPausedCandidate;
+    }
+
+    /**
+     * Records the latest STT snapshot and evaluates interruption/backchannel policy, returning an
+     * explicit {@link TranscriptOutcome} so discarded backchannels cannot reopen a turn (P1-06).
+     */
+    TranscriptOutcome onTranscript(String text, boolean finalTranscript) {
+        recordTranscript(text, finalTranscript);
+        return evaluateOutcome();
     }
 
     /** Records the latest STT snapshot so interim corrections never inflate the word count. */
@@ -258,19 +331,28 @@ final class BargeInTracker {
 
     /** Dispatches a completed user turn directly or behind the oldest pending barrier. */
     void dispatchTurn(String text) {
-        dispatchTurn(0L, text);
+        dispatchTurn(0L, 0L, 0L, text);
     }
 
     /** Dispatches a turn carrying its monotonic id directly or behind the oldest pending barrier. */
     void dispatchTurn(long turnId, String text) {
+        dispatchTurn(turnId, 0L, 0L, text);
+    }
+
+    /**
+     * Dispatches a turn carrying its exact {@code (turnId, speechRevision, transcriptRevision)}
+     * identity directly or behind the oldest pending barrier so speculative snapshots can validate
+     * against the committed revision (P1-11).
+     */
+    void dispatchTurn(long turnId, long speechRevision, long transcriptRevision, String text) {
         if (closed) {
             return;
         }
         confirmPendingPauseCandidate();
         if (!pendingTurns.isEmpty() || !interruptionCompletion.isDone()) {
-            deferTurn(turnId, text);
+            deferTurn(turnId, speechRevision, transcriptRevision, text);
         } else {
-            callbacks.onTurnCompleted(turnId, text);
+            callbacks.onTurnCompleted(turnId, speechRevision, transcriptRevision, text);
         }
     }
 
@@ -280,10 +362,12 @@ final class BargeInTracker {
 
     /** Ends one utterance and clears attribution state while retaining generation/pending fences. */
     void end() {
+        if (inPausedCandidate) {
+            // Safety invariant: never silently discard a paused candidate without releasing it.
+            releaseCandidateOnTurnEnd(false, closed);
+        }
         cancelMinDurationTimer();
         cancelFalseInterruptionTimer();
-        inPausedCandidate = false;
-        pausedCandidateGeneration = Long.MIN_VALUE;
         active = false;
         speechEnded = false;
         startedAt = null;
@@ -302,12 +386,13 @@ final class BargeInTracker {
     }
 
     void close() {
+        releaseCandidateOnTurnEnd(false, true);
         closed = true;
         reset();
     }
 
-    private void applyDecision(ActiveInterruption activePolicy, Decision decision) {
-        switch (decision.action()) {
+    private TranscriptOutcome applyDecision(ActiveInterruption activePolicy, Decision decision) {
+        return switch (decision.action()) {
             case NONE -> {
                 if (!reliableVad
                         && !speechEnded
@@ -316,6 +401,7 @@ final class BargeInTracker {
                         && continuousDuration.compareTo(activePolicy.options().minDuration()) < 0) {
                     scheduleMinDurationTimer();
                 }
+                yield TranscriptOutcome.NONE;
             }
             case PAUSE_CANDIDATE -> {
                 inPausedCandidate = true;
@@ -325,6 +411,7 @@ final class BargeInTracker {
                 interruptionCompletion = Objects.requireNonNull(
                         callbacks.onPauseCandidate(activePolicy.speechGeneration()),
                         "onPauseCandidate() returned null");
+                yield TranscriptOutcome.PAUSED;
             }
             case CONFIRM_INTERRUPTION -> {
                 if (inPausedCandidate) {
@@ -337,6 +424,7 @@ final class BargeInTracker {
                             callbacks.onBargeInAsync(activePolicy.speechGeneration()),
                             "onBargeInAsync() returned null");
                 }
+                yield TranscriptOutcome.CONFIRMED;
             }
             case RESUME_FALSE_INTERRUPTION -> {
                 long generation = pausedCandidateGeneration != Long.MIN_VALUE
@@ -361,6 +449,7 @@ final class BargeInTracker {
                     onBackchannelDiscarded.run();
                 }
                 callbacks.onResumeFalseInterruption(generation);
+                yield TranscriptOutcome.BACKCHANNEL_DISCARDED;
             }
             case IGNORE_BACKCHANNEL -> {
                 String transcript = combinedTranscript();
@@ -370,8 +459,9 @@ final class BargeInTracker {
                 if (onBackchannelDiscarded != null) {
                     onBackchannelDiscarded.run();
                 }
+                yield TranscriptOutcome.BACKCHANNEL_DISCARDED;
             }
-        }
+        };
     }
 
     private void confirmPausedCandidate(long targetGeneration) {
@@ -399,6 +489,7 @@ final class BargeInTracker {
         if (sinceAgentStart != null && sinceAgentStart.isNegative()) {
             sinceAgentStart = Duration.ZERO;
         }
+        Duration untilAgentEnd = remainingAgentAudio();
         return new Context(
                 activePolicy,
                 reliableVad,
@@ -408,7 +499,19 @@ final class BargeInTracker {
                 active && !speechEnded,
                 inPausedCandidate,
                 backchannelProbability,
-                sinceAgentStart);
+                sinceAgentStart,
+                untilAgentEnd);
+    }
+
+    private Duration remainingAgentAudio() {
+        if (remainingAgentAudioSupplier == null) {
+            return null;
+        }
+        Duration remaining = remainingAgentAudioSupplier.get();
+        if (remaining == null) {
+            return null;
+        }
+        return remaining.isNegative() ? Duration.ZERO : remaining;
     }
 
     private String combinedTranscript() {
@@ -419,9 +522,10 @@ final class BargeInTracker {
         return current;
     }
 
-    private void deferTurn(long turnId, String text) {
+    private void deferTurn(long turnId, long speechRevision, long transcriptRevision, String text) {
         CompletableFuture<Void> completion = interruptionCompletion;
-        PendingAutomaticTurn pending = new PendingAutomaticTurn(turnId, text, completion);
+        PendingAutomaticTurn pending = new PendingAutomaticTurn(
+                turnId, speechRevision, transcriptRevision, text, completion);
         pendingTurns.addLast(pending);
         completion.whenComplete((ignored, failure) -> {
             try {
@@ -436,7 +540,11 @@ final class BargeInTracker {
         while (!pendingTurns.isEmpty() && pendingTurns.peekFirst().completion().isDone()) {
             PendingAutomaticTurn pending = pendingTurns.removeFirst();
             if (!closed) {
-                callbacks.onTurnCompleted(pending.turnId(), pending.text());
+                callbacks.onTurnCompleted(
+                        pending.turnId(),
+                        pending.speechRevision(),
+                        pending.transcriptRevision(),
+                        pending.text());
             }
         }
     }
@@ -510,7 +618,7 @@ final class BargeInTracker {
         }
         ActiveInterruption activePolicy = interruptionSource.active();
         if (activePolicy == null) {
-            cancelPauseCandidateState();
+            releaseCandidateOnTurnEnd(false, false);
             return;
         }
         Decision decision = policy.evaluateFalseInterruptionTimeout(buildContext(activePolicy));
@@ -568,6 +676,10 @@ final class BargeInTracker {
     }
 
     private record PendingAutomaticTurn(
-            long turnId, String text, CompletableFuture<Void> completion) {
+            long turnId,
+            long speechRevision,
+            long transcriptRevision,
+            String text,
+            CompletableFuture<Void> completion) {
     }
 }

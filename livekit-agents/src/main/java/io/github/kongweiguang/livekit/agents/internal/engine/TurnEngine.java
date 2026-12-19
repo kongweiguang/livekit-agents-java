@@ -63,6 +63,10 @@ public interface TurnEngine extends AutoCloseable {
     default void onHandoffAborted() {
     }
 
+    /** Releases per-generation engine bookkeeping once the scheduler finalizes a speech slot. */
+    default void onSpeechFinalized(long speechGeneration) {
+    }
+
     /** Changes the agent generation and drops input belonging to the previous activity. */
     void onAgentChanged(Agent agent, long activityGeneration);
 
@@ -123,6 +127,10 @@ public interface TurnEngine extends AutoCloseable {
         /** Resumes paused active speech back to running state. */
         default boolean resumeCurrentSpeech() {
             return false;
+        }
+
+        /** Requests clean session termination after an unrecoverable audio output failure (P0-01). */
+        default void requestFatalClose(Throwable cause) {
         }
     }
 

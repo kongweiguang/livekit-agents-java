@@ -17,14 +17,15 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Isolated per-session streaming audio state for {@link SmartTurnDetector}.
  *
  * <p>Each stream owns its own {@link AudioFormatNormalizer} (16 kHz mono), bounded {@link
- * PcmRingBuffer} sized for the 8-second model window plus prefix-padding headroom, monotonic and
- * turn-scoped sample counters, and an {@code inFlightRequests} cancellation registry.
+ * PcmRingBuffer} sized for the model window plus prefix-padding headroom, monotonic and
+ * turn-scoped sample coordinates, and an {@code inFlightRequests} cancellation registry.
  */
 public final class SmartTurnStream implements TurnDetector.Stream {
     static final Duration PREFIX_PADDING = Duration.ofMillis(500);
@@ -42,10 +43,12 @@ public final class SmartTurnStream implements TurnDetector.Stream {
     private final ConcurrentHashMap<Long, InFlightPrediction> inFlightRequests =
             new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean();
-    private final CancellationToken.Registration streamRegistration;
+    private final AtomicReference<CancellationToken.Registration> streamRegistration =
+            new AtomicReference<>();
 
     private long totalSamples;
     private long turnSamples;
+    private long turnStartSample = -1L;
     private boolean inTurn;
     private long activeTurnId = -1L;
     private long currentSpeechRevision;
@@ -63,13 +66,34 @@ public final class SmartTurnStream implements TurnDetector.Stream {
         this.streamCancellationToken =
                 Objects.requireNonNull(streamCancellationToken, "streamCancellationToken");
         this.sampleRate = options.sampleRate();
-        this.maxWindowSamples = options.maxWindowSeconds() * sampleRate;
+        this.maxWindowSamples = Math.multiplyExact(options.maxWindowSeconds(), sampleRate);
         this.prefixPaddingSamples = (int) AudioTimeline.toSamples(PREFIX_PADDING, sampleRate);
         int extraCapacity = Math.max(prefixPaddingSamples * 2, sampleRate);
         int ringCapacity = Math.addExact(maxWindowSamples, extraCapacity);
         this.normalizer = new AudioFormatNormalizer(sampleRate);
         this.ringBuffer = new PcmRingBuffer(sampleRate, ringCapacity);
-        this.streamRegistration = streamCancellationToken.onCancel(this::close);
+    }
+
+    /**
+     * Attaches the stream-level cancellation hook after registration in {@code activeStreams}.
+     *
+     * <p>Deferring this call out of the constructor closes the race where synchronous cancellation
+     * could attempt to unregister the stream before the detector finished inserting it.
+     */
+    void attachCancellation() {
+        CancellationToken.Registration registration =
+                streamCancellationToken.onCancel(this::close);
+        stateLock.lock();
+        try {
+            if (closed.get()) {
+                registration.close();
+                return;
+            }
+            CancellationToken.Registration previous = streamRegistration.getAndSet(registration);
+            closeQuietly(previous);
+        } finally {
+            stateLock.unlock();
+        }
     }
 
     /** Returns the stream options supplied when opening this stream. */
@@ -103,7 +127,11 @@ public final class SmartTurnStream implements TurnDetector.Stream {
 
     /**
      * Marks user speech start and, when entering a new turn, trims redundant pre-turn audio while
-     * retaining {@link #PREFIX_PADDING} before {@code boundary.elapsed()}.
+     * retaining at most {@link #PREFIX_PADDING} before the canonical turn start sample.
+     *
+     * <p>Accepts both canonical absolute timestamps (as emitted by {@code PipelineEngine}) and
+     * relative speech-duration offsets for {@code boundary.elapsed()}, preventing multi-second
+     * session timestamps from retaining prior-turn history.
      */
     @Override
     public void onUserSpeechStart(TurnDetector.SpeechBoundary boundary) {
@@ -115,14 +143,36 @@ public final class SmartTurnStream implements TurnDetector.Stream {
             }
             boolean isNewTurn = !inTurn || boundary.turnId() != activeTurnId;
             if (isNewTurn) {
+                long nextSample = ringBuffer.nextSampleIndex();
                 long elapsedSamples = AudioTimeline.toSamples(boundary.elapsed(), sampleRate);
-                long retainTarget =
-                        elapsedSamples > ringBuffer.capacitySamples() - prefixPaddingSamples
-                                ? ringBuffer.capacitySamples()
-                                : elapsedSamples + prefixPaddingSamples;
+                long boundarySample = boundary.sampleIndex();
+                long rawStartSample;
+                if (boundarySample > 0L) {
+                    long anchorSample = Math.min(boundarySample, nextSample);
+                    // Distinguish absolute session timestamps from relative speech durations so
+                    // long conversations never pull prior turns back into the inference window.
+                    boolean elapsedIsAbsoluteTimestamp =
+                            Math.abs(elapsedSamples - boundarySample) <= 1L;
+                    long relativeSpeechSamples = elapsedIsAbsoluteTimestamp
+                            ? 0L
+                            : Math.min(elapsedSamples, maxWindowSamples);
+                    rawStartSample = anchorSample - relativeSpeechSamples - prefixPaddingSamples;
+                } else {
+                    long retainLimit = Math.min(
+                            ringBuffer.size(),
+                            Math.min(elapsedSamples, maxWindowSamples) + prefixPaddingSamples);
+                    rawStartSample = nextSample - retainLimit;
+                }
+                long clampedStart = Math.max(
+                        ringBuffer.oldestSampleIndex(),
+                        Math.min(nextSample, rawStartSample));
+                long retainTarget = Math.min(
+                        ringBuffer.capacitySamples(),
+                        Math.max(0L, nextSample - clampedStart));
                 ringBuffer.retainTail((int) retainTarget);
                 inTurn = true;
                 activeTurnId = boundary.turnId();
+                turnStartSample = clampedStart;
                 turnSamples = ringBuffer.size();
             }
             speechActive = true;
@@ -152,8 +202,12 @@ public final class SmartTurnStream implements TurnDetector.Stream {
     }
 
     /**
-     * Snapshots up to the trailing {@code maxWindowSeconds} (8 s = 128,000 samples) under lock and
-     * runs Whisper Log-Mel + ONNX inference asynchronously on a virtual thread.
+     * Schedules an asynchronous Whisper Log-Mel + ONNX prediction constrained to the canonical turn
+     * sample window.
+     *
+     * <p>Any superseded in-flight predictions on this stream are cancelled before admission, and
+     * the detector-wide inference semaphore is acquired cooperatively <em>before</em> allocating
+     * the PCM snapshot or FFT scratch buffers.
      */
     @Override
     public CompletableFuture<TurnDetector.Prediction> predict(
@@ -170,7 +224,9 @@ public final class SmartTurnStream implements TurnDetector.Stream {
         CancellationToken.Source requestSource = CancellationToken.source();
         InFlightPrediction inFlight =
                 new InFlightPrediction(request.requestId(), requestSource, future);
-        short[] pcmSnapshot;
+        long snapshotStart;
+        long snapshotEnd;
+        List<InFlightPrediction> superseded;
 
         stateLock.lock();
         try {
@@ -182,17 +238,35 @@ public final class SmartTurnStream implements TurnDetector.Stream {
                 future.cancel(false);
                 return future;
             }
-            long end = ringBuffer.nextSampleIndex();
-            long start = Math.max(ringBuffer.oldestSampleIndex(), end - maxWindowSamples);
-            pcmSnapshot = ringBuffer.extractFrame(start, end).pcm16();
-
-            InFlightPrediction previous = inFlightRequests.put(request.requestId(), inFlight);
-            if (previous != null) {
-                previous.cancel();
+            snapshotEnd = ringBuffer.nextSampleIndex();
+            if (lastSpeechEndBoundary != null
+                    && lastSpeechEndBoundary.sampleIndex() > 0L
+                    && lastSpeechEndBoundary.turnId() == request.turnId()
+                    && lastSpeechEndBoundary.speechRevision() == request.speechRevision()) {
+                snapshotEnd = Math.min(snapshotEnd, lastSpeechEndBoundary.sampleIndex());
             }
+            snapshotStart = Math.max(ringBuffer.oldestSampleIndex(), snapshotEnd - maxWindowSamples);
+            if (inTurn && activeTurnId == request.turnId() && turnStartSample >= 0L) {
+                snapshotStart = Math.max(snapshotStart, turnStartSample);
+            }
+            if (request.turnSamples() > 0L) {
+                snapshotStart = Math.max(snapshotStart, snapshotEnd - request.turnSamples());
+            }
+            if (snapshotStart > snapshotEnd) {
+                snapshotStart = snapshotEnd;
+            }
+
+            // Cancel superseded predictions for this stream before admission so only the newest
+            // request competes for shared inference permits.
+            superseded = inFlightRequests.isEmpty()
+                    ? List.of()
+                    : List.copyOf(inFlightRequests.values());
+            inFlightRequests.clear();
+            inFlightRequests.put(request.requestId(), inFlight);
         } finally {
             stateLock.unlock();
         }
+        cancelAll(superseded);
 
         CancellationToken.Registration futureCancelReg = null;
         CancellationToken.Registration streamCancelReg = null;
@@ -222,12 +296,15 @@ public final class SmartTurnStream implements TurnDetector.Stream {
             CancellationToken.Registration finalFutureReg = futureCancelReg;
             CancellationToken.Registration finalStreamReg = streamCancelReg;
             CancellationToken.Registration finalCallerReg = callerCancelReg;
+            long finalStart = snapshotStart;
+            long finalEnd = snapshotEnd;
 
             Thread.ofVirtual()
                     .name("smart-turn-predict-" + request.requestId())
                     .start(() -> runPrediction(
                             request,
-                            pcmSnapshot,
+                            finalStart,
+                            finalEnd,
                             requestSource,
                             inFlight,
                             future,
@@ -270,6 +347,7 @@ public final class SmartTurnStream implements TurnDetector.Stream {
             inFlightRequests.clear();
             ringBuffer.clear();
             turnSamples = 0L;
+            turnStartSample = -1L;
             inTurn = false;
             activeTurnId = turnId;
             currentSpeechRevision = 0L;
@@ -285,6 +363,7 @@ public final class SmartTurnStream implements TurnDetector.Stream {
     @Override
     public void close() {
         List<InFlightPrediction> toCancel;
+        CancellationToken.Registration registration;
         stateLock.lock();
         try {
             if (!closed.compareAndSet(false, true)) {
@@ -292,10 +371,11 @@ public final class SmartTurnStream implements TurnDetector.Stream {
             }
             toCancel = List.copyOf(inFlightRequests.values());
             inFlightRequests.clear();
+            registration = streamRegistration.getAndSet(null);
         } finally {
             stateLock.unlock();
         }
-        closeQuietly(streamRegistration);
+        closeQuietly(registration);
         cancelAll(toCancel);
         detector.unregister(this);
     }
@@ -353,20 +433,55 @@ public final class SmartTurnStream implements TurnDetector.Stream {
         }
     }
 
+    long turnStartSample() {
+        stateLock.lock();
+        try {
+            return turnStartSample;
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
     private void runPrediction(
             TurnDetector.PredictionRequest request,
-            short[] pcmSnapshot,
+            long snapshotStart,
+            long snapshotEnd,
             CancellationToken.Source requestSource,
             InFlightPrediction inFlight,
             CompletableFuture<TurnDetector.Prediction> future,
             CancellationToken.Registration callerReg,
             CancellationToken.Registration streamReg,
             CancellationToken.Registration futureReg) {
+        boolean permitAcquired = false;
         try {
             if (isAborted(requestSource)) {
                 inFlightRequests.remove(request.requestId(), inFlight);
                 future.cancel(false);
                 return;
+            }
+            if (!detector.acquireInferencePermit(requestSource, closed)) {
+                inFlightRequests.remove(request.requestId(), inFlight);
+                future.cancel(false);
+                return;
+            }
+            permitAcquired = true;
+            if (isAborted(requestSource)) {
+                inFlightRequests.remove(request.requestId(), inFlight);
+                future.cancel(false);
+                return;
+            }
+            // Snapshot PCM only after admission so queued or cancelled requests allocate nothing.
+            short[] pcmSnapshot;
+            stateLock.lock();
+            try {
+                if (isAborted(requestSource)) {
+                    inFlightRequests.remove(request.requestId(), inFlight);
+                    future.cancel(false);
+                    return;
+                }
+                pcmSnapshot = ringBuffer.extractFrame(snapshotStart, snapshotEnd).pcm16();
+            } finally {
+                stateLock.unlock();
             }
             long startNanos = System.nanoTime();
             float[] features = detector.extractFeatures(pcmSnapshot);
@@ -401,6 +516,9 @@ public final class SmartTurnStream implements TurnDetector.Stream {
                 future.completeExceptionally(failure);
             }
         } finally {
+            if (permitAcquired) {
+                detector.releaseInferencePermit();
+            }
             closeQuietly(callerReg);
             closeQuietly(streamReg);
             closeQuietly(futureReg);

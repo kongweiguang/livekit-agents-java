@@ -111,9 +111,9 @@ public final class EndpointingPolicy {
     }
 
     /** Context describing pause-time signals that modulate the endpointing wait window. */
-    public record PauseContext(boolean extendToMaxDelay, boolean hasTranscript) {
+    public record PauseContext(boolean extendToMaxDelay) {
         public static PauseContext none() {
-            return new PauseContext(false, false);
+            return new PauseContext(false);
         }
     }
 

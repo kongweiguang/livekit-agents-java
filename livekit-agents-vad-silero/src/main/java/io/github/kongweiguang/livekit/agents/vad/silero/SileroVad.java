@@ -32,8 +32,8 @@ import org.slf4j.LoggerFactory;
  *
  * <p>One instance owns a single native {@code OrtSession} that is safely shared by concurrent
  * {@link #openStream(CancellationToken)} calls; every stream owns its RNN state, context buffers,
- * smoothing filter, resampler, and speech buffer. The bundled model is loaded directly from the
- * classpath as bytes so no temporary file extraction or cleanup is required.
+ * smoothing filter, and resampler. The bundled model is loaded directly from the classpath as bytes
+ * so no temporary file extraction or cleanup is required.
  *
  * <p>This module is independent of {@code livekit-agents} core: core remains zero-ONNX, while
  * applications opt in to this companion artifact when they want a noise-robust local VAD.
@@ -107,6 +107,9 @@ public final class SileroVad implements Vad, AutoCloseable {
     /**
      * Opens an independent stream. The caller's cancellation token aborts blocked events and
      * inference waits and is registered only for this stream's lifetime.
+     *
+     * <p>The stream is registered in {@code activeStreams} before attaching its cancellation hook
+     * so concurrent cancellation during open always removes the stream cleanly.
      */
     @Override
     public VadStream openStream(CancellationToken cancellationToken) {
@@ -123,14 +126,27 @@ public final class SileroVad implements Vad, AutoCloseable {
                     new SileroModelState(options.sampleRate()),
                     cancellationToken);
             activeStreams.add(stream);
-            if (cancellationToken.isCancelled()) {
+            try {
+                stream.attachCancellation();
+                if (cancellationToken.isCancelled() || stream.isClosed()) {
+                    stream.close();
+                    activeStreams.remove(stream);
+                    throw new CancellationException("Operation cancelled");
+                }
+                return stream;
+            } catch (Throwable failure) {
+                activeStreams.remove(stream);
                 stream.close();
-                throw new CancellationException("Operation cancelled");
+                throw failure;
             }
-            return stream;
         } finally {
             lifecycleLock.unlock();
         }
+    }
+
+    /** Package-private test seam asserting closed or cancelled streams never leak in registry. */
+    int activeStreamCount() {
+        return activeStreams.size();
     }
 
     /** Closes all streams and releases the native ONNX session; repeated calls are no-ops. */
@@ -253,16 +269,6 @@ public final class SileroVad implements Vad, AutoCloseable {
 
         public Builder minSilenceDuration(Duration minSilenceDuration) {
             options.minSilenceDuration(minSilenceDuration);
-            return this;
-        }
-
-        public Builder prefixPaddingDuration(Duration prefixPaddingDuration) {
-            options.prefixPaddingDuration(prefixPaddingDuration);
-            return this;
-        }
-
-        public Builder maxBufferedSpeech(Duration maxBufferedSpeech) {
-            options.maxBufferedSpeech(maxBufferedSpeech);
             return this;
         }
 

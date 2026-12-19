@@ -161,7 +161,15 @@ public final class CustomHttpAgentExample {
         SileroVad vad = SileroVad.load();
         TurnDetector turnDetector = null;
         try {
-            turnDetector = loadTurnDetector();
+            try {
+                turnDetector = loadTurnDetector();
+            } catch (Throwable failure) {
+                LOGGER.warn(
+                        "Failed to load SmartTurnDetector from {}; falling back to VAD mode",
+                        SMART_TURN_MODEL_DIR_ENV,
+                        unwrap(failure));
+                turnDetector = null;
+            }
             CustomHttpAgentExample example = new CustomHttpAgentExample(
                     asr,
                     llm,
@@ -240,7 +248,7 @@ public final class CustomHttpAgentExample {
                         .interruption(InterruptionOptions.builder()
                                 .enabled(true)
                                 .minDuration(Duration.ofMillis(400))
-                                .minWords(2)
+                                .minWords(0)
                                 .resumeFalseInterruption(true)
                                 .falseInterruptionTimeout(Duration.ofSeconds(2))
                                 .backchannelBoundary(Duration.ofSeconds(1), Duration.ofSeconds(1))

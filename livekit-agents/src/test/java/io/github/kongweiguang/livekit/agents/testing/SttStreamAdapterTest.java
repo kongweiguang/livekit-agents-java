@@ -276,6 +276,128 @@ class SttStreamAdapterTest {
         }
     }
 
+    /**
+     * P0-03 (B08): blocking batch ASR for utterance A while 4+ seconds of PCM stream for utterance
+     * B must never drop or trim B's beginning samples, even when ASR A completes before B's queued
+     * START_OF_SPEECH is processed.
+     */
+    @Test
+    void slowBatchAsrNeverDiscardsFourSecondNextUtteranceBeforeQueuedStart() throws Exception {
+        ScriptedVad vad = new ScriptedVad(new FakeClock());
+        RecordingBatchStt batch = new RecordingBatchStt();
+        int fourSeconds = 16_000 * 4;
+        short[] bSamples = new short[fourSeconds];
+        for (int i = 0; i < fourSeconds; i++) {
+            bSamples[i] = (short) ((i % 1000) + 1);
+        }
+
+        try (SttStream stream = Stt.adaptWithVad(batch, vad).openStream(
+                SttOptions.defaults(), CancellationToken.none())) {
+            ScriptedVad.ScriptedVadStream vadStream = vad.latestStream();
+
+            // Utterance A: [0, 3)
+            stream.pushFrame(frame(1, 2, 3));
+            awaitCondition(() -> vadStream.frames().size() == 1);
+            vadStream.emit(vadEvent(VadEvent.Type.START_OF_SPEECH, 3L, 0));
+            vadStream.emit(vadEvent(VadEvent.Type.END_OF_SPEECH, 3L, 0));
+            RecordingBatchStt.Call callA = batch.awaitCall();
+            assertThat(callA.audio.pcm16()).containsExactly((short) 1, (short) 2, (short) 3);
+
+            // While ASR A is blocked, push 4 full seconds of B BEFORE emitting B's START_OF_SPEECH.
+            int chunkSize = 1600;
+            for (int offset = 0; offset < fourSeconds; offset += chunkSize) {
+                short[] chunk = new short[chunkSize];
+                System.arraycopy(bSamples, offset, chunk, 0, chunkSize);
+                stream.pushFrame(AudioFrame.fromPcm16(chunk, 16_000, 1));
+            }
+            int expectedFrames = 1 + fourSeconds / chunkSize;
+            awaitCondition(() -> vadStream.frames().size() == expectedFrames);
+
+            // Complete ASR A BEFORE B's START_OF_SPEECH arrives (worst-case trim window).
+            callA.future.complete(new SpeechData("A"));
+            assertThat(next(stream).type()).isEqualTo(SpeechEvent.Type.START_OF_SPEECH);
+            assertThat(next(stream).type()).isEqualTo(SpeechEvent.Type.END_OF_SPEECH);
+            assertThat(next(stream).data().text()).isEqualTo("A");
+
+            // Now emit B's START and END; all 64,000 samples must be retained intact.
+            long totalSamples = 3L + fourSeconds;
+            vadStream.emit(vadEvent(VadEvent.Type.START_OF_SPEECH, totalSamples, 4_000));
+            vadStream.emit(vadEvent(VadEvent.Type.END_OF_SPEECH, totalSamples, 4_000));
+            RecordingBatchStt.Call callB = batch.awaitCall();
+            assertThat(callB.audio.samplesPerChannel()).isEqualTo(fourSeconds);
+            assertThat(callB.audio.pcm16()).isEqualTo(bSamples);
+            callB.future.complete(new SpeechData("B"));
+
+            stream.endInput();
+            awaitCondition(vadStream::inputEnded);
+            vadStream.complete();
+
+            List<SpeechEvent> rest = drain(stream);
+            assertThat(rest)
+                    .filteredOn(e -> e.type() == SpeechEvent.Type.FINAL_TRANSCRIPT)
+                    .extracting(e -> e.data().text())
+                    .containsExactly("B");
+        }
+    }
+
+    /**
+     * P0-03 (B08): decoupled segmentation emits B's boundaries and freezes its 4s segment even
+     * while ASR A remains blocked.
+     */
+    @Test
+    void decoupledSegmentationFreezesFourSecondUtteranceBWhileAsrABlocked() throws Exception {
+        ScriptedVad vad = new ScriptedVad(new FakeClock());
+        RecordingBatchStt batch = new RecordingBatchStt();
+        int fourSeconds = 16_000 * 4;
+        short[] bSamples = new short[fourSeconds];
+        for (int i = 0; i < fourSeconds; i++) {
+            bSamples[i] = (short) ((i % 700) + 10);
+        }
+
+        try (SttStream stream = Stt.adaptWithVad(batch, vad).openStream(
+                SttOptions.defaults(), CancellationToken.none())) {
+            ScriptedVad.ScriptedVadStream vadStream = vad.latestStream();
+
+            stream.pushFrame(frame(1, 2, 3));
+            awaitCondition(() -> vadStream.frames().size() == 1);
+            vadStream.emit(vadEvent(VadEvent.Type.START_OF_SPEECH, 3L, 0));
+            vadStream.emit(vadEvent(VadEvent.Type.END_OF_SPEECH, 3L, 0));
+            RecordingBatchStt.Call callA = batch.awaitCall();
+
+            int chunkSize = 1600;
+            for (int offset = 0; offset < fourSeconds; offset += chunkSize) {
+                short[] chunk = new short[chunkSize];
+                System.arraycopy(bSamples, offset, chunk, 0, chunkSize);
+                stream.pushFrame(AudioFrame.fromPcm16(chunk, 16_000, 1));
+            }
+            int expectedFrames = 1 + fourSeconds / chunkSize;
+            awaitCondition(() -> vadStream.frames().size() == expectedFrames);
+            long totalSamples = 3L + fourSeconds;
+            vadStream.emit(vadEvent(VadEvent.Type.START_OF_SPEECH, totalSamples, 4_000));
+            vadStream.emit(vadEvent(VadEvent.Type.END_OF_SPEECH, totalSamples, 4_000));
+
+            // Push trailing silence (> preRoll) while ASR A is still blocked to prove B is frozen.
+            stream.pushFrame(AudioFrame.create(16_000, 1, 16_000 * 3));
+            awaitCondition(() -> vadStream.frames().size() == expectedFrames + 1);
+
+            callA.future.complete(new SpeechData("A"));
+            RecordingBatchStt.Call callB = batch.awaitCall();
+            assertThat(callB.audio.samplesPerChannel()).isEqualTo(fourSeconds);
+            assertThat(callB.audio.pcm16()).isEqualTo(bSamples);
+            callB.future.complete(new SpeechData("B"));
+
+            stream.endInput();
+            awaitCondition(vadStream::inputEnded);
+            vadStream.complete();
+
+            List<SpeechEvent> events = drain(stream);
+            assertThat(events)
+                    .filteredOn(e -> e.type() == SpeechEvent.Type.FINAL_TRANSCRIPT)
+                    .extracting(e -> e.data().text())
+                    .containsExactly("A", "B");
+        }
+    }
+
     @Test
     void blockedVadPushDoesNotDeadlockRecognitionLock() throws Exception {
         CountDownLatch pushEntered = new CountDownLatch(1);

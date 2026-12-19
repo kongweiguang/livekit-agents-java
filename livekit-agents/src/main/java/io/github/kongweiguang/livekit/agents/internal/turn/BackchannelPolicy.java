@@ -49,12 +49,35 @@ public final class BackchannelPolicy {
             OptionalDouble backchannelProbability,
             Duration sinceAgentSpeechStart,
             InterruptionOptions options) {
+        return evaluate(
+                transcript,
+                speechDuration,
+                backchannelProbability,
+                sinceAgentSpeechStart,
+                null,
+                options);
+    }
+
+    /**
+     * Evaluates whether overlapping user activity is a conversational backchannel, applying
+     * boundary suppression inside either {@link InterruptionOptions#backchannelBoundaryStart()} or
+     * {@link InterruptionOptions#backchannelBoundaryEnd()}.
+     */
+    public Assessment evaluate(
+            String transcript,
+            Duration speechDuration,
+            OptionalDouble backchannelProbability,
+            Duration sinceAgentSpeechStart,
+            Duration untilAgentSpeechEnd,
+            InterruptionOptions options) {
         Objects.requireNonNull(speechDuration, "speechDuration");
         Objects.requireNonNull(backchannelProbability, "backchannelProbability");
         Objects.requireNonNull(options, "options");
 
         String normalized = normalize(transcript);
         int words = normalized.isEmpty() ? 0 : spokenWordCount(normalized);
+        boolean inBoundaryWindow = isWithinStartBoundary(sinceAgentSpeechStart, options)
+                || isWithinEndBoundary(untilAgentSpeechEnd, options);
 
         if (backchannelProbability.isPresent()
                 && backchannelProbability.getAsDouble() >= BACKCHANNEL_PROBABILITY_THRESHOLD
@@ -80,9 +103,9 @@ public final class BackchannelPolicy {
                 return new Assessment(
                         Verdict.NOT_BACKCHANNEL, normalized, backchannelProbability, "substantive_speech");
             }
-            // Single non-backchannel word (e.g. "question", "weather"): treat as real speech if sustained.
-            if (speechDuration.compareTo(options.minDuration()) >= 0
-                    && !isWithinStartBoundary(sinceAgentSpeechStart, options)) {
+            // Single non-backchannel word (e.g. "weather"): treat as real speech if sustained
+            // outside the leading/trailing agent backchannel boundary windows.
+            if (speechDuration.compareTo(options.minDuration()) >= 0 && !inBoundaryWindow) {
                 return new Assessment(
                         Verdict.NOT_BACKCHANNEL, normalized, backchannelProbability, "non_backchannel_word");
             }
@@ -94,8 +117,7 @@ public final class BackchannelPolicy {
             return new Assessment(
                     Verdict.NOT_BACKCHANNEL, "", backchannelProbability, "sustained_speech_duration");
         }
-        if (isWithinStartBoundary(sinceAgentSpeechStart, options)
-                && speechDuration.compareTo(SHORT_AMBIGUOUS_DURATION) <= 0) {
+        if (inBoundaryWindow && speechDuration.compareTo(SHORT_AMBIGUOUS_DURATION) <= 0) {
             return new Assessment(
                     Verdict.UNCERTAIN, "", backchannelProbability, "boundary_window_short_burst");
         }

@@ -12,6 +12,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
@@ -33,12 +34,14 @@ public final class TranscriptSynchronizer {
     private final ReentrantLock dispatchLock = new ReentrantLock();
     private final ConcurrentLinkedQueue<OutputAction> outbound = new ConcurrentLinkedQueue<>();
     private final TranscriptOutputTail outputTail;
+    private final boolean syncTranscription;
     private final StringBuilder generatedText = new StringBuilder();
     private final List<TimedSpan> timedSpans = new ArrayList<>();
 
     private Duration playhead = Duration.ZERO;
     private Duration audioDuration = Duration.ZERO;
     private int emittedLength;
+    private int captionEmittedLength;
     private int mappingCursor;
     private int nextUnmappedSpan;
     private int settledSpanCursor;
@@ -71,8 +74,44 @@ public final class TranscriptSynchronizer {
             TextOutput textOutput,
             Duration outputAwaitTimeout,
             Consumer<Throwable> outputErrorHandler) {
+        this(textOutput, outputAwaitTimeout, outputErrorHandler, true);
+    }
+
+    /**
+     * Creates a synchronizer with explicit caption synchronization mode.
+     *
+     * <p>When {@code syncTranscription} is {@code false}, captions emit immediately as text arrives
+     * while playhead-based {@code committedText} tracking remains active for accurate barge-in
+     * history truncation.
+     */
+    public TranscriptSynchronizer(
+            TextOutput textOutput,
+            Duration outputAwaitTimeout,
+            Consumer<Throwable> outputErrorHandler,
+            boolean syncTranscription) {
         this.outputTail = new TranscriptOutputTail(
                 textOutput, outputAwaitTimeout, outputErrorHandler);
+        this.syncTranscription = syncTranscription;
+    }
+
+    /** Returns whether caption emissions are paced by the audio playhead. */
+    public boolean syncTranscription() {
+        return syncTranscription;
+    }
+
+    /** Rotates the downstream caption segment via the isolated bounded caption worker. */
+    public CompletableFuture<Void> startOutputSegment() {
+        return outputTail.startSegment();
+    }
+
+    /** Captures a complete downstream text message via the isolated bounded caption worker. */
+    public CompletableFuture<Void> captureOutputText(String text) {
+        return outputTail.captureText(text);
+    }
+
+    /** Closes the downstream caption output via the isolated bounded caption worker. */
+    public void closeOutput() {
+        outputTail.closeAsync();
     }
 
     /** Starts empty; rotating early is rejected rather than abandoning text without a final result. */
@@ -88,6 +127,7 @@ public final class TranscriptSynchronizer {
             playhead = Duration.ZERO;
             audioDuration = Duration.ZERO;
             emittedLength = 0;
+            captionEmittedLength = 0;
             mappingCursor = 0;
             nextUnmappedSpan = 0;
             settledSpanCursor = 0;
@@ -117,6 +157,9 @@ public final class TranscriptSynchronizer {
                 throw new IllegalStateException("Text input has ended");
             }
             generatedText.append(text);
+            if (!syncTranscription) {
+                emitUnsynchronizedCaptionLocked();
+            }
             mapPendingTimedSpansLocked();
             releaseLocked(playhead);
         } finally {
@@ -305,15 +348,33 @@ public final class TranscriptSynchronizer {
             result = finishedResult;
             /* Fence re-entrant producers before dispatching outbound output actions. */
             finished = true;
-            if (!delta.isEmpty()) {
-                enqueueOutputLocked(delta, false);
+            if (syncTranscription) {
+                if (!delta.isEmpty()) {
+                    enqueueOutputLocked(delta, false);
+                }
+                enqueueOutputLocked("", true);
+            } else {
+                if (!interrupted) {
+                    emitUnsynchronizedCaptionLocked();
+                }
+                enqueueOutputLocked("", true);
             }
-            enqueueOutputLocked("", true);
         } finally {
             lock.unlock();
         }
         dispatchOutbound();
         return finishedResult;
+    }
+
+    /** Emits newly appended text immediately while keeping playhead truncation state independent. */
+    private void emitUnsynchronizedCaptionLocked() {
+        int safeEnd = safePrefixLengthLocked(generatedText.length());
+        if (safeEnd <= captionEmittedLength) {
+            return;
+        }
+        String captionDelta = generatedText.substring(captionEmittedLength, safeEnd);
+        captionEmittedLength = safeEnd;
+        enqueueOutputLocked(captionDelta, false);
     }
 
     /** Emits at most the suffix between the old and new monotonic prefix lengths. */
@@ -329,7 +390,9 @@ public final class TranscriptSynchronizer {
         String delta = generatedText.substring(emittedLength, targetLength);
         /* Update first so re-entrant output callbacks cannot emit the same delta twice. */
         emittedLength = targetLength;
-        enqueueOutputLocked(delta, false);
+        if (syncTranscription) {
+            enqueueOutputLocked(delta, false);
+        }
     }
 
     /** Holds back trailing high surrogates and cuts between a pair until the low surrogate arrives. */
@@ -580,9 +643,10 @@ public final class TranscriptSynchronizer {
     }
 
     /**
-     * Resolves only the unmapped suffix against a whitespace-normalized haystack, preserving
-     * exact generated offsets and prefix interpolation maps. Once text has ended, spans that still
-     * do not match are skipped so later spans can map and fallback pacing can advance.
+     * Resolves pending timed spans against a whitespace-normalized haystack, preserving exact
+     * generated offsets and prefix interpolation maps. While text is still streaming, an unmatched
+     * span leaves the mapping cursor parked but scans ahead to provisionally map later present
+     * spans so fallback estimation stays bounded by their start offset and timestamp.
      */
     private void mapPendingTimedSpansLocked() {
         if (nextUnmappedSpan >= timedSpans.size()) {
@@ -591,6 +655,11 @@ public final class TranscriptSynchronizer {
         NormalizedText haystack = normalizeText(generatedText);
         while (nextUnmappedSpan < timedSpans.size()) {
             TimedSpan span = timedSpans.get(nextUnmappedSpan);
+            if (span.mapped()) {
+                mappingCursor = Math.max(mappingCursor, span.end);
+                nextUnmappedSpan++;
+                continue;
+            }
             String needle = normalizeWhitespace(span.timing.text());
             if (needle.isEmpty()) {
                 span.start = mappingCursor;
@@ -600,13 +669,24 @@ public final class TranscriptSynchronizer {
                 continue;
             }
             int searchFrom = normalizedIndexAtOrAfter(haystack, mappingCursor);
+            int upperBoundNormalized = haystack.text.length();
+            int nextMappedLater = findNextMappedSpanIndexLocked(nextUnmappedSpan + 1);
+            if (nextMappedLater >= 0) {
+                upperBoundNormalized = Math.min(
+                        upperBoundNormalized,
+                        normalizedIndexAtOrAfter(haystack, timedSpans.get(nextMappedLater).start));
+            }
             int match = haystack.text.indexOf(needle, searchFrom);
+            if (match >= 0 && match + needle.length() > upperBoundNormalized) {
+                match = -1;
+            }
             if (match < 0) {
                 if (textEnded) {
                     span.skipped = true;
                     nextUnmappedSpan++;
                     continue;
                 }
+                mapProvisionalFutureSpansLocked(haystack, nextUnmappedSpan + 1, mappingCursor);
                 return;
             }
             int start = haystack.starts[match];
@@ -618,6 +698,35 @@ public final class TranscriptSynchronizer {
                     buildTimingMapping(span.timing.text(), generatedText, start, end);
             mappingCursor = end;
             nextUnmappedSpan++;
+        }
+    }
+
+    private void mapProvisionalFutureSpansLocked(
+            NormalizedText haystack, int startIndex, int startOffset) {
+        int lookaheadCursor = startOffset;
+        for (int index = startIndex; index < timedSpans.size(); index++) {
+            TimedSpan candidate = timedSpans.get(index);
+            if (candidate.mapped()) {
+                lookaheadCursor = Math.max(lookaheadCursor, candidate.end);
+                continue;
+            }
+            String needle = normalizeWhitespace(candidate.timing.text());
+            if (needle.isEmpty()) {
+                continue;
+            }
+            int searchFrom = normalizedIndexAtOrAfter(haystack, lookaheadCursor);
+            int match = haystack.text.indexOf(needle, searchFrom);
+            if (match < 0) {
+                continue;
+            }
+            int start = haystack.starts[match];
+            int matchEndNormalized = match + needle.length();
+            int end = haystack.ends[matchEndNormalized - 1];
+            candidate.start = start;
+            candidate.end = end;
+            candidate.timingToGenerated =
+                    buildTimingMapping(candidate.timing.text(), generatedText, start, end);
+            lookaheadCursor = end;
         }
     }
 

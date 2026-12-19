@@ -28,6 +28,7 @@ public final class SessionRuntimeState implements TurnEngine.Context {
     private final SessionLoop loop;
     private final EventDispatcher events;
     private final SpeechScheduler speechScheduler;
+    private final java.util.function.Consumer<Throwable> fatalCloseHandler;
 
     private volatile AgentState state = AgentState.INITIALIZING;
     private volatile UserState userState = UserState.AWAY;
@@ -41,9 +42,19 @@ public final class SessionRuntimeState implements TurnEngine.Context {
     /** Creates state bound to one loop, event lane, and speech generation owner. */
     public SessionRuntimeState(
             SessionLoop loop, EventDispatcher events, SpeechScheduler speechScheduler) {
+        this(loop, events, speechScheduler, null);
+    }
+
+    /** Creates state with an optional fatal-close hook for unrecoverable output failures (P0-01). */
+    public SessionRuntimeState(
+            SessionLoop loop,
+            EventDispatcher events,
+            SpeechScheduler speechScheduler,
+            java.util.function.Consumer<Throwable> fatalCloseHandler) {
         this.loop = Objects.requireNonNull(loop, "loop");
         this.events = Objects.requireNonNull(events, "events");
         this.speechScheduler = Objects.requireNonNull(speechScheduler, "speechScheduler");
+        this.fatalCloseHandler = fatalCloseHandler;
     }
 
     /** Returns the current agent-state snapshot. */
@@ -334,6 +345,16 @@ public final class SessionRuntimeState implements TurnEngine.Context {
     public boolean resumeCurrentSpeech() {
         ensureLoop();
         return speechScheduler.resumeActive();
+    }
+
+    @Override
+    public void requestFatalClose(Throwable cause) {
+        if (cause != null) {
+            events.emit(new SessionEvent.ErrorOccurred(cause));
+        }
+        if (fatalCloseHandler != null) {
+            fatalCloseHandler.accept(cause);
+        }
     }
 
     /** Prevents accidental mutation from engine execution threads or event listeners. */

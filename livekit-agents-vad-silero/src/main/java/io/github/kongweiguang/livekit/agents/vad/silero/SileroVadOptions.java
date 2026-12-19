@@ -12,16 +12,15 @@ import java.util.Objects;
  * Immutable configuration for {@link SileroVad}.
  *
  * <p>Defaults align with streaming EOT inference: 16 kHz model inference, 50 ms minimum speech,
- * 250 ms minimum silence, 500 ms prefix padding, 60 s buffered speech, 0.5 activation threshold,
- * and a {@code max(activation - 0.15, 0.01)} deactivation threshold. Validation lives in the
- * compact constructor so every construction path shares the same invariants.
+ * 250 ms minimum silence, 0.5 activation threshold, and a {@code max(activation - 0.15, 0.01)}
+ * deactivation threshold. Audio buffering and pre-roll retention are owned by the shared core ring
+ * buffer rather than Silero. Validation lives in the compact constructor so every construction path
+ * shares the same invariants.
  */
 public record SileroVadOptions(
         int sampleRate,
         Duration minSpeechDuration,
         Duration minSilenceDuration,
-        Duration prefixPaddingDuration,
-        Duration maxBufferedSpeech,
         float activationThreshold,
         float deactivationThreshold,
         boolean forceCpu,
@@ -32,8 +31,6 @@ public record SileroVadOptions(
     public static final int DEFAULT_SAMPLE_RATE = SUPPORTED_SAMPLE_RATE_16K;
     public static final long DEFAULT_MIN_SPEECH_MILLIS = 50L;
     public static final long DEFAULT_MIN_SILENCE_MILLIS = 250L;
-    public static final long DEFAULT_PREFIX_PADDING_MILLIS = 500L;
-    public static final long DEFAULT_MAX_BUFFERED_SPEECH_SECONDS = 60L;
     public static final float DEFAULT_ACTIVATION_THRESHOLD = 0.5f;
 
     /** Validates every invariant that the stream state machine relies on. */
@@ -44,11 +41,6 @@ public record SileroVadOptions(
         }
         requireNonNegative(minSpeechDuration, "minSpeechDuration");
         requireNonNegative(minSilenceDuration, "minSilenceDuration");
-        requireNonNegative(prefixPaddingDuration, "prefixPaddingDuration");
-        Objects.requireNonNull(maxBufferedSpeech, "maxBufferedSpeech");
-        if (maxBufferedSpeech.isZero() || maxBufferedSpeech.isNegative()) {
-            throw new IllegalArgumentException("maxBufferedSpeech must be positive");
-        }
         if (!Float.isFinite(activationThreshold)
                 || activationThreshold <= 0.0f
                 || activationThreshold > 1.0f) {
@@ -85,8 +77,6 @@ public record SileroVadOptions(
                 DEFAULT_SAMPLE_RATE,
                 Duration.ofMillis(DEFAULT_MIN_SPEECH_MILLIS),
                 Duration.ofMillis(DEFAULT_MIN_SILENCE_MILLIS),
-                Duration.ofMillis(DEFAULT_PREFIX_PADDING_MILLIS),
-                Duration.ofSeconds(DEFAULT_MAX_BUFFERED_SPEECH_SECONDS),
                 activation,
                 deactivation,
                 true,
@@ -115,36 +105,26 @@ public record SileroVadOptions(
         private int sampleRate = DEFAULT_SAMPLE_RATE;
         private Duration minSpeechDuration = Duration.ofMillis(DEFAULT_MIN_SPEECH_MILLIS);
         private Duration minSilenceDuration = Duration.ofMillis(DEFAULT_MIN_SILENCE_MILLIS);
-        private Duration prefixPaddingDuration = Duration.ofMillis(DEFAULT_PREFIX_PADDING_MILLIS);
-        private Duration maxBufferedSpeech = Duration.ofSeconds(DEFAULT_MAX_BUFFERED_SPEECH_SECONDS);
         private float activationThreshold = DEFAULT_ACTIVATION_THRESHOLD;
         private Float deactivationThreshold;
         private boolean forceCpu = true;
         private Path onnxFilePath;
 
+        /** Sets the model inference sample rate ({@code 8000} or {@code 16000} Hz). */
         public Builder sampleRate(int sampleRate) {
             this.sampleRate = sampleRate;
             return this;
         }
 
+        /** Sets the minimum continuous speech duration before emitting {@code START_OF_SPEECH}. */
         public Builder minSpeechDuration(Duration minSpeechDuration) {
             this.minSpeechDuration = Objects.requireNonNull(minSpeechDuration, "minSpeechDuration");
             return this;
         }
 
+        /** Sets the minimum continuous silence duration before emitting {@code END_OF_SPEECH}. */
         public Builder minSilenceDuration(Duration minSilenceDuration) {
             this.minSilenceDuration = Objects.requireNonNull(minSilenceDuration, "minSilenceDuration");
-            return this;
-        }
-
-        public Builder prefixPaddingDuration(Duration prefixPaddingDuration) {
-            this.prefixPaddingDuration =
-                    Objects.requireNonNull(prefixPaddingDuration, "prefixPaddingDuration");
-            return this;
-        }
-
-        public Builder maxBufferedSpeech(Duration maxBufferedSpeech) {
-            this.maxBufferedSpeech = Objects.requireNonNull(maxBufferedSpeech, "maxBufferedSpeech");
             return this;
         }
 
@@ -166,16 +146,19 @@ public record SileroVadOptions(
             return this;
         }
 
+        /** When {@code true}, forces ONNX Runtime execution on CPU. */
         public Builder forceCpu(boolean forceCpu) {
             this.forceCpu = forceCpu;
             return this;
         }
 
+        /** Sets a custom ONNX model file path instead of the bundled Silero v5 resource. */
         public Builder onnxFilePath(Path onnxFilePath) {
             this.onnxFilePath = onnxFilePath;
             return this;
         }
 
+        /** Validates and builds an immutable {@link SileroVadOptions} instance. */
         public SileroVadOptions build() {
             float deactivation = deactivationThreshold != null
                     ? deactivationThreshold
@@ -184,8 +167,6 @@ public record SileroVadOptions(
                     sampleRate,
                     minSpeechDuration,
                     minSilenceDuration,
-                    prefixPaddingDuration,
-                    maxBufferedSpeech,
                     activationThreshold,
                     deactivation,
                     forceCpu,

@@ -22,6 +22,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class TranscriptSynchronizerTest {
@@ -34,10 +36,12 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().pushAudioDuration(Duration.ofSeconds(2));
         fixture.synchronizer().endAudio();
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(1));
+        fixture.synchronizer().awaitOutput();
         assertThat(fixture.output().emittedText()).isEqualTo("Hello");
 
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofSeconds(2), false);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEqualTo("Hello world");
         assertThat(result.interrupted()).isFalse();
@@ -58,6 +62,7 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().advancePlayhead(Duration.ZERO);
 
         SynchronizationResult result = fixture.synchronizer().finish(Duration.ZERO, true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEmpty();
         assertThat(result.interrupted()).isTrue();
@@ -77,10 +82,12 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().endAudio();
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(1));
         fixture.synchronizer().advancePlayhead(Duration.ofMillis(1_500));
+        fixture.synchronizer().awaitOutput();
         assertThat(fixture.output().emittedText()).isEqualTo("Hello ");
 
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofMillis(1_500), true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEqualTo("Hello ");
         assertThat(fixture.output().emittedText()).isEqualTo(result.committedText());
@@ -98,6 +105,7 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(2));
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofSeconds(2), true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEqualTo("one two ");
         assertThat(fixture.output().emittedText()).isEqualTo("one two ");
@@ -115,6 +123,7 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(2));
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofSeconds(2), true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEqualTo("one two ");
         assertThat(fixture.output().emittedText()).isEqualTo(result.committedText());
@@ -131,6 +140,7 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(4));
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofSeconds(4), true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEqualTo("你好世界");
         assertThat(fixture.output().emittedText()).isEqualTo(result.committedText());
@@ -147,6 +157,7 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().advancePlayhead(Duration.ofMillis(500));
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofMillis(500), true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEqualTo("aa bb ");
         assertThat(fixture.output().emittedText()).isEqualTo(result.committedText());
@@ -161,6 +172,7 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(1));
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofSeconds(1), true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEqualTo("你好世界");
         assertThat(fixture.output().emittedText()).isEqualTo(result.committedText());
@@ -179,6 +191,7 @@ class TranscriptSynchronizerTest {
 
             SynchronizationResult result = fixture.synchronizer()
                     .finish(Duration.ofMillis(millis), true);
+            fixture.synchronizer().awaitOutput();
 
             assertValidPrefix(text, result.committedText(), millis);
             assertThat(result.committedText().length())
@@ -202,6 +215,7 @@ class TranscriptSynchronizerTest {
 
             SynchronizationResult result = fixture.synchronizer()
                     .finish(Duration.ofMillis(millis), true);
+            fixture.synchronizer().awaitOutput();
 
             assertValidPrefix(text, result.committedText(), millis);
             assertThat(result.committedText().length())
@@ -218,16 +232,19 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().pushText("one two three four");
         fixture.synchronizer().pushTimedText(timed("one two three four", 0, 4_000));
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(2));
+        fixture.synchronizer().awaitOutput();
         String emitted = fixture.output().emittedText();
         List<Caption> events = List.copyOf(fixture.output().events());
 
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(1));
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(2));
+        fixture.synchronizer().awaitOutput();
         assertThat(fixture.output().emittedText()).isEqualTo(emitted);
         assertThat(fixture.output().events()).isEqualTo(events);
 
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofSeconds(1), true);
+        fixture.synchronizer().awaitOutput();
         assertThat(result.committedText()).isEqualTo(emitted);
         assertThat(result.playedPosition()).isEqualTo(Duration.ofSeconds(1));
         assertThat(fixture.output().emittedText()).isEqualTo(emitted);
@@ -243,6 +260,7 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(2));
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofSeconds(2), true);
+        fixture.synchronizer().awaitOutput();
         List<Caption> events = List.copyOf(fixture.output().events());
         String emitted = fixture.output().emittedText();
 
@@ -269,6 +287,7 @@ class TranscriptSynchronizerTest {
 
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofSeconds(1), true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEqualTo("hello");
         assertThat(fixture.output().emittedText()).isEqualTo("hello");
@@ -279,10 +298,12 @@ class TranscriptSynchronizerTest {
         Fixture fixture = fixture();
         fixture.synchronizer().pushText("first");
         SynchronizationResult first = fixture.synchronizer().finish(Duration.ZERO, false);
+        fixture.synchronizer().awaitOutput();
 
         fixture.synchronizer().beginSegment();
         fixture.synchronizer().pushText("second");
         SynchronizationResult second = fixture.synchronizer().finish(Duration.ZERO, false);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(first.committedText()).isEqualTo("first");
         assertThat(second.committedText()).isEqualTo("second");
@@ -297,12 +318,14 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().pushAudioDuration(Duration.ofSeconds(1));
         fixture.synchronizer().endAudio();
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(1));
+        fixture.synchronizer().awaitOutput();
         assertThat(fixture.output().emittedText()).isEqualTo("A");
 
         fixture.synchronizer().pushText("\uDE00B");
         fixture.synchronizer().endText();
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofSeconds(1), true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEqualTo("A😀B");
         assertThat(fixture.output().emittedText()).isEqualTo("A😀B");
@@ -342,8 +365,10 @@ class TranscriptSynchronizerTest {
             executor.shutdownNow();
         }
 
+        fixture.synchronizer().awaitOutput();
         assertThat(fixture.output().emittedText()).isEqualTo(text);
         SynchronizationResult result = fixture.synchronizer().finish(Duration.ZERO, true);
+        fixture.synchronizer().awaitOutput();
         assertThat(result.committedText()).isEqualTo(text);
         assertThat(fixture.output().emittedText()).isEqualTo(text);
     }
@@ -358,10 +383,12 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().endAudio();
 
         fixture.synchronizer().advancePlayhead(Duration.ofMillis(1_500));
+        fixture.synchronizer().awaitOutput();
         assertThat(fixture.output().emittedText()).isEqualTo("alpha\n\t");
 
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofMillis(1_500), true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEqualTo("alpha\n\t");
         assertThat(generated.startsWith(result.committedText())).isTrue();
@@ -380,6 +407,7 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(3));
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofSeconds(3), true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).isEqualTo(generated);
         assertThat(fixture.output().emittedText()).isEqualTo(generated);
@@ -395,9 +423,11 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().endAudio();
 
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(2));
+        fixture.synchronizer().awaitOutput();
         assertThat(fixture.output().emittedText()).isEqualTo("one two ");
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofSeconds(2), true);
+        fixture.synchronizer().awaitOutput();
         assertThat(result.committedText()).isEqualTo("one two ");
     }
 
@@ -479,16 +509,159 @@ class TranscriptSynchronizerTest {
 
         /* At 3.5s, fallback must stay within "beta gamma " and never emit "delta" (starts at 6s). */
         fixture.synchronizer().advancePlayhead(Duration.ofMillis(3_500));
+        fixture.synchronizer().awaitOutput();
         assertThat(fixture.output().emittedText()).startsWith("alpha ");
         assertThat(fixture.output().emittedText()).doesNotContain("delta");
 
         /* At 6.0s (start of "delta"), the full gap before "delta" is released, still excluding "delta". */
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(6));
+        fixture.synchronizer().awaitOutput();
         assertThat(fixture.output().emittedText()).isEqualTo("alpha beta gamma ");
 
         /* At 7.0s (end of "delta"), "delta" is released cleanly. */
         fixture.synchronizer().advancePlayhead(Duration.ofSeconds(7));
+        fixture.synchronizer().awaitOutput();
         assertThat(fixture.output().emittedText()).isEqualTo("alpha beta gamma delta");
+    }
+
+    /**
+     * P1-10 (B19): even BEFORE endText() is called, an unmapped timed span must not hide a later
+     * matchable timed span ("delta" at 6-7s), preventing premature streaming emission at 3.5s.
+     */
+    @Test
+    void unmappedTimedSpanBeforeEndTextStillWithholdsFutureKnownTimedText() {
+        Fixture fixture = fixture();
+        fixture.synchronizer().pushText("alpha beta gamma delta");
+        fixture.synchronizer().pushTimedText(timed("alpha ", 0, 1_000));
+        fixture.synchronizer().pushTimedText(timed("unmapped-token ", 1_000, 2_000));
+        fixture.synchronizer().pushTimedText(timed("delta", 6_000, 7_000));
+
+        // Intentionally DO NOT call endText() before advancing playhead to 3.5s!
+        fixture.synchronizer().advancePlayhead(Duration.ofMillis(3_500));
+        fixture.synchronizer().awaitOutput();
+        assertThat(fixture.output().emittedText()).startsWith("alpha ");
+        assertThat(fixture.output().emittedText()).doesNotContain("delta");
+
+        fixture.synchronizer().advancePlayhead(Duration.ofSeconds(6));
+        fixture.synchronizer().awaitOutput();
+        assertThat(fixture.output().emittedText()).isEqualTo("alpha beta gamma ");
+
+        fixture.synchronizer().advancePlayhead(Duration.ofSeconds(7));
+        fixture.synchronizer().awaitOutput();
+        assertThat(fixture.output().emittedText()).isEqualTo("alpha beta gamma delta");
+    }
+
+    /** P1-09: synchronously hanging startSegment() and close() are bounded and isolated off-thread. */
+    @Test
+    void hangingStartSegmentAndCloseAreBoundedAndIsolated() {
+        CountDownLatch releaseBlock = new CountDownLatch(1);
+        AtomicBoolean closeCalled = new AtomicBoolean();
+        TextOutput blockingOutput = new TextOutput() {
+            @Override
+            public CompletableFuture<Void> startSegment() {
+                try {
+                    releaseBlock.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> sendText(String text) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public CompletableFuture<Void> sendTranscription(String text, boolean finalTranscript) {
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Override
+            public void close() {
+                closeCalled.set(true);
+                throw new IllegalStateException("close failed");
+            }
+        };
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        TranscriptSynchronizer synchronizer = new TranscriptSynchronizer(
+                blockingOutput, Duration.ofMillis(60), errors::add);
+        synchronizer.beginSegment();
+
+        CompletableFuture<Void> started = synchronizer.startOutputSegment();
+        assertThat(started.handle((v, t) -> t).join()).isInstanceOf(TimeoutException.class);
+        assertThat(synchronizer.lastOutputError()).containsInstanceOf(TimeoutException.class);
+        assertThat(errors).singleElement().isInstanceOf(TimeoutException.class);
+
+        synchronizer.finish(Duration.ZERO, false);
+        synchronizer.beginSegment();
+        synchronizer.closeOutput();
+        synchronizer.awaitOutput();
+        assertThat(closeCalled).isTrue();
+        assertThat(synchronizer.lastOutputError()).containsInstanceOf(IllegalStateException.class);
+        releaseBlock.countDown();
+    }
+
+    /** P1-09: synchronous throwing sendTranscription() never propagates or drops committed text. */
+    @Test
+    void synchronousThrowingSendTranscriptionIsIsolatedAndPreservesPlaybackResult() {
+        AtomicInteger calls = new AtomicInteger();
+        TextOutput throwingOutput = new TextOutput() {
+            @Override
+            public CompletableFuture<Void> sendText(String text) {
+                throw new IllegalStateException("sync sendText boom");
+            }
+
+            @Override
+            public CompletableFuture<Void> sendTranscription(String text, boolean finalTranscript) {
+                calls.incrementAndGet();
+                throw new IllegalStateException("sync sendTranscription boom");
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        TranscriptSynchronizer synchronizer = new TranscriptSynchronizer(
+                throwingOutput, Duration.ofSeconds(1), errors::add);
+        synchronizer.beginSegment();
+        synchronizer.pushText("spoken reply");
+        synchronizer.pushTimedText(timed("spoken reply", 0, 1_000));
+        synchronizer.advancePlayhead(Duration.ofSeconds(1));
+
+        PlaybackResult result = synchronizer.finishPlayback(Duration.ofSeconds(1), 48_000L, false);
+        assertThat(result.committedText()).isEqualTo("spoken reply");
+        assertThat(result.normalCompletion()).isTrue();
+        assertThat(calls.get()).isGreaterThanOrEqualTo(1);
+        assertThat(synchronizer.lastOutputError()).containsInstanceOf(IllegalStateException.class);
+        assertThat(errors).singleElement().isInstanceOf(IllegalStateException.class);
+    }
+
+    /**
+     * P1-09 / B30: when syncTranscription=false, captions emit immediately as text is pushed while
+     * playhead-based committedText truncation remains exact on barge-in.
+     */
+    @Test
+    void unsynchronizedModeEmitsImmediatelyWhilePreservingBargeInTruncation() {
+        RecordingTextOutput output = new RecordingTextOutput();
+        TranscriptSynchronizer synchronizer = new TranscriptSynchronizer(
+                output, Duration.ofSeconds(1), null, false);
+        assertThat(synchronizer.syncTranscription()).isFalse();
+        synchronizer.beginSegment();
+        synchronizer.pushText("one two three four");
+        synchronizer.pushTimedText(timed("one two three four", 0, 4_000));
+        synchronizer.awaitOutput();
+        assertThat(output.emittedText()).isEqualTo("one two three four");
+
+        synchronizer.advancePlayhead(Duration.ofSeconds(1));
+        SynchronizationResult interrupted = synchronizer.finish(Duration.ofSeconds(1), true);
+        synchronizer.awaitOutput();
+
+        assertThat(interrupted.committedText()).isEqualTo("one ");
+        assertThat(interrupted.interrupted()).isTrue();
+        assertThat(output.emittedText()).isEqualTo("one two three four");
+        assertThat(output.finalizedSegments()).containsExactly("one two three four");
     }
 
     /** B19: monotonic span cursor scales cleanly across hundreds of word-level timed spans. */
@@ -511,6 +684,7 @@ class TranscriptSynchronizerTest {
         fixture.synchronizer().advancePlayhead(Duration.ofMillis(20_000));
         SynchronizationResult result = fixture.synchronizer()
                 .finish(Duration.ofMillis(20_000), true);
+        fixture.synchronizer().awaitOutput();
 
         assertThat(result.committedText()).endsWith("w199 ");
         assertThat(result.committedText()).doesNotContain("w200 ");
@@ -660,8 +834,8 @@ class TranscriptSynchronizerTest {
 
     /** Accumulates non-final deltas and records the existing final-transcription flush boundary. */
     private static final class RecordingTextOutput implements TextOutput {
-        private final List<Caption> events = new ArrayList<>();
-        private final List<String> finalizedSegments = new ArrayList<>();
+        private final List<Caption> events = new CopyOnWriteArrayList<>();
+        private final List<String> finalizedSegments = new CopyOnWriteArrayList<>();
         private final StringBuilder currentSegment = new StringBuilder();
 
         @Override
@@ -670,7 +844,7 @@ class TranscriptSynchronizerTest {
         }
 
         @Override
-        public CompletableFuture<Void> sendTranscription(String text, boolean finalTranscript) {
+        public synchronized CompletableFuture<Void> sendTranscription(String text, boolean finalTranscript) {
             Objects.requireNonNull(text, "text");
             events.add(new Caption(text, finalTranscript));
             currentSegment.append(text);
@@ -694,7 +868,7 @@ class TranscriptSynchronizerTest {
             return List.copyOf(finalizedSegments);
         }
 
-        private String emittedText() {
+        private synchronized String emittedText() {
             StringBuilder text = new StringBuilder();
             events.forEach(event -> text.append(event.text()));
             return text.toString();

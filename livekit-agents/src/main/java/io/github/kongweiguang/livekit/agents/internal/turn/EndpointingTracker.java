@@ -13,8 +13,7 @@ import java.time.Instant;
 import java.util.Objects;
 
 /**
- * Loop-confined owner of endpointing, EOT timeout, false-interruption, preemptive, late-final, and
- * user-away timers.
+ * Loop-confined owner of endpointing, EOT timeout, late-final, and user-away timers.
  *
  * <p>Generation checks supplement cancellation because a timer callback may already be queued on
  * the session loop when cancellation wins. No callback runs on a timer thread and all endpointing
@@ -27,14 +26,10 @@ public final class EndpointingTracker implements AutoCloseable {
     private TimerScheduler.Cancellable sttFinalTask;
     private TimerScheduler.Cancellable maxDelayTask;
     private TimerScheduler.Cancellable eotTimeoutTask;
-    private TimerScheduler.Cancellable falseInterruptionTask;
-    private TimerScheduler.Cancellable preemptiveTask;
     private TimerScheduler.Cancellable awayTask;
     private TimerScheduler.Cancellable lateFinalTask;
     private long endpointGeneration;
     private long eotTimeoutGeneration;
-    private long falseInterruptionGeneration;
-    private long preemptiveGeneration;
     private long awayGeneration;
     private long lateFinalGeneration;
     private boolean closed;
@@ -213,54 +208,6 @@ public final class EndpointingTracker implements AutoCloseable {
         eotTimeoutTask = cancel(eotTimeoutTask);
     }
 
-    /** Schedules the false-interruption recovery deadline. */
-    public void scheduleFalseInterruption(Duration timeout, Runnable onTimeout) {
-        ensureLoopAndOpen();
-        Objects.requireNonNull(timeout, "timeout");
-        Objects.requireNonNull(onTimeout, "onTimeout");
-        if (timeout.isNegative()) {
-            throw new IllegalArgumentException("timeout must not be negative");
-        }
-        cancelFalseInterruption();
-        long generation = falseInterruptionGeneration;
-        falseInterruptionTask = loop.schedule(timeout, () -> {
-            if (!closed && falseInterruptionGeneration == generation) {
-                onTimeout.run();
-            }
-        });
-    }
-
-    /** Cancels the pending false-interruption recovery deadline. */
-    public void cancelFalseInterruption() {
-        ensureLoopAndOpen();
-        falseInterruptionGeneration++;
-        falseInterruptionTask = cancel(falseInterruptionTask);
-    }
-
-    /** Schedules a generation-fenced preemptive-generation debounce or expiry callback. */
-    public void schedulePreemptive(Duration delay, Runnable onFire) {
-        ensureLoopAndOpen();
-        Objects.requireNonNull(delay, "delay");
-        Objects.requireNonNull(onFire, "onFire");
-        if (delay.isNegative()) {
-            throw new IllegalArgumentException("delay must not be negative");
-        }
-        cancelPreemptive();
-        long generation = preemptiveGeneration;
-        preemptiveTask = loop.schedule(delay, () -> {
-            if (!closed && preemptiveGeneration == generation) {
-                onFire.run();
-            }
-        });
-    }
-
-    /** Cancels any pending preemptive-generation timer. */
-    public void cancelPreemptive() {
-        ensureLoopAndOpen();
-        preemptiveGeneration++;
-        preemptiveTask = cancel(preemptiveTask);
-    }
-
     /** Restarts the away deadline after observed user activity. */
     public void restartAway(Duration delay, Runnable onAway) {
         ensureLoopAndOpen();
@@ -313,16 +260,12 @@ public final class EndpointingTracker implements AutoCloseable {
         closed = true;
         endpointGeneration++;
         eotTimeoutGeneration++;
-        falseInterruptionGeneration++;
-        preemptiveGeneration++;
         awayGeneration++;
         lateFinalGeneration++;
         minDelayTask = cancel(minDelayTask);
         sttFinalTask = cancel(sttFinalTask);
         maxDelayTask = cancel(maxDelayTask);
         eotTimeoutTask = cancel(eotTimeoutTask);
-        falseInterruptionTask = cancel(falseInterruptionTask);
-        preemptiveTask = cancel(preemptiveTask);
         awayTask = cancel(awayTask);
         lateFinalTask = cancel(lateFinalTask);
     }

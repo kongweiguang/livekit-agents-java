@@ -126,12 +126,12 @@ class DynamicEndpointingTest {
         policy.onUserSpeechStart(base.plusMillis(1900), false);
         policy.onUserSpeechEnd(base.plusMillis(2400), null);
 
-        ResolvedDelays normal = policy.resolve(new PauseContext(false, true));
+        ResolvedDelays normal = policy.resolve(new PauseContext(false));
         assertThat(normal.minDelay()).isEqualTo(Duration.ofMillis(600));
         assertThat(normal.maxDelay()).isEqualTo(Duration.ofMillis(2000));
         assertThat(normal.sttFinalTimeout()).isEqualTo(Duration.ofMillis(500));
 
-        ResolvedDelays extended = policy.resolve(new PauseContext(true, true));
+        ResolvedDelays extended = policy.resolve(new PauseContext(true));
         assertThat(extended.minDelay()).isEqualTo(Duration.ofMillis(2000));
     }
 }

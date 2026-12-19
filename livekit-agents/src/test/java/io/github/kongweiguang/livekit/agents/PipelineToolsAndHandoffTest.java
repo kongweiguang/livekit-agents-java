@@ -74,13 +74,14 @@ class PipelineToolsAndHandoffTest {
 
         session.updateAgent(Agent.builder().id("b").build()).join();
         assertThat(vad.streams()).hasSize(1);
-        assertThat(stt1.streams()).hasSize(1);
+        // P0-07: STT streams are never reused across handoff; Agent B gets a fresh fenced stream.
+        awaitCondition(() -> stt1.streams().size() == 2);
 
         ScriptedStt stt2 = new ScriptedStt(clock);
         session.updateAgent(Agent.builder().id("c").stt(stt2).build()).join();
         awaitCondition(() -> stt2.streams().size() == 1);
         assertThat(vad.streams()).hasSize(1);
-        assertThat(stt1.streams()).hasSize(1);
+        assertThat(stt1.streams()).hasSize(2);
 
         Agent agentD = Agent.builder()
                 .id("d")
@@ -90,7 +91,7 @@ class PipelineToolsAndHandoffTest {
         session.updateAgent(agentD).join();
         awaitCondition(() -> stt2.streams().size() == 2);
         assertThat(vad.streams()).hasSize(1);
-        assertThat(stt1.streams()).hasSize(1);
+        assertThat(stt1.streams()).hasSize(2);
     }
 
     @Test

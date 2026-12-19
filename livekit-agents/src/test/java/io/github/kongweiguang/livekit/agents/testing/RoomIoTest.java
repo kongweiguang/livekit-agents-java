@@ -400,8 +400,39 @@ class RoomIoTest {
                 new FakeTransport(), RoomOptions.defaults(), new FakeHooks());
         assertThat(disabled.audioOutput().supportsPlayheadReporting()).isTrue();
         assertThat(enabled.audioOutput().supportsPlayheadReporting()).isTrue();
+        assertThat(disabled.syncTranscription()).isFalse();
+        assertThat(enabled.syncTranscription()).isTrue();
         disabled.close();
         enabled.close();
+    }
+
+    /** P1-09: RoomIO wires syncTranscription=false into its TranscriptSynchronizer factory. */
+    @Test
+    void roomIoSynchronizerEmitsImmediatelyWhenSyncTranscriptionDisabled() throws Exception {
+        FakeTransport transport = new FakeTransport();
+        FakeHooks hooks = new FakeHooks();
+        RoomIO roomIO = new RoomIO(
+                transport,
+                RoomOptions.builder().syncTranscription(false).build(),
+                hooks);
+        startReady(roomIO);
+
+        var sync = roomIO.createTranscriptSynchronizer(hooks::reportError);
+        assertThat(sync.syncTranscription()).isFalse();
+        sync.beginSegment();
+        sync.pushText("one two three four");
+        sync.pushTimedText(new io.github.kongweiguang.livekit.agents.model.Tts.TimedText(
+                "one two three four", Duration.ZERO, Duration.ofSeconds(4), 0));
+        sync.awaitOutput();
+        assertThat(transport.textWriters).hasSize(1);
+        assertThat(transport.textWriters.get(0).writes).containsExactly("one two three four");
+
+        sync.advancePlayhead(Duration.ofSeconds(1));
+        var result = sync.finish(Duration.ofSeconds(1), true);
+        sync.awaitOutput();
+        assertThat(result.committedText()).isEqualTo("one ");
+        assertThat(hooks.errors).isEmpty();
+        roomIO.close();
     }
 
     @Test

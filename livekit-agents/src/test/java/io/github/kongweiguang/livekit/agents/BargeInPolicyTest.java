@@ -179,6 +179,18 @@ class BargeInPolicyTest {
     }
 
     @Test
+    void explicitInterruptionWordBypassesMinWordsThreshold() throws Exception {
+        PolicyFixture fixture = fixture(InterruptionOptions.builder()
+                .minDuration(Duration.ZERO)
+                .minWords(2)
+                .build());
+        SpeechHandle old = fixture.say("old");
+        fixture.startUserSpeech();
+        fixture.interim("stop");
+        awaitCondition(old::isInterrupted);
+    }
+
+    @Test
     void interruptingUserTurnIsNotLostWhenBargeInWins() throws Exception {
         PolicyFixture fixture = fixture(InterruptionOptions.builder()
                 .minDuration(Duration.ZERO)

@@ -109,6 +109,26 @@ public final class SttStreamAdapter implements Stt {
         return new Capabilities(true, false, true);
     }
 
+    private enum PendingKind {
+        START,
+        END_SEGMENT,
+        FORCED_SLICE
+    }
+
+    private record PendingSegment(PendingKind kind, AudioSegment segment) {
+        private static PendingSegment start() {
+            return new PendingSegment(PendingKind.START, null);
+        }
+
+        private static PendingSegment endSegment(AudioSegment segment) {
+            return new PendingSegment(PendingKind.END_SEGMENT, Objects.requireNonNull(segment, "segment"));
+        }
+
+        private static PendingSegment forcedSlice(AudioSegment segment) {
+            return new PendingSegment(PendingKind.FORCED_SLICE, Objects.requireNonNull(segment, "segment"));
+        }
+    }
+
     private enum InputType {
         FRAME,
         FLUSH,
@@ -400,6 +420,7 @@ public final class SttStreamAdapter implements Stt {
         private final CancellationToken.Source cancellation;
         private final TaskGroup tasks = new TaskGroup("stt-stream-adapter");
         private final AsyncChannel<SpeechEvent> output = new AsyncChannel<>(64);
+        private final AsyncChannel<PendingSegment> pendingSegments = new AsyncChannel<>(64);
         private final ReentrantLock audioLock = new ReentrantLock(true);
         private final AudioFormatNormalizer normalizer =
                 new AudioFormatNormalizer(CANONICAL_SAMPLE_RATE);
@@ -413,9 +434,10 @@ public final class SttStreamAdapter implements Stt {
         private final CancellationToken.Registration cancellationRegistration;
         private final CancellationToken.Registration parentRegistration;
         private final AsyncStream<SpeechEvent> view;
+        private volatile TaskGroup.Task transcribeTask;
 
         private boolean inSpeech;
-        private boolean recognizing;
+        private int activeSegmentCount;
         private long utteranceStartSample;
         private long consumedUpToSample;
 
@@ -470,6 +492,7 @@ public final class SttStreamAdapter implements Stt {
                 }
                 this.cancellationRegistration.close();
                 cancellation.cancel();
+                pendingSegments.abort();
                 output.abort();
                 tasks.close();
                 throw failure;
@@ -478,12 +501,14 @@ public final class SttStreamAdapter implements Stt {
         }
 
         private void startRecognize(Runnable loop) {
-            tasks.spawn("recognize", token -> runGuarded(loop));
+            this.transcribeTask = tasks.spawn("transcribe", token -> runGuarded(this::transcribeLoop));
+            tasks.spawn("segment", token -> runGuarded(loop));
         }
 
         /**
          * Normalizes and appends incoming audio inside {@code audioLock} without performing any
-         * blocking I/O.
+         * blocking I/O. Retention skips trimming while speech is active or any frozen segment is
+         * still queued/recognizing so slow batch ASR cannot evict a queued next utterance.
          */
         private AudioFrame appendFrame(AudioFrame frame) {
             audioLock.lock();
@@ -494,7 +519,7 @@ public final class SttStreamAdapter implements Stt {
                 if (normalized.samplesPerChannel() > 0) {
                     timeline.advance(normalized.samplesPerChannel());
                     ringBuffer.append(normalized);
-                    if (!inSpeech && !recognizing) {
+                    if (!inSpeech && activeSegmentCount == 0) {
                         ringBuffer.retainTail(preRollSamples);
                     }
                 }
@@ -504,12 +529,21 @@ public final class SttStreamAdapter implements Stt {
             }
         }
 
+        /**
+         * Ordered VAD segmentation loop. Never blocks on batch ASR so subsequent speech boundaries
+         * freeze immutable {@link AudioSegment}s immediately at their exact sample coordinates.
+         */
         private void recognizeLoop(AsyncStream<VadEvent> vadEvents, Runnable beforeComplete) {
             while (true) {
                 Optional<VadEvent> next = vadEvents.next();
                 if (next.isEmpty()) {
                     beforeComplete.run();
                     flushActiveUtteranceAtEnd();
+                    pendingSegments.complete();
+                    TaskGroup.Task worker = transcribeTask;
+                    if (worker != null) {
+                        await(worker.completion(), cancellation);
+                    }
                     output.complete();
                     finishNormally();
                     return;
@@ -550,7 +584,7 @@ public final class SttStreamAdapter implements Stt {
                 audioLock.unlock();
             }
             if (emitStart) {
-                output.send(SpeechEvent.startOfSpeech(), cancellation);
+                pendingSegments.send(PendingSegment.start(), cancellation);
             }
         }
 
@@ -558,7 +592,7 @@ public final class SttStreamAdapter implements Stt {
             AudioSegment forcedSlice = null;
             audioLock.lock();
             try {
-                if (!inSpeech && !recognizing && !event.speaking()) {
+                if (!inSpeech && activeSegmentCount == 0 && !event.speaking()) {
                     ringBuffer.retainTail(preRollSamples);
                 } else if (inSpeech) {
                     long currentSample = resolveEventSample(event);
@@ -572,19 +606,22 @@ public final class SttStreamAdapter implements Stt {
                         utteranceStartSample = sliceEnd;
                         consumedUpToSample = sliceEnd;
                         ringBuffer.discardBefore(sliceEnd);
-                        recognizing = !forcedSlice.isEmpty();
+                        if (!forcedSlice.isEmpty()) {
+                            activeSegmentCount++;
+                        }
                     }
                 }
             } finally {
                 audioLock.unlock();
             }
             if (forcedSlice != null && !forcedSlice.isEmpty()) {
-                transcribeAndEmit(forcedSlice);
+                enqueueSegment(PendingSegment.forcedSlice(forcedSlice), true);
             }
         }
 
         private void handleSpeechEnd(VadEvent event) {
             AudioSegment segment;
+            boolean nonEmpty;
             audioLock.lock();
             try {
                 long resolved = resolveEventSample(event);
@@ -597,14 +634,14 @@ public final class SttStreamAdapter implements Stt {
                 inSpeech = false;
                 consumedUpToSample = endSample;
                 ringBuffer.discardBefore(consumedUpToSample);
-                recognizing = !segment.isEmpty();
+                nonEmpty = !segment.isEmpty();
+                if (nonEmpty) {
+                    activeSegmentCount++;
+                }
             } finally {
                 audioLock.unlock();
             }
-            output.send(SpeechEvent.endOfSpeech(), cancellation);
-            if (!segment.isEmpty()) {
-                transcribeAndEmit(segment);
-            }
+            enqueueSegment(PendingSegment.endSegment(segment), nonEmpty);
         }
 
         private void flushActiveUtteranceAtEnd() {
@@ -612,6 +649,7 @@ public final class SttStreamAdapter implements Stt {
                 return;
             }
             AudioSegment tailSegment = null;
+            boolean nonEmpty = false;
             audioLock.lock();
             try {
                 if (inSpeech) {
@@ -621,15 +659,51 @@ public final class SttStreamAdapter implements Stt {
                     inSpeech = false;
                     consumedUpToSample = endSample;
                     ringBuffer.discardBefore(consumedUpToSample);
-                    recognizing = !tailSegment.isEmpty();
+                    nonEmpty = !tailSegment.isEmpty();
+                    if (nonEmpty) {
+                        activeSegmentCount++;
+                    }
                 }
             } finally {
                 audioLock.unlock();
             }
             if (tailSegment != null) {
-                output.send(SpeechEvent.endOfSpeech(), cancellation);
-                if (!tailSegment.isEmpty()) {
-                    transcribeAndEmit(tailSegment);
+                enqueueSegment(PendingSegment.endSegment(tailSegment), nonEmpty);
+            }
+        }
+
+        private void enqueueSegment(PendingSegment pending, boolean decrementedOnSendFailure) {
+            try {
+                pendingSegments.send(pending, cancellation);
+            } catch (RuntimeException | Error sendFailure) {
+                if (decrementedOnSendFailure) {
+                    decrementActiveSegmentCount();
+                }
+                throw sendFailure;
+            }
+        }
+
+        /** Dedicated sequential batch-ASR worker consuming frozen immutable segments off-lock. */
+        private void transcribeLoop() {
+            while (true) {
+                Optional<PendingSegment> next = pendingSegments.next();
+                if (next.isEmpty()) {
+                    return;
+                }
+                PendingSegment item = next.get();
+                switch (item.kind()) {
+                    case START -> output.send(SpeechEvent.startOfSpeech(), cancellation);
+                    case END_SEGMENT -> {
+                        output.send(SpeechEvent.endOfSpeech(), cancellation);
+                        if (!item.segment().isEmpty()) {
+                            transcribeAndEmit(item.segment());
+                        }
+                    }
+                    case FORCED_SLICE -> {
+                        if (!item.segment().isEmpty()) {
+                            transcribeAndEmit(item.segment());
+                        }
+                    }
                 }
             }
         }
@@ -644,15 +718,18 @@ public final class SttStreamAdapter implements Stt {
                             new SpeechEvent(SpeechEvent.Type.FINAL_TRANSCRIPT, data), cancellation);
                 }
             } finally {
-                audioLock.lock();
-                try {
-                    recognizing = false;
-                    if (!inSpeech) {
-                        ringBuffer.retainTail(preRollSamples);
-                    }
-                } finally {
-                    audioLock.unlock();
+                decrementActiveSegmentCount();
+            }
+        }
+
+        private void decrementActiveSegmentCount() {
+            audioLock.lock();
+            try {
+                if (activeSegmentCount > 0) {
+                    activeSegmentCount--;
                 }
+            } finally {
+                audioLock.unlock();
             }
         }
 
@@ -678,6 +755,7 @@ public final class SttStreamAdapter implements Stt {
         }
 
         private void finishClose() {
+            pendingSegments.abort();
             output.abort();
             tasks.close();
             if (!tasks.isOnTaskThread() && tasks.closeAndAwait(CLOSE_TIMEOUT)) {
@@ -717,6 +795,7 @@ public final class SttStreamAdapter implements Stt {
 
         private void abort() {
             extraAbort.run();
+            pendingSegments.abort();
             tasks.close();
             if (failure.get() == null) {
                 output.abort();

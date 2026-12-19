@@ -453,6 +453,240 @@ class SmartTurnDetectorTest {
         }
     }
 
+    @Test
+    void enforcesBoundedConcurrentInferenceAdmissionAndCancelsWaitersBeforeExecution()
+            throws Exception {
+        Path modelFile = tempDir.resolve(SmartTurnOptions.DEFAULT_MODEL_FILENAME);
+        Files.write(modelFile, buildMinimalSmartTurnOnnxModel(800));
+        SmartTurnOptions options = SmartTurnOptions.builder()
+                .modelFile(modelFile)
+                .intraOpThreads(1)
+                .maxConcurrentInferences(1)
+                .build();
+
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        AtomicInteger active = new AtomicInteger();
+        AtomicInteger maxActive = new AtomicInteger();
+        AtomicInteger totalExecuted = new AtomicInteger();
+
+        try (OrtSmartTurnModel realModel = OrtSmartTurnModel.load(modelFile, options);
+                SmartTurnDetector detector = SmartTurnDetector.forTesting(
+                        options,
+                        realModel,
+                        features -> {
+                            int now = active.incrementAndGet();
+                            maxActive.accumulateAndGet(now, Math::max);
+                            int count = totalExecuted.incrementAndGet();
+                            try {
+                                if (count == 1) {
+                                    firstEntered.countDown();
+                                    releaseFirst.await(10, TimeUnit.SECONDS);
+                                }
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                            } finally {
+                                active.decrementAndGet();
+                            }
+                            return realModel.predict(features);
+                        })) {
+            List<SmartTurnStream> streams = new ArrayList<>();
+            List<CancellationToken.Source> sources = new ArrayList<>();
+            List<CompletableFuture<TurnDetector.Prediction>> futures = new ArrayList<>();
+            try {
+                for (int i = 0; i < 5; i++) {
+                    SmartTurnStream stream = detector.openStream(
+                            TurnDetector.StreamOptions.defaults(), CancellationToken.none());
+                    streams.add(stream);
+                    CancellationToken.Source source = CancellationToken.source();
+                    sources.add(source);
+                    futures.add(stream.predict(
+                            new TurnDetector.PredictionRequest(i + 1L, 0L, 0L, 0L, null, null),
+                            source.token()));
+                }
+                assertThat(firstEntered.await(5, TimeUnit.SECONDS)).isTrue();
+                // Cancel waiters 2..4 while request 1 occupies the single permit
+                for (int i = 1; i < 4; i++) {
+                    sources.get(i).cancel();
+                    assertThat(futures.get(i)).isCancelled();
+                }
+                assertThat(totalExecuted.get()).isEqualTo(1);
+                assertThat(maxActive.get()).isEqualTo(1);
+
+                releaseFirst.countDown();
+                assertThat(futures.get(0).get(10, TimeUnit.SECONDS).requestId()).isEqualTo(1L);
+                assertThat(futures.get(4).get(10, TimeUnit.SECONDS).requestId()).isEqualTo(5L);
+                assertThat(totalExecuted.get()).isEqualTo(2);
+                assertThat(maxActive.get()).isEqualTo(1);
+            } finally {
+                releaseFirst.countDown();
+                for (SmartTurnStream stream : streams) {
+                    stream.close();
+                }
+            }
+            assertThat(detector.activeStreamCount()).isZero();
+        }
+    }
+
+    @Test
+    void cancelsSupersededPredictionOnSameStreamBeforeAdmission() throws Exception {
+        Path modelFile = tempDir.resolve(SmartTurnOptions.DEFAULT_MODEL_FILENAME);
+        Files.write(modelFile, buildMinimalSmartTurnOnnxModel(800));
+        SmartTurnOptions options = SmartTurnOptions.builder()
+                .modelFile(modelFile)
+                .intraOpThreads(1)
+                .maxConcurrentInferences(1)
+                .build();
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (OrtSmartTurnModel realModel = OrtSmartTurnModel.load(modelFile, options);
+                SmartTurnDetector detector = SmartTurnDetector.forTesting(
+                        options,
+                        realModel,
+                        features -> {
+                            entered.countDown();
+                            try {
+                                release.await(10, TimeUnit.SECONDS);
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                            }
+                            return 0.75;
+                        });
+                SmartTurnStream stream = detector.openStream(
+                        TurnDetector.StreamOptions.defaults(), CancellationToken.none())) {
+            CompletableFuture<TurnDetector.Prediction> first = stream.predict(
+                    new TurnDetector.PredictionRequest(10L, 1L, 1L, 0L, null, null),
+                    CancellationToken.none());
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            CompletableFuture<TurnDetector.Prediction> second = stream.predict(
+                    new TurnDetector.PredictionRequest(11L, 1L, 2L, 0L, null, null),
+                    CancellationToken.none());
+            assertThat(first).isCancelled();
+            release.countDown();
+            assertThat(second.get(10, TimeUnit.SECONDS).requestId()).isEqualTo(11L);
+            assertThat(stream.inFlightCount()).isZero();
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void longHistoryAbsoluteTimestampBoundaryExcludesPriorTurnAudioAndNextUtterance()
+            throws Exception {
+        Path modelFile = tempDir.resolve(SmartTurnOptions.DEFAULT_MODEL_FILENAME);
+        Files.write(modelFile, buildMinimalSmartTurnOnnxModel(800));
+        double silenceProb = sigmoid(-1.5);
+
+        try (SmartTurnDetector detector = SmartTurnDetector.fromModelFile(modelFile);
+                SmartTurnStream stream = detector.openStream(
+                        TurnDetector.StreamOptions.defaults(), CancellationToken.none())) {
+            // Turn 1: 10 seconds of loud multi-tone speech ending in 0.5s of quiet pre-roll
+            stream.pushAudio(multiToneFrame(16_000, 1, 10 * 16_000));
+            stream.pushAudio(AudioFrame.create(16_000, 1, 8_000)); // 0.5s silence lead-in
+            long turn2Start = stream.totalSamples(); // 168,000 samples (10.5s)
+
+            // Production PipelineEngine passes absolute event.timestamp() as boundary.elapsed()
+            stream.onUserSpeechStart(new TurnDetector.SpeechBoundary(
+                    2L, 1L, turn2Start, Duration.ofMillis(turn2Start * 1_000L / 16_000L)));
+            assertThat(stream.bufferedSamples()).isEqualTo(8_000);
+            assertThat(stream.turnStartSample()).isEqualTo(turn2Start - 8_000);
+
+            // Turn 2: 1 second of silence followed by speech end boundary
+            stream.pushAudio(AudioFrame.create(16_000, 1, 16_000));
+            long turn2End = stream.totalSamples();
+            stream.onUserSpeechEnd(new TurnDetector.SpeechBoundary(
+                    2L, 1L, turn2End, Duration.ofMillis(turn2End * 1_000L / 16_000L)));
+
+            // Simulate branch skew: loud Turn 3 audio arrives BEFORE predict() executes for Turn 2
+            stream.pushAudio(multiToneFrame(16_000, 1, 2 * 16_000));
+
+            TurnDetector.Prediction prediction = stream.predict(
+                            new TurnDetector.PredictionRequest(
+                                    77L, 2L, 1L, turn2End - (turn2Start - 8_000), null, null),
+                            CancellationToken.none())
+                    .get(10, TimeUnit.SECONDS);
+            // Both Turn 1 tone and Turn 3 tone must be excluded -> pure silence probability
+            assertThat(prediction.probability()).isCloseTo(silenceProb, within(1e-4));
+        }
+    }
+
+    @Test
+    void openStreamCancellationRaceLeavesZeroActiveStreams() throws Exception {
+        Path modelFile = tempDir.resolve(SmartTurnOptions.DEFAULT_MODEL_FILENAME);
+        Files.write(modelFile, buildMinimalSmartTurnOnnxModel(800));
+
+        try (SmartTurnDetector detector = SmartTurnDetector.fromModelFile(modelFile);
+                ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 100; i++) {
+                CancellationToken.Source source = CancellationToken.source();
+                CountDownLatch ready = new CountDownLatch(2);
+                CountDownLatch start = new CountDownLatch(1);
+                Future<SmartTurnStream> openFuture = pool.submit(() -> {
+                    ready.countDown();
+                    start.await(2, TimeUnit.SECONDS);
+                    try {
+                        return detector.openStream(
+                                TurnDetector.StreamOptions.defaults(), source.token());
+                    } catch (CancellationException expected) {
+                        return null;
+                    }
+                });
+                Future<?> cancelFuture = pool.submit(() -> {
+                    ready.countDown();
+                    start.await(2, TimeUnit.SECONDS);
+                    source.cancel();
+                    return null;
+                });
+                assertThat(ready.await(2, TimeUnit.SECONDS)).isTrue();
+                start.countDown();
+                SmartTurnStream opened = openFuture.get(5, TimeUnit.SECONDS);
+                cancelFuture.get(5, TimeUnit.SECONDS);
+                if (opened != null) {
+                    opened.close();
+                }
+                assertThat(detector.activeStreamCount()).isZero();
+            }
+        }
+    }
+
+    @Test
+    void builderPropagatesExpectedSha256IntoDownloader() throws Exception {
+        byte[] modelBytes = buildMinimalSmartTurnOnnxModel(800);
+        HttpServer server = HttpServer.create(
+                new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        ExecutorService serverPool = Executors.newVirtualThreadPerTaskExecutor();
+        server.setExecutor(serverPool);
+        server.createContext("/", exchange -> {
+            exchange.sendResponseHeaders(200, modelBytes.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(modelBytes);
+            }
+        });
+        server.start();
+        try {
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            SmartTurnModelDownloader downloader = SmartTurnModelDownloader.builder()
+                    .baseUrl(baseUrl)
+                    .expectedSha256(null)
+                    .build();
+            Path destination = tempDir.resolve("propagated").resolve("model.onnx");
+            assertThatThrownBy(() -> SmartTurnDetector.builder()
+                            .downloader(downloader)
+                            .modelFile(destination)
+                            .expectedSha256("f".repeat(64))
+                            .build())
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("SHA-256 mismatch");
+            // Propagated check must reject during download BEFORE installing destination file
+            assertThat(Files.exists(destination)).isFalse();
+        } finally {
+            server.stop(0);
+            serverPool.shutdownNow();
+        }
+    }
+
     private static AudioFrame multiToneFrame(
             int sampleRate, int channels, int samplesPerChannel) {
         short[] samples = new short[samplesPerChannel * channels];

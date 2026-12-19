@@ -126,27 +126,86 @@ public interface TurnDetector extends AutoCloseable {
         }
     }
 
-    /** Per-session stateful audio turn-detection stream. */
+    /**
+     * Per-session stateful audio turn-detection stream.
+     *
+     * <p><strong>Threading:</strong> {@link #pushAudio(AudioFrame)},
+     * {@link #onUserSpeechStart(SpeechBoundary)}, {@link #onUserSpeechEnd(SpeechBoundary)},
+     * {@link #onAgentSpeechStart(long)}, {@link #onAgentSpeechEnd(long)}, and
+     * {@link #reset(long)} may be driven from the runtime's dedicated EOT worker or serialized
+     * caller. Implementations must not block the session event loop and must keep
+     * {@link #cancelPrediction(long)} and {@link #close()} non-blocking with respect to any
+     * in-flight inference so shutdown and speech resumption cannot deadlock.
+     *
+     * <p><strong>Ownership:</strong> Each stream is isolated to one session attempt and owned by
+     * the runtime that called {@link #openStream(StreamOptions, CancellationToken)}. The runtime
+     * closes the stream when the attempt ends, on handoff when non-reusable, or when the parent
+     * {@link CancellationToken} fires. {@link #close()} must be idempotent.
+     *
+     * <p><strong>Sample coordinates:</strong> All {@code sampleIndex} and {@code turnSamples}
+     * values are expressed on the shared monotonic, normalized 16 kHz mono PCM timeline (zero at
+     * session/input-pump start, never reset by wall-clock jumps).
+     */
     interface Stream extends AutoCloseable {
+        /**
+         * Feeds the next contiguous normalized PCM frame on the session's monotonic timeline.
+         * Implementations should avoid unbounded buffering and must not retain references to
+         * caller-mutated buffers after returning.
+         */
         void pushAudio(AudioFrame frame);
 
+        /**
+         * Marks the start or resumption of user speech at {@link SpeechBoundary#sampleIndex()}.
+         * Implementations must discard audio retention belonging exclusively to earlier turns and
+         * invalidate stale pending predictions for prior revisions.
+         */
         void onUserSpeechStart(SpeechBoundary boundary);
 
+        /**
+         * Marks confirmed end-of-user-speech at {@link SpeechBoundary#sampleIndex()}.
+         * {@code boundary.sampleIndex()} represents the speech-end sample on the shared timeline
+         * after subtracting confirmed VAD silence.
+         */
         void onUserSpeechEnd(SpeechBoundary boundary);
 
+        /** Optional notification that assistant playback started at {@code sampleIndex}. */
         default void onAgentSpeechStart(long sampleIndex) {
         }
 
+        /** Optional notification that assistant playback stopped at {@code sampleIndex}. */
         default void onAgentSpeechEnd(long sampleIndex) {
         }
 
+        /**
+         * Starts an asynchronous end-of-turn prediction for {@code request}.
+         *
+         * <p><strong>Cancellation &amp; completion:</strong> Cancelling either
+         * {@code cancellationToken} or invoking {@link #cancelPrediction(long)} must abort work
+         * promptly (or discard its result) and complete the returned future normally or with a
+         * {@link java.util.concurrent.CancellationException}; it must never remain permanently
+         * incomplete. Returned {@link Prediction} counters must echo {@code request.requestId()},
+         * {@code request.turnId()}, and {@code request.speechRevision()}.
+         */
         CompletableFuture<Prediction> predict(
                 PredictionRequest request, CancellationToken cancellationToken);
 
+        /**
+         * Best-effort, idempotent cancellation of a previously issued prediction request. Safe to
+         * call for unknown or already-completed request IDs.
+         */
         void cancelPrediction(long requestId);
 
+        /**
+         * Resets turn-scoped state and cancels pending predictions for turns earlier than
+         * {@code turnId}, preparing the stream for subsequent speech on the same session timeline.
+         */
         void reset(long turnId);
 
+        /**
+         * Releases per-session buffers and cancels all outstanding predictions idempotently.
+         * Shared model weights owned by the parent {@link TurnDetector} must remain usable for
+         * other active streams.
+         */
         @Override
         void close();
     }

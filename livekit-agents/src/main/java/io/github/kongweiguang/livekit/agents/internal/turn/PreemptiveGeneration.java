@@ -67,11 +67,24 @@ public final class PreemptiveGeneration implements AutoCloseable {
     }
 
     /**
+     * Pairs a claimed speculative chunk stream with the immutable {@link ReplySnapshot} it was
+     * generated against so execution-time authorization can revalidate immediately before
+     * consumption (P1-11).
+     */
+    public record SpeculativeMatch(ReplySnapshot snapshot, AsyncStream<LlmChunk> stream) {
+        public SpeculativeMatch {
+            Objects.requireNonNull(snapshot, "snapshot");
+            Objects.requireNonNull(stream, "stream");
+        }
+    }
+
+    /**
      * Starts or retains a speculative completion matching the supplied candidate snapshot.
      *
-     * <p>When an identical snapshot is already running (for example, a {@code FINAL_TRANSCRIPT}
-     * confirming an earlier {@code PREFLIGHT_TRANSCRIPT}), the active attempt is kept alive to
-     * avoid redundant model calls.
+     * <p>When an identical generation snapshot is already running (for example, a
+     * {@code FINAL_TRANSCRIPT} confirming an earlier {@code PREFLIGHT_TRANSCRIPT}), the active
+     * attempt is kept alive and its tracked snapshot advances to the latest
+     * {@code transcriptRevision} to avoid redundant model calls.
      */
     public void start(
             TurnController.PreemptiveGenerationEvent event,
@@ -92,8 +105,15 @@ public final class PreemptiveGeneration implements AutoCloseable {
             return;
         }
         SpeculativeLlm speculativeLlm = (SpeculativeLlm) providers.llm();
-        ReplySnapshot snapshot = new ReplySnapshot(
-                event.turnId(), activityGeneration, agent.id(), transcript, baseChatContext);
+        ReplySnapshot snapshot = ReplySnapshot.of(
+                event.turnId(),
+                event.speechRevision(),
+                event.transcriptRevision(),
+                activityGeneration,
+                agent.id(),
+                agent.instructions(),
+                transcript,
+                baseChatContext);
 
         Attempt cancelled = null;
         Attempt attempt = null;
@@ -104,8 +124,15 @@ public final class PreemptiveGeneration implements AutoCloseable {
             }
             if (active != null
                     && !active.cancelled.get()
-                    && active.snapshot.matches(
-                            activityGeneration, agent.id(), transcript, baseChatContext)) {
+                    && active.snapshot.matchesGeneration(
+                            snapshot.turnId(),
+                            snapshot.speechRevision(),
+                            snapshot.activityGeneration(),
+                            snapshot.agentId(),
+                            snapshot.instructions(),
+                            snapshot.transcript(),
+                            snapshot.chatContextItems())) {
+                active.snapshot = snapshot;
                 return;
             }
             cancelled = active;
@@ -117,7 +144,7 @@ public final class PreemptiveGeneration implements AutoCloseable {
         if (cancelled != null) {
             cancelled.cancel();
         }
-        spawnAttempt(attempt, speculativeLlm, agent);
+        spawnAttempt(attempt, speculativeLlm);
     }
 
     /** Cancels the active speculative attempt when a newer interim invalidates its turn. */
@@ -139,38 +166,34 @@ public final class PreemptiveGeneration implements AutoCloseable {
     }
 
     /**
-     * Atomically detaches and returns the speculative chunk stream when its snapshot matches the
-     * formal commit inputs; otherwise cancels and discards the stale attempt.
+     * Atomically detaches and returns the speculative match (snapshot + stream) when every field
+     * of its snapshot matches the formal commit inputs; otherwise cancels and discards the stale
+     * attempt.
      */
-    public Optional<AsyncStream<LlmChunk>> consumeIfMatching(
-            long activityGeneration,
-            String agentId,
-            String transcript,
-            ChatContext baseChatContext) {
-        Objects.requireNonNull(agentId, "agentId");
-        Objects.requireNonNull(transcript, "transcript");
-        Objects.requireNonNull(baseChatContext, "baseChatContext");
+    public Optional<SpeculativeMatch> claimIfMatching(ReplySnapshot expected) {
+        Objects.requireNonNull(expected, "expected");
         Attempt detached;
-        boolean matched;
+        ReplySnapshot matchedSnapshot = null;
         lock.lock();
         try {
             detached = active;
             active = null;
-            matched = detached != null
+            if (detached != null
                     && !detached.cancelled.get()
-                    && detached.snapshot.matches(
-                            activityGeneration, agentId, transcript, baseChatContext);
+                    && detached.snapshot.matches(expected)) {
+                matchedSnapshot = detached.snapshot;
+            }
         } finally {
             lock.unlock();
         }
         if (detached == null) {
             return Optional.empty();
         }
-        if (!matched) {
+        if (matchedSnapshot == null) {
             detached.cancel();
             return Optional.empty();
         }
-        return Optional.of(detached.view);
+        return Optional.of(new SpeculativeMatch(matchedSnapshot, detached.view));
     }
 
     /** Cancels and discards any active speculative attempt without closing the coordinator. */
@@ -205,10 +228,11 @@ public final class PreemptiveGeneration implements AutoCloseable {
         }
     }
 
-    private void spawnAttempt(Attempt attempt, SpeculativeLlm llm, Agent agent) {
-        LlmRequest request = buildSpeculativeRequest(agent, attempt.snapshot, attempt.source);
+    private void spawnAttempt(Attempt attempt, SpeculativeLlm llm) {
+        ReplySnapshot snapshot = attempt.snapshot;
+        LlmRequest request = buildSpeculativeRequest(snapshot, attempt.source);
         try {
-            tasks.spawn("preemptive-llm-" + attempt.snapshot.turnId(), taskToken -> {
+            tasks.spawn("preemptive-llm-" + snapshot.turnId(), taskToken -> {
                 CancellationToken.Registration reg = taskToken.onCancel(attempt::cancel);
                 AsyncStream<LlmChunk> stream = null;
                 try {
@@ -247,12 +271,12 @@ public final class PreemptiveGeneration implements AutoCloseable {
 
     /** Builds a request copy containing instructions and speculative user text without mutating history. */
     private static LlmRequest buildSpeculativeRequest(
-            Agent agent, ReplySnapshot snapshot, CancellationToken cancellationToken) {
-        List<ChatItem> baseItems = snapshot.chatContext().items();
-        boolean hasInstructions = !agent.instructions().isBlank();
+            ReplySnapshot snapshot, CancellationToken cancellationToken) {
+        List<ChatItem> baseItems = snapshot.chatContextItems();
+        boolean hasInstructions = !snapshot.instructions().isBlank();
         List<ChatItem> items = new ArrayList<>(baseItems.size() + (hasInstructions ? 2 : 1));
         if (hasInstructions) {
-            items.add(ChatMessage.system(agent.instructions()));
+            items.add(ChatMessage.system(snapshot.instructions()));
         }
         items.addAll(baseItems);
         items.add(ChatMessage.user(snapshot.transcript()));
@@ -272,7 +296,7 @@ public final class PreemptiveGeneration implements AutoCloseable {
 
     /** One cancellable speculative LLM stream backed by a bounded replayable channel. */
     private static final class Attempt {
-        private final ReplySnapshot snapshot;
+        private volatile ReplySnapshot snapshot;
         private final CancellationToken.Source source = CancellationToken.source();
         private final AsyncChannel<LlmChunk> buffer;
         private final AtomicBoolean cancelled = new AtomicBoolean();

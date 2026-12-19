@@ -169,7 +169,7 @@ final class PipelineLoadHarness implements AutoCloseable {
     void runNormalTurn(String text) {
         int handleIndex = handleCount();
         long registrations = audioOutput.playoutRegistrationCount();
-        audioInput.sendUtterance(text);
+        audioInput.sendUtterance(text, this::awaitUserSpeaking);
         awaitHandleCount(handleIndex + 1);
         awaitPendingPlayout(registrations);
         audioOutput.completePlayout();
@@ -183,11 +183,11 @@ final class PipelineLoadHarness implements AutoCloseable {
     void runBargeInTurn(String slowText, String afterText) {
         int handleIndex = handleCount();
         long firstRegistration = audioOutput.playoutRegistrationCount();
-        audioInput.sendUtterance(slowText);
+        audioInput.sendUtterance(slowText, this::awaitUserSpeaking);
         awaitHandleCount(handleIndex + 1);
         awaitPendingPlayout(firstRegistration);
         long secondRegistration = audioOutput.playoutRegistrationCount();
-        audioInput.sendUtterance(afterText);
+        audioInput.sendUtterance(afterText, this::awaitUserSpeaking);
         awaitHandleCount(handleIndex + 2);
         awaitPendingPlayout(secondRegistration);
         audioOutput.completePlayout();
@@ -206,7 +206,7 @@ final class PipelineLoadHarness implements AutoCloseable {
     void runHandoffTurn(String text) {
         int handleIndex = handleCount();
         long registrations = audioOutput.playoutRegistrationCount();
-        audioInput.sendUtterance(text);
+        audioInput.sendUtterance(text, this::awaitUserSpeaking);
         awaitHandleCount(handleIndex + 1);
         awaitPendingPlayout(registrations);
         SpeechHandle handle = handleAt(handleIndex);
@@ -293,6 +293,10 @@ final class PipelineLoadHarness implements AutoCloseable {
         }
     }
 
+    private void awaitUserSpeaking() {
+        awaitEvent(() -> session.userState() == UserState.SPEAKING, "user speaking");
+    }
+
     private void awaitHandleCount(int expected) {
         awaitEvent(() -> handles.size() >= expected, "speech handle " + expected);
     }
@@ -318,7 +322,10 @@ final class PipelineLoadHarness implements AutoCloseable {
             while (!condition.getAsBoolean()) {
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) {
-                    throw new AssertionError("Timed out waiting for " + description + " in " + tag);
+                    throw new AssertionError("Timed out waiting for " + description + " in " + tag
+                            + " state=" + session.state()
+                            + " userState=" + session.userState()
+                            + " events=" + events);
                 }
                 try {
                     eventChanged.awaitNanos(remaining);
@@ -533,11 +540,14 @@ final class PipelineLoadHarness implements AutoCloseable {
             return frames;
         }
 
-        private void sendUtterance(String text) {
+        private void sendUtterance(String text, Runnable awaitSpeechStart) {
             Map<String, Object> meta = Map.of("utterance", text);
             for (int frameIndex = 0; frameIndex < 2; frameIndex++) {
                 frames.send(loudFrame(meta));
             }
+            // Match physical speech causality: VAD START_OF_SPEECH precedes STT FINAL_TRANSCRIPT
+            // (required in TurnMode.EOT where bare finals do not open ghost turns per P1-05).
+            awaitSpeechStart.run();
             for (int frameIndex = 0; frameIndex < 2; frameIndex++) {
                 frames.send(silentFrame());
             }

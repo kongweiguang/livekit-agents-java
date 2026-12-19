@@ -80,12 +80,18 @@ public final class WhisperFeatureExtractor {
 
     /** Creates an extractor for {@code maxWindowSeconds} of 16 kHz mono audio. */
     public WhisperFeatureExtractor(int maxWindowSeconds) {
-        if (maxWindowSeconds <= 0) {
+        if (maxWindowSeconds < SmartTurnOptions.MIN_MAX_WINDOW_SECONDS
+                || maxWindowSeconds > SmartTurnOptions.MAX_MAX_WINDOW_SECONDS) {
             throw new IllegalArgumentException(
-                    "maxWindowSeconds must be positive: " + maxWindowSeconds);
+                    "maxWindowSeconds must be within ["
+                            + SmartTurnOptions.MIN_MAX_WINDOW_SECONDS
+                            + ", "
+                            + SmartTurnOptions.MAX_MAX_WINDOW_SECONDS
+                            + "]: "
+                            + maxWindowSeconds);
         }
         this.maxWindowSeconds = maxWindowSeconds;
-        this.targetSamples = maxWindowSeconds * SAMPLE_RATE;
+        this.targetSamples = Math.multiplyExact(maxWindowSeconds, SAMPLE_RATE);
         this.outputFrames = this.targetSamples / HOP_LENGTH;
     }
 
@@ -102,7 +108,7 @@ public final class WhisperFeatureExtractor {
     }
 
     public int featureLength() {
-        return N_MELS * outputFrames;
+        return Math.multiplyExact(N_MELS, outputFrames);
     }
 
     /** Extracts {@code float[80 * outputFrames]} Log-Mel features from 16 kHz PCM-16 samples. */

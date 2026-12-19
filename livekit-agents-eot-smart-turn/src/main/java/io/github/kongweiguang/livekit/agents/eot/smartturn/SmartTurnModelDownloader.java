@@ -22,6 +22,8 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import okhttp3.Call;
 import okhttp3.HttpUrl;
@@ -37,12 +39,19 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Addresses concurrent download races and corrupted cache persistence:
  * <ul>
- *   <li>Serializes concurrent writers targeting the same canonical model path with both an
- *       in-process {@link ReentrantLock} and a best-effort OS-level {@link FileLock}.
+ *   <li>Serializes concurrent writers targeting the same canonical model path with a
+ *       reference-counted in-process {@link ReentrantLock} and a best-effort OS-level
+ *       {@link FileLock}. Both locks are acquired cooperatively with {@link CancellationToken}
+ *       checks so cancelled callers stop waiting promptly.
+ *   <li>Retains the sibling {@code .<name>.lock} file on disk after release so cross-process
+ *       exclusion remains bound to a stable inode on POSIX and Windows filesystems.
  *   <li>Streams payloads into a unique sibling temporary file ({@code .<name>.<uuid>.tmp}) and
  *       publishes via {@link StandardCopyOption#ATOMIC_MOVE} (with replace fallback).
- *   <li>Rejects zero-byte files and validates optional SHA-256 checksums for both cached and
- *       freshly downloaded artifacts, automatically re-downloading corrupted cached files.
+ *   <li>Pins the verified official artifact size ({@value #DEFAULT_EXPECTED_SIZE} bytes) and
+ *       SHA-256 digest ({@value #DEFAULT_SHA256}) whenever targeting the official descriptor
+ *       ({@value #DEFAULT_REPO_ID} / {@value #DEFAULT_REVISION} /
+ *       {@value #DEFAULT_MODEL_FILENAME}) unless explicitly overridden. Both cached and freshly
+ *       downloaded artifacts are verified; corrupted cached files are automatically re-downloaded.
  * </ul>
  */
 public final class SmartTurnModelDownloader {
@@ -52,28 +61,55 @@ public final class SmartTurnModelDownloader {
     public static final String DEFAULT_REPO_ID = "pipecat-ai/smart-turn-v3";
     public static final String DEFAULT_REVISION = "main";
     public static final String DEFAULT_MODEL_FILENAME = SmartTurnOptions.DEFAULT_MODEL_FILENAME;
+    public static final long DEFAULT_EXPECTED_SIZE = 8_679_182L;
+    public static final String DEFAULT_SHA256 =
+            "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f";
 
     private static final int COPY_BUFFER_SIZE = 16 * 1024;
-    private static final ConcurrentHashMap<Path, ReentrantLock> PATH_LOCKS =
+    private static final long LOCK_POLL_MILLIS = 10L;
+    private static final ConcurrentHashMap<Path, LockEntry> PATH_LOCKS =
             new ConcurrentHashMap<>();
 
+    private final String baseUrl;
+    private final String repoId;
+    private final String revision;
     private final HttpUrl modelUrl;
     private final String modelFilename;
     private final OkHttpClient httpClient;
     private final boolean force;
     private final String expectedSha256;
+    private final long expectedSize;
+    private final boolean expectedSha256Explicit;
+    private final boolean expectedSizeExplicit;
+
+    private static final class LockEntry {
+        final ReentrantLock lock = new ReentrantLock();
+        int refs;
+    }
 
     private SmartTurnModelDownloader(
+            String baseUrl,
+            String repoId,
+            String revision,
             HttpUrl modelUrl,
             String modelFilename,
             OkHttpClient httpClient,
             boolean force,
-            String expectedSha256) {
+            String expectedSha256,
+            long expectedSize,
+            boolean expectedSha256Explicit,
+            boolean expectedSizeExplicit) {
+        this.baseUrl = baseUrl;
+        this.repoId = repoId;
+        this.revision = revision;
         this.modelUrl = modelUrl;
         this.modelFilename = modelFilename;
         this.httpClient = httpClient;
         this.force = force;
         this.expectedSha256 = expectedSha256;
+        this.expectedSize = expectedSize;
+        this.expectedSha256Explicit = expectedSha256Explicit;
+        this.expectedSizeExplicit = expectedSizeExplicit;
     }
 
     /** Creates a downloader targeting the official HuggingFace Smart Turn v3.2 CPU ONNX artifact. */
@@ -81,7 +117,7 @@ public final class SmartTurnModelDownloader {
         return builder().build();
     }
 
-    /** Returns a builder for mirrors, custom HTTP clients, forced refresh, and SHA-256 checks. */
+    /** Returns a builder for mirrors, custom HTTP clients, forced refresh, and integrity checks. */
     public static Builder builder() {
         return new Builder();
     }
@@ -95,6 +131,39 @@ public final class SmartTurnModelDownloader {
     /** Returns the resolved download URL configured on this downloader. */
     public String modelUrl() {
         return modelUrl.toString();
+    }
+
+    /** Returns the enforced lowercase SHA-256 digest, or {@code null} if explicitly disabled or custom. */
+    public String expectedSha256() {
+        return expectedSha256;
+    }
+
+    /** Returns the enforced exact byte size, or {@code -1} when only non-empty size is required. */
+    public long expectedSize() {
+        return expectedSize;
+    }
+
+    /** Returns a builder pre-populated with this downloader's settings for controlled overrides. */
+    public Builder toBuilder() {
+        Builder copy = new Builder()
+                .baseUrl(baseUrl)
+                .repoId(repoId)
+                .revision(revision)
+                .modelFilename(modelFilename)
+                .httpClient(httpClient)
+                .force(force);
+        if (expectedSha256Explicit) {
+            copy.expectedSha256(expectedSha256);
+        }
+        if (expectedSizeExplicit) {
+            copy.expectedSize(expectedSize);
+        }
+        return copy;
+    }
+
+    /** Package-private test seam asserting reference-counted lock entries are released cleanly. */
+    static int activeLockEntryCount() {
+        return PATH_LOCKS.size();
     }
 
     /** Downloads into {@code targetDirectory} with no cancellation token and returns the ONNX file path. */
@@ -122,9 +191,11 @@ public final class SmartTurnModelDownloader {
     /**
      * Downloads or validates the model at an explicit {@code destinationFile} path.
      *
-     * <p>Concurrent calls targeting the same canonical path serialize on an in-process lock and a
-     * sibling OS file lock, write to a unique temporary file, verify non-empty length and optional
-     * SHA-256 digest, and atomically replace {@code destinationFile}.
+     * <p>Concurrent calls targeting the same canonical path serialize on a reference-counted
+     * in-process lock and a persistent sibling OS file lock ({@code .<name>.lock}). Lock waits
+     * poll cooperatively against {@code cancellationToken}, write to a unique temporary file,
+     * verify exact size/SHA-256 when configured (defaulting to the official descriptor), and
+     * atomically replace {@code destinationFile}.
      */
     public Path downloadToFile(Path destinationFile, CancellationToken cancellationToken)
             throws IOException {
@@ -138,22 +209,54 @@ public final class SmartTurnModelDownloader {
             Files.createDirectories(parent);
         }
 
-        ReentrantLock pathLock = PATH_LOCKS.computeIfAbsent(canonical, ignored -> new ReentrantLock());
+        LockEntry entry = acquireLockEntry(canonical);
+        boolean locked = false;
         try {
-            pathLock.lockInterruptibly();
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            CancellationException cancelled =
-                    new CancellationException("Interrupted while waiting for model download lock");
-            cancelled.initCause(interrupted);
-            throw cancelled;
-        }
-
-        try {
+            lockCooperatively(entry.lock, cancellationToken);
+            locked = true;
             cancellationToken.throwIfCancelled();
             return downloadWithFileLock(canonical, cancellationToken);
         } finally {
-            pathLock.unlock();
+            if (locked) {
+                entry.lock.unlock();
+            }
+            releaseLockEntry(canonical, entry);
+        }
+    }
+
+    private static LockEntry acquireLockEntry(Path canonical) {
+        return PATH_LOCKS.compute(canonical, (key, existing) -> {
+            LockEntry entry = existing != null ? existing : new LockEntry();
+            entry.refs++;
+            return entry;
+        });
+    }
+
+    private static void releaseLockEntry(Path canonical, LockEntry entry) {
+        PATH_LOCKS.computeIfPresent(canonical, (key, existing) -> {
+            if (existing != entry) {
+                return existing;
+            }
+            entry.refs--;
+            return entry.refs <= 0 ? null : existing;
+        });
+    }
+
+    private static void lockCooperatively(
+            ReentrantLock lock, CancellationToken cancellationToken) {
+        while (true) {
+            cancellationToken.throwIfCancelled();
+            try {
+                if (lock.tryLock(LOCK_POLL_MILLIS, TimeUnit.MILLISECONDS)) {
+                    return;
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                CancellationException cancelled =
+                        new CancellationException("Interrupted while waiting for model download lock");
+                cancelled.initCause(interrupted);
+                throw cancelled;
+            }
         }
     }
 
@@ -169,7 +272,7 @@ public final class SmartTurnModelDownloader {
                         lockFile,
                         StandardOpenOption.CREATE,
                         StandardOpenOption.WRITE);
-                fileLock = lockChannel.lock();
+                fileLock = tryLockFileCooperatively(lockChannel, cancellationToken);
             } catch (OverlappingFileLockException | UnsupportedOperationException | IOException lockFailure) {
                 // In-process serialization is already guaranteed by PATH_LOCKS; fall back safely
                 // when the underlying filesystem or lock aliasing forbids OS file locks.
@@ -204,12 +307,36 @@ public final class SmartTurnModelDownloader {
                 } catch (IOException ignored) {
                     // Best-effort close.
                 }
+                // Intentionally retain the .lock file so cross-process exclusion stays bound to a
+                // stable inode across concurrent openers on POSIX and Windows filesystems.
+            }
+        }
+    }
+
+    private static FileLock tryLockFileCooperatively(
+            FileChannel channel, CancellationToken cancellationToken) throws IOException {
+        CountDownLatch cancelledLatch = new CountDownLatch(1);
+        CancellationToken.Registration registration =
+                cancellationToken.onCancel(cancelledLatch::countDown);
+        try {
+            while (true) {
+                cancellationToken.throwIfCancelled();
+                FileLock acquired = channel.tryLock();
+                if (acquired != null) {
+                    return acquired;
+                }
                 try {
-                    Files.deleteIfExists(lockFile);
-                } catch (IOException ignored) {
-                    // Another process may still hold the lock file.
+                    cancelledLatch.await(LOCK_POLL_MILLIS, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    CancellationException cancelled = new CancellationException(
+                            "Interrupted while waiting for OS model file lock");
+                    cancelled.initCause(interrupted);
+                    throw cancelled;
                 }
             }
+        } finally {
+            registration.close();
         }
     }
 
@@ -220,6 +347,14 @@ public final class SmartTurnModelDownloader {
         long size = Files.size(destination);
         if (size <= 0L) {
             LOGGER.warn("Cached Smart Turn model is empty ({}); re-downloading", destination);
+            return false;
+        }
+        if (expectedSize > 0L && size != expectedSize) {
+            LOGGER.warn(
+                    "Cached Smart Turn model size mismatch at {} (expected={}, actual={}); re-downloading",
+                    destination,
+                    expectedSize,
+                    size);
             return false;
         }
         if (expectedSha256 != null) {
@@ -282,6 +417,15 @@ public final class SmartTurnModelDownloader {
                 throw new IOException(
                         "Downloaded Smart Turn model is empty (0 bytes) from " + modelUrl);
             }
+            if (expectedSize > 0L && bytesWritten != expectedSize) {
+                throw new IOException(
+                        "Size mismatch for Smart Turn model downloaded from "
+                                + modelUrl
+                                + ": expected="
+                                + expectedSize
+                                + ", actual="
+                                + bytesWritten);
+            }
             String actualSha256 = HexFormat.of().formatHex(digest.digest());
             if (expectedSha256 != null && !expectedSha256.equals(actualSha256)) {
                 throw new IOException(
@@ -292,6 +436,7 @@ public final class SmartTurnModelDownloader {
                                 + ", actual="
                                 + actualSha256);
             }
+            cancellationToken.throwIfCancelled();
             moveIntoPlace(temp, destination);
             moved = true;
         } catch (CancellationException failure) {
@@ -353,7 +498,7 @@ public final class SmartTurnModelDownloader {
         }
     }
 
-    /** Fluent configuration for mirrors, custom clients, forced refresh, and SHA-256 checks. */
+    /** Fluent configuration for mirrors, custom clients, forced refresh, and integrity checks. */
     public static final class Builder {
         private String baseUrl = DEFAULT_BASE_URL;
         private String repoId = DEFAULT_REPO_ID;
@@ -362,45 +507,83 @@ public final class SmartTurnModelDownloader {
         private OkHttpClient httpClient;
         private boolean force;
         private String expectedSha256;
+        private boolean expectedSha256Explicit;
+        private long expectedSize = -1L;
+        private boolean expectedSizeExplicit;
 
         private Builder() {
         }
 
+        /** Sets the mirror or HuggingFace origin base URL (must be http or https). */
         public Builder baseUrl(String baseUrl) {
             this.baseUrl = baseUrl;
             return this;
         }
 
+        /**
+         * Sets the repository identifier. Changing {@code repoId}, {@code revision}, or
+         * {@code modelFilename} away from the official descriptor disables automatic pinning of
+         * {@link #DEFAULT_SHA256} and {@link #DEFAULT_EXPECTED_SIZE}; callers should supply
+         * explicit integrity metadata for custom artifacts.
+         */
         public Builder repoId(String repoId) {
             this.repoId = repoId;
             return this;
         }
 
+        /**
+         * Sets the repository revision segment used in the download URL. Note that callers using
+         * custom revisions should supply a matching directory to {@link #download(Path)} because
+         * {@link #defaultCacheDirectory()} is keyed only to {@value #DEFAULT_REVISION}.
+         */
         public Builder revision(String revision) {
             this.revision = revision;
             return this;
         }
 
+        /** Sets the single-segment artifact filename placed inside the target cache directory. */
         public Builder modelFilename(String modelFilename) {
             this.modelFilename = modelFilename;
             return this;
         }
 
+        /** Supplies a custom OkHttp client for proxies, timeouts, or test interceptors. */
         public Builder httpClient(OkHttpClient httpClient) {
             this.httpClient = httpClient;
             return this;
         }
 
+        /** When {@code true}, bypasses valid cached files and re-downloads unconditionally. */
         public Builder force(boolean force) {
             this.force = force;
             return this;
         }
 
+        /**
+         * Overrides the expected SHA-256 hex digest. Passing {@code null} or blank explicitly opts
+         * out of checksum pinning (for example, in custom mirror tests).
+         */
         public Builder expectedSha256(String expectedSha256) {
             this.expectedSha256 = expectedSha256;
+            this.expectedSha256Explicit = true;
             return this;
         }
 
+        /**
+         * Sets the exact expected artifact byte length; must be positive when provided.
+         * Automatically pinned to {@value #DEFAULT_EXPECTED_SIZE} bytes for the official artifact.
+         */
+        public Builder expectedSize(long expectedSize) {
+            if (expectedSize <= 0L) {
+                throw new IllegalArgumentException(
+                        "expectedSize must be positive: " + expectedSize);
+            }
+            this.expectedSize = expectedSize;
+            this.expectedSizeExplicit = true;
+            return this;
+        }
+
+        /** Builds an immutable, integrity-enforcing {@link SmartTurnModelDownloader}. */
         public SmartTurnModelDownloader build() {
             String rawBase = baseUrl == null ? "" : baseUrl.trim();
             while (rawBase.endsWith("/")) {
@@ -420,7 +603,25 @@ public final class SmartTurnModelDownloader {
                 throw new IllegalArgumentException(
                         "modelFilename must be a single file name: " + modelFilename);
             }
-            String normalizedSha = SmartTurnOptions.normalizeSha256(expectedSha256);
+
+            boolean isOfficialDescriptor =
+                    DEFAULT_REPO_ID.equals(cleanRepo)
+                            && DEFAULT_REVISION.equals(cleanRevision)
+                            && DEFAULT_MODEL_FILENAME.equals(cleanFilename);
+            String effectiveSha256;
+            long effectiveSize;
+            if (expectedSha256Explicit) {
+                effectiveSha256 = SmartTurnOptions.normalizeSha256(expectedSha256);
+                effectiveSize = expectedSizeExplicit
+                        ? expectedSize
+                        : (DEFAULT_SHA256.equals(effectiveSha256) ? DEFAULT_EXPECTED_SIZE : -1L);
+            } else if (isOfficialDescriptor) {
+                effectiveSha256 = DEFAULT_SHA256;
+                effectiveSize = expectedSizeExplicit ? expectedSize : DEFAULT_EXPECTED_SIZE;
+            } else {
+                effectiveSha256 = null;
+                effectiveSize = expectedSizeExplicit ? expectedSize : -1L;
+            }
 
             HttpUrl resolvedUrl = parsedBase.newBuilder()
                     .addPathSegments(cleanRepo)
@@ -430,7 +631,17 @@ public final class SmartTurnModelDownloader {
                     .build();
             OkHttpClient client = httpClient != null ? httpClient : new OkHttpClient();
             return new SmartTurnModelDownloader(
-                    resolvedUrl, cleanFilename, client, force, normalizedSha);
+                    rawBase,
+                    cleanRepo,
+                    cleanRevision,
+                    resolvedUrl,
+                    cleanFilename,
+                    client,
+                    force,
+                    effectiveSha256,
+                    effectiveSize,
+                    expectedSha256Explicit,
+                    expectedSizeExplicit);
         }
 
         private static String requireNonBlank(String value, String name) {

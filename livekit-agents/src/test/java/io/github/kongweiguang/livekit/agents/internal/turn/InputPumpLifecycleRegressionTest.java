@@ -160,7 +160,7 @@ class InputPumpLifecycleRegressionTest {
             return null;
         }).join();
         awaitCondition(() -> newStt.streams().size() == 1 && newVad.streams().size() == 1);
-        assertThat(input.framesCalls.get()).isEqualTo(2);
+        awaitCondition(() -> input.framesCalls.get() == 2);
 
         AudioFrame frame = AudioFrame.fromPcm16(new short[160], 16_000, 1);
         input.emit(frame);

@@ -184,11 +184,11 @@ class SttStreamAdapterTest {
             parent.cancel();
 
             assertThat(call.token.isCancelled()).isTrue();
-            assertThat(call.future.isCancelled()).isTrue();
             for (Thread worker : workers) {
                 worker.join(Duration.ofSeconds(1));
                 assertThat(worker.isAlive()).as("worker %s leaked", worker.getName()).isFalse();
             }
+            assertThat(call.future.isCancelled()).isTrue();
             assertThatThrownBy(() -> stream.events().next())
                     .isInstanceOf(java.util.concurrent.CancellationException.class);
             assertThatThrownBy(() -> stream.pushFrame(frame(2)))

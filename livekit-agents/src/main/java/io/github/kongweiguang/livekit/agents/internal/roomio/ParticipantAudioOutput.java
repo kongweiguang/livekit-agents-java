@@ -119,9 +119,12 @@ public final class ParticipantAudioOutput implements AudioOutput {
     private PlaybackSegment currentSegment = new PlaybackSegment(0, 0, 0);
     private final ReplayableAudioBuffer replayBuffer;
     private final ArrayDeque<Cmd> pending = new ArrayDeque<>();
+    private final ArrayDeque<QueuedNativeFrame> nativeQueue = new ArrayDeque<>();
     private final Set<CaptureOp> activeCaptures = new HashSet<>();
     private final List<NativeCapture> inFlight = new ArrayList<>();
     private final List<SegmentWaitEntry> segmentWaiters = new ArrayList<>();
+    private boolean pumping;
+    private boolean rearmWaitersWhenReplayDrains;
     private long generationSubmittedSamples;
     private long generationCapturedSamples;
     private long generationBaseSegmentSamples;
@@ -623,6 +626,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
                 pending.pollFirst().fail(cause);
             }
         }
+        nativeQueue.clear();
+        rearmWaitersWhenReplayDrains = false;
         for (CaptureOp capture : List.copyOf(activeCaptures)) {
             completeCapture(capture, cause);
         }
@@ -688,7 +693,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
 
     /** Routes an audio operation through the owner FIFO or executes it immediately. */
     private void submitOnOwner(Cmd op) {
-        if (!subscribedFlag || state != State.ACTIVE || paused) {
+        if (!subscribedFlag || state != State.ACTIVE || paused
+                || !inFlight.isEmpty() || !nativeQueue.isEmpty()) {
             pending.addLast(op);
         } else {
             executeAudioOp(op);
@@ -703,10 +709,50 @@ public final class ParticipantAudioOutput implements AudioOutput {
         }
     }
 
-    private void drainPending() {
-        while (!closing && subscribedFlag && state == State.ACTIVE && !paused
-                && !pending.isEmpty()) {
-            executeAudioOp(pending.pollFirst());
+    /**
+     * Strictly serializes native {@code AudioSource.captureFrame} calls so at most one capture is
+     * in flight at a time, matching LiveKit FFI's single-slot backpressure contract.
+     */
+    private void pumpAndDrain() {
+        if (pumping) {
+            return;
+        }
+        pumping = true;
+        try {
+            while (!closing && subscribedFlag && state == State.ACTIVE && !paused) {
+                if (inFlight.isEmpty() && !nativeQueue.isEmpty()) {
+                    QueuedNativeFrame next = nativeQueue.pollFirst();
+                    if (next.capture != null
+                            && (next.capture.done || isCaptureGenerationRevoked(next.capture))) {
+                        if (!next.capture.done) {
+                            next.capture.remaining--;
+                            if (next.capture.remaining == 0) {
+                                completeCapture(
+                                        next.capture,
+                                        next.capture.failure != null
+                                                ? next.capture.failure
+                                                : revokedGeneration());
+                            }
+                        }
+                        continue;
+                    }
+                    dispatchNativeFrame(next);
+                    continue;
+                }
+                if (!inFlight.isEmpty() || !nativeQueue.isEmpty()) {
+                    break;
+                }
+                if (rearmWaitersWhenReplayDrains) {
+                    rearmWaitersWhenReplayDrains = false;
+                    rearmPausedWaiters();
+                }
+                if (pending.isEmpty()) {
+                    break;
+                }
+                executeAudioOp(pending.pollFirst());
+            }
+        } finally {
+            pumping = false;
         }
     }
 
@@ -770,7 +816,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
                 if (!subscribedFlag) {
                     subscribedFlag = true;
                     subscribed.complete(null);
-                    drainPending();
+                    pumpAndDrain();
                 }
             })));
         } catch (Throwable startFailure) {
@@ -819,36 +865,40 @@ public final class ParticipantAudioOutput implements AudioOutput {
         try {
             List<AudioFrame> frames =
                     capture.flush ? pipeline.flush() : pipeline.push(capture.frame);
+            int queuedCount = 0;
             for (AudioFrame frame : frames) {
-                if (closing) {
-                    completeCapture(capture, closedCancellation());
-                    return;
+                if (frame.samplesPerChannel() <= 0) {
+                    continue;
                 }
-                if (isCaptureGenerationRevoked(capture)) {
-                    completeCapture(capture, revokedGeneration());
-                    return;
+                if (source == null) {
+                    throw new IllegalStateException("Audio source is not published");
                 }
-                submitFrame(capture, frame, true);
+                capture.remaining++;
+                nativeQueue.addLast(new QueuedNativeFrame(capture, frame, true));
+                queuedCount++;
             }
-            if (capture.remaining == 0) {
+            if (queuedCount == 0 && capture.remaining == 0) {
                 completeCapture(capture, capture.failure);
+                return;
             }
+            updateQueuedDuration();
+            pumpAndDrain();
         } catch (Throwable failure) {
             completeCapture(capture, Exceptions.unwrap(failure));
         }
     }
 
     /** Counts success only on native completion so failed captures never advance the playhead. */
-    private void submitFrame(CaptureOp capture, AudioFrame frame, boolean recordInSegment) {
+    private void dispatchNativeFrame(QueuedNativeFrame item) {
+        AudioFrame frame = item.frame;
         if (frame.samplesPerChannel() == 0) {
             return;
         }
         if (source == null) {
             throw new IllegalStateException("Audio source is not published");
         }
-        if (capture != null) {
-            capture.remaining++;
-        }
+        CaptureOp capture = item.capture;
+        boolean recordInSegment = item.recordInSegment;
         long samples = frame.samplesPerChannel();
         generationCapturedSamples += samples;
         ReplayableAudioBuffer.Slot replaySlot = recordInSegment ? replayBuffer.reserve(frame) : null;
@@ -873,6 +923,9 @@ public final class ParticipantAudioOutput implements AudioOutput {
                 immediateFailure = Exceptions.unwrap(failure);
             }
             settleNative(nativeCapture, immediateFailure);
+            if (capture != null && !capture.done && capture.remaining == 0) {
+                completeCapture(capture, capture.failure);
+            }
         } else {
             future.whenComplete((ignored, failure) -> enqueue(
                     Cmd.control(() -> handleNativeCompleted(nativeCapture, failure))));
@@ -936,6 +989,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
         }
         if (state == State.RECONCILING && inFlight.isEmpty()) {
             finishReconciliation();
+        } else if (state == State.ACTIVE && !paused && inFlight.isEmpty()) {
+            pumpAndDrain();
         }
     }
 
@@ -962,6 +1017,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
         while (!pending.isEmpty()) {
             pending.pollFirst().clear(played);
         }
+        nativeQueue.clear();
+        rearmWaitersWhenReplayDrains = false;
         paused = false;
         long oldGeneration = generation;
         generation++;
@@ -1059,6 +1116,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
 
         long played = snapshotSegmentPlayedSamples();
         replayBuffer.trimPlayedPrefix(played);
+        nativeQueue.removeIf(item -> !item.recordInSegment);
+        rearmWaitersWhenReplayDrains = false;
         paused = true;
         pausedSegmentSamples = played;
         generationBaseSegmentSamples = played;
@@ -1139,11 +1198,16 @@ public final class ParticipantAudioOutput implements AudioOutput {
 
         try {
             List<AudioFrame> unplayed = replayBuffer.sliceFrom(pausedSegmentSamples);
-            for (AudioFrame frame : unplayed) {
-                submitFrame(null, frame, false);
+            // Prepend in reverse so unplayed replay frames play strictly before unsent captures.
+            for (int i = unplayed.size() - 1; i >= 0; i--) {
+                AudioFrame frame = unplayed.get(i);
+                if (frame.samplesPerChannel() > 0) {
+                    nativeQueue.addFirst(new QueuedNativeFrame(null, frame, false));
+                }
             }
-            rearmPausedWaiters();
-            drainPending();
+            rearmWaitersWhenReplayDrains = !segmentWaiters.isEmpty();
+            updateQueuedDuration();
+            pumpAndDrain();
             future.complete(null);
         } catch (Throwable failure) {
             future.completeExceptionally(Exceptions.unwrap(failure));
@@ -1207,6 +1271,8 @@ public final class ParticipantAudioOutput implements AudioOutput {
         recoveryAttempt = 0;
         cancelSubscriberTimer();
         inFlight.clear();
+        nativeQueue.clear();
+        rearmWaitersWhenReplayDrains = false;
         AudioSourcePort oldCandidate = recoveryCandidateSource;
         recoveryCandidateSource = null;
         AudioSourcePort oldSource = source;
@@ -1324,7 +1390,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
                 // Verify subscription before accepting candidate or publishing its trackId.
                 subscription.join();
                 acceptRecoveredCandidate(recoveryEpoch, candidateSource, result, true);
-                drainPending();
+                pumpAndDrain();
             } else {
                 acceptRecoveredCandidate(recoveryEpoch, candidateSource, result, false);
                 scheduleSubscriberTimeout(recoveryEpoch, true);
@@ -1340,7 +1406,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
                             }
                             if (!subscribedFlag) {
                                 subscribedFlag = true;
-                                drainPending();
+                                pumpAndDrain();
                             }
                         })));
             }
@@ -1470,7 +1536,7 @@ public final class ParticipantAudioOutput implements AudioOutput {
             performResume(resume);
             return;
         }
-        drainPending();
+        pumpAndDrain();
     }
 
     private void handlePlayoutWait(CompletableFuture<PlaybackFinishedEvent> future) {
@@ -1632,10 +1698,20 @@ public final class ParticipantAudioOutput implements AudioOutput {
         }
         long segmentPlayed = currentSegment.relativePlayedSamples(globalPlayedSamples);
         long unplayedSamples = Math.max(
-                0L, (generationBaseSegmentSamples + generationCapturedSamples) - segmentPlayed);
+                0L,
+                (generationBaseSegmentSamples + generationCapturedSamples
+                        + pendingNativeQueueSamples()) - segmentPlayed);
         long nativeQueuedSamples = Math.max(0L, Math.round(queuedDurationSeconds * sampleRate));
         long effectiveSamples = Math.max(unplayedSamples, nativeQueuedSamples);
         segmentQueuedDurationNanos = durationOfSamples(effectiveSamples).toNanos();
+    }
+
+    private long pendingNativeQueueSamples() {
+        long samples = 0L;
+        for (QueuedNativeFrame item : nativeQueue) {
+            samples += item.frame.samplesPerChannel();
+        }
+        return samples;
     }
 
     private void completeClearedPlayouts(Throwable failure) {
@@ -1760,5 +1836,11 @@ public final class ParticipantAudioOutput implements AudioOutput {
             long samples,
             boolean recordInSegment,
             ReplayableAudioBuffer.Slot replaySlot) {
+    }
+
+    private record QueuedNativeFrame(
+            CaptureOp capture,
+            AudioFrame frame,
+            boolean recordInSegment) {
     }
 }

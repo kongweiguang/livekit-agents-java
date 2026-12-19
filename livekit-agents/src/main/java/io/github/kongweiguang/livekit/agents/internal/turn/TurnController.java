@@ -276,6 +276,36 @@ public final class TurnController implements AutoCloseable {
     }
 
     /**
+     * Records direct user text input (for example {@code lk.chat} or {@code generateReply(text)})
+     * without synthesizing {@link UserState#SPEAKING} or {@code UserInputTranscribed} events.
+     *
+     * <p>LiveKit frontends already display their own outgoing chat messages; emitting a synthetic
+     * STT transcript for typed text would echo duplicates back over {@code lk.transcription}.
+     */
+    public void onTextInput(String text) {
+        ensureLoopAndOpen();
+        String cleaned = clean(text);
+        if (cleaned == null) {
+            return;
+        }
+        releaseLateFinalFence();
+        if (!isTurnActive()) {
+            openTurn(clock.instant(), false);
+        } else if (state == State.PAUSING || state == State.ENDPOINTING) {
+            speechRevision++;
+            cancelInFlightEot();
+            callbacks.onCancelSpeculative();
+            state = State.SPEAKING;
+        }
+        sawStartBoundary = true;
+        tracker.cancelEndpointing();
+        tracker.cancelEotTimeout();
+        tracker.cancelAway();
+        buffer.appendFinal(cleaned, speechRevision);
+        restartAwayTimer();
+    }
+
+    /**
      * Commits the buffered turn once and returns its text.
      *
      * <p>Automatic modes use {@link #completeTurn(String, boolean)} internally; MANUAL mode commits
@@ -644,15 +674,21 @@ public final class TurnController implements AutoCloseable {
     }
 
     private void openTurn(Instant speechStartTime) {
+        openTurn(speechStartTime, true);
+    }
+
+    private void openTurn(Instant speechStartTime, boolean voiceSpeech) {
         resetTurnState();
         turnId++;
         speechRevision++;
         state = State.SPEAKING;
         sawStartBoundary = false;
         tracker.cancelAway();
-        transitionUserState(UserState.SPEAKING);
-        if (mode != TurnMode.MANUAL) {
-            endpointingPolicy.onUserSpeechStart(speechStartTime, false);
+        if (voiceSpeech) {
+            transitionUserState(UserState.SPEAKING);
+            if (mode != TurnMode.MANUAL) {
+                endpointingPolicy.onUserSpeechStart(speechStartTime, false);
+            }
         }
     }
 

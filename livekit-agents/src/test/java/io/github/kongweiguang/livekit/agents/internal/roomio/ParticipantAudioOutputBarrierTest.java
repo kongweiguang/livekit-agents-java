@@ -737,22 +737,33 @@ class ParticipantAudioOutputBarrierTest {
         short[] pcmB = rampPcm(960, 960);
         output.captureFrame(AudioFrame.fromPcm16(pcmA, 48_000, 1));
         output.captureFrame(AudioFrame.fromPcm16(pcmB, 48_000, 1));
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-        while (transport.source.frames.size() < 2 && System.nanoTime() < deadline) {
+        // Strict single-in-flight serialization holds B until A settles.
+        long waitA = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        while (transport.source.frames.size() < 1 && System.nanoTime() < waitA) {
+            Thread.onSpinWait();
+        }
+        assertThat(transport.source.frames).hasSize(1);
+        // Keep native queue full before completing A so releasePlayhead sees 0 played samples.
+        transport.source.queuedDuration = 1920.0 / 48_000.0;
+        futureA.complete(null);
+        long waitB = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        while (transport.source.frames.size() < 2 && System.nanoTime() < waitB) {
             Thread.onSpinWait();
         }
         assertThat(transport.source.frames).hasSize(2);
-
-        // Complete B before A!
         futureB.complete(null);
-        futureA.complete(null);
-        // Pause at 0 played samples so replay returns both A and B.
-        transport.source.queuedDuration = 1920.0 / 48_000.0;
+        // Pause at 0 played samples so replay returns both A and B in submission order.
         PlaybackFinishedEvent paused = output.pausePlayout().get(1, TimeUnit.SECONDS);
         assertThat(paused.playedSamples()).isZero();
 
         int framesBeforeResume = transport.source.frames.size();
         output.resumePlayout().get(1, TimeUnit.SECONDS);
+        // Wait for both serialized replay captures to complete.
+        long waitReplay = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        while (transport.source.frames.size() < framesBeforeResume + 2
+                && System.nanoTime() < waitReplay) {
+            Thread.onSpinWait();
+        }
         List<AudioFrame> replayed = transport.source.frames.subList(
                 framesBeforeResume, transport.source.frames.size());
         short[] replayedPcm = flatten(replayed);
@@ -959,6 +970,72 @@ class ParticipantAudioOutputBarrierTest {
         assertThat(flatten(buffer.sliceFrom(4))).containsExactly(200, 201, 202, 203);
     }
 
+    /**
+     * Regression for live native FFI {@code InvalidState - failed to capture frame}:
+     * LiveKit's AudioSource allows only serialized capture admission across sliced bursts,
+     * pre-subscription backlog drains, and pause/resume replays.
+     */
+    @Test
+    void nativeCapturesAreStrictlySerializedAcrossBurstPreSubscriptionAndReplay() throws Exception {
+        // 1. Single 600 ms frame (30 x 20 ms slices) + waitForPlayout().
+        FakeTransport burstTransport = new FakeTransport();
+        burstTransport.source.enforceSingleInFlight = true;
+        ParticipantAudioOutput burstOutput = new ParticipantAudioOutput(
+                burstTransport, RoomOptions.defaults());
+        burstOutput.start().get(1, TimeUnit.SECONDS);
+        burstOutput.captureFrame(frame(28_800)).get(5, TimeUnit.SECONDS);
+        PlaybackFinishedEvent burstDone = burstOutput.waitForPlayout().get(5, TimeUnit.SECONDS);
+        assertThat(burstTransport.source.maxInFlight.get()).isEqualTo(1);
+        assertThat(burstTransport.source.frames).hasSize(30);
+        assertThat(burstOutput.submittedSamples()).isEqualTo(28_800L);
+        assertThat(burstDone.playedSamples()).isEqualTo(28_800L);
+        assertThat(burstDone.interrupted()).isFalse();
+        burstOutput.close();
+
+        // 2. 20 frames queued before remote subscription.
+        FakeTransport preSubTransport = new FakeTransport();
+        preSubTransport.source.enforceSingleInFlight = true;
+        CompletableFuture<Void> subGate = new CompletableFuture<>();
+        preSubTransport.subscription = subGate;
+        ParticipantAudioOutput preSubOutput = new ParticipantAudioOutput(
+                preSubTransport, RoomOptions.defaults());
+        preSubOutput.start();
+        List<CompletableFuture<Void>> preSubCaptures = new java.util.ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            preSubCaptures.add(preSubOutput.captureFrame(frame(960)));
+        }
+        assertThat(preSubTransport.source.frames).isEmpty();
+        subGate.complete(null);
+        CompletableFuture.allOf(preSubCaptures.toArray(new CompletableFuture[0]))
+                .get(5, TimeUnit.SECONDS);
+        assertThat(preSubTransport.source.maxInFlight.get()).isEqualTo(1);
+        assertThat(preSubTransport.source.frames).hasSize(20);
+        assertThat(preSubOutput.submittedSamples()).isEqualTo(19_200L);
+        preSubOutput.close();
+
+        // 3. Pause mid-segment then resume with multiple unplayed frames.
+        FakeTransport replayTransport = new FakeTransport();
+        replayTransport.source.enforceSingleInFlight = true;
+        replayTransport.source.queuedDuration = 0.080; // 4 unplayed 20 ms frames out of 5.
+        ParticipantAudioOutput replayOutput = new ParticipantAudioOutput(
+                replayTransport, RoomOptions.defaults());
+        replayOutput.start().get(1, TimeUnit.SECONDS);
+        replayOutput.captureFrame(AudioFrame.fromPcm16(rampPcm(0, 4_800), 48_000, 1))
+                .get(5, TimeUnit.SECONDS);
+        CompletableFuture<PlaybackFinishedEvent> playoutWait = replayOutput.waitForPlayout();
+        PlaybackFinishedEvent paused = replayOutput.pausePlayout().get(2, TimeUnit.SECONDS);
+        assertThat(paused.playedSamples()).isEqualTo(960L);
+        assertThat(playoutWait).isNotDone();
+        int framesBeforeResume = replayTransport.source.frames.size();
+        replayOutput.resumePlayout().get(2, TimeUnit.SECONDS);
+        PlaybackFinishedEvent resumedDone = playoutWait.get(5, TimeUnit.SECONDS);
+        assertThat(replayTransport.source.maxInFlight.get()).isEqualTo(1);
+        assertThat(replayTransport.source.frames.size() - framesBeforeResume).isEqualTo(4);
+        assertThat(resumedDone.playedSamples()).isEqualTo(4_800L);
+        assertThat(resumedDone.interrupted()).isFalse();
+        replayOutput.close();
+    }
+
     private static AudioFrame frame(int samples) {
         return AudioFrame.fromPcm16(new short[samples], 48_000, 1);
     }
@@ -1062,16 +1139,38 @@ class ParticipantAudioOutputBarrierTest {
         private final CountDownLatch firstCapture = new CountDownLatch(1);
         private final CountDownLatch firstClearEntered = new CountDownLatch(1);
         private final AtomicBoolean closed = new AtomicBoolean();
+        private final AtomicInteger activeInFlight = new AtomicInteger();
+        private final AtomicInteger maxInFlight = new AtomicInteger();
+        private volatile boolean enforceSingleInFlight;
         private volatile CountDownLatch clearGate;
         private volatile double queuedDuration;
 
         @Override
         public CompletableFuture<Void> captureFrame(AudioFrame frame) {
+            int inFlightNow = activeInFlight.incrementAndGet();
+            maxInFlight.accumulateAndGet(inFlightNow, Math::max);
             frames.add(frame);
             events.add("capture:" + frame.samplesPerChannel());
             firstCapture.countDown();
+            if (enforceSingleInFlight && inFlightNow > 1) {
+                activeInFlight.decrementAndGet();
+                return CompletableFuture.failedFuture(new IllegalStateException(
+                        "InvalidState - failed to capture frame (inFlight=" + inFlightNow + ")"));
+            }
             CompletableFuture<Void> result = captureResults.poll();
-            return result == null ? CompletableFuture.completedFuture(null) : result;
+            if (result != null) {
+                return result.whenComplete((ignored, err) -> activeInFlight.decrementAndGet());
+            }
+            if (enforceSingleInFlight) {
+                CompletableFuture<Void> async = new CompletableFuture<>();
+                CompletableFuture.delayedExecutor(2, TimeUnit.MILLISECONDS).execute(() -> {
+                    activeInFlight.decrementAndGet();
+                    async.complete(null);
+                });
+                return async;
+            }
+            activeInFlight.decrementAndGet();
+            return CompletableFuture.completedFuture(null);
         }
 
         @Override

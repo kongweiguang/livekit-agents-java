@@ -398,7 +398,7 @@ public final class PipelineEngine implements TurnEngine {
     @Override
     public void onUserTextInput(String text) {
         ensureLoopAndOpen();
-        controller.onManualTranscript(Objects.requireNonNull(text, "text"), "auto");
+        controller.onTextInput(Objects.requireNonNull(text, "text"));
     }
 
     /** Commits one buffered turn preserving its monotonic {@code turnId}. */

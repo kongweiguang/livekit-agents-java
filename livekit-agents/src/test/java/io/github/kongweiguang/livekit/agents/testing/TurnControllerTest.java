@@ -237,6 +237,19 @@ class TurnControllerTest {
     }
 
     @Test
+    void textInputCommitsWithoutSpeakingStateOrSyntheticTranscriptEcho() {
+        controller = controller(TurnMode.AUTO, endpointing(100, 500, 200), true, 10_000);
+        onLoop(() -> controller.onTextInput("hello from chat"));
+        assertThat(recorder.transcripts).isEmpty();
+        assertThat(recorder.states).doesNotContain(UserState.SPEAKING);
+
+        Optional<String> committed = onLoop(() -> controller.commitUserTurn());
+        assertThat(committed).contains("hello from chat");
+        assertThat(recorder.transcripts).isEmpty();
+        assertThat(recorder.states).doesNotContain(UserState.SPEAKING);
+    }
+
+    @Test
     void b01AutoBoundaryEventsNeverOverwriteDetectedLanguageAndSkippedEotIsReported() {
         AtomicReference<EotPredictionRequest> lastReq = new AtomicReference<>();
         controller = eotController(

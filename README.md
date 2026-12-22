@@ -13,9 +13,10 @@
 
 `livekit-agents-java` runs the realtime voice path in-process on virtual threads — no Python
 sidecar, no `--enable-preview`, and no provider lock-in. ASR and TTS are small SPIs. External Agent
-frameworks such as **AgentScope Java**, **Spring AI**, or **LangChain4j** keep ownership of their
-model, tools, memory, and ReAct loop, and plug into the voice runtime through a one-lambda streaming
-bridge: `Llm.of(...)`, `AsyncStream.channel(...)`, and streaming `session.say(AsyncStream<String>)`.
+frameworks such as **[Ja](https://github.com/kongweiguang/Ja)**, **AgentScope Java**,
+**Spring AI**, or **LangChain4j** keep ownership of their model, tools, memory, and ReAct loop, and
+plug into the voice runtime through a one-lambda streaming bridge: `Llm.of(...)`,
+`AsyncStream.channel(...)`, and streaming `session.say(AsyncStream<String>)`.
 
 The `livekit-agents` core has **zero third-party runtime dependencies beyond `livekit-rtc` and
 `slf4j-api`**. Optional companion modules add a bundled **Silero VAD v5** ONNX model and a local
@@ -38,7 +39,7 @@ streaming audio end-of-turn detector backed by **Smart Turn v3** (`smart-turn-v3
 
 ```mermaid
 flowchart TB
-    subgraph External["External Agent Framework (AgentScope Java / Spring AI / LangChain4j)"]
+    subgraph External["External Agent Framework (Ja / AgentScope Java / Spring AI / LangChain4j)"]
         AgentLogic["Tools · Memory · ReAct loop"]
         Bridge["Plain Llm bridge (no SpeculativeLlm -> zero speculative side effects)"]
     end
@@ -573,6 +574,11 @@ wsl -d Ubuntu-22.04 -- bash -lc "livekit-server --dev --bind 0.0.0.0"
 - **Release** (`.github/workflows/publish.yml`) runs for `v*` tags or manual dispatch (dry-run by
   default), verifies tag/POM alignment, rejects `-SNAPSHOT`, deploys signed artifacts with `-Possrh`,
   and creates a GitHub Release.
+
+## Related Projects
+
+- **[Ja](https://github.com/kongweiguang/Ja)** ([Docs](https://kongweiguang.github.io/ja-docs/)) — Minimal, pure Java 21 backend AI Agent framework (dual-loop runtime, tree sessions, HITL approvals, structured outputs, MCP & Skills) that pairs naturally with `livekit-agents-java` over the `Llm.of(...)` streaming bridge.
+- **[livekit-java](https://github.com/kongweiguang/livekit-java)** — Underlying JDK 21 LiveKit Realtime SDK (`livekit-rtc`) built directly on official Rust `livekit-ffi` via JNA.
 
 ## License
 

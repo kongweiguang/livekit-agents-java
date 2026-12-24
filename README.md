@@ -2,18 +2,19 @@
 
 # livekit-agents-java
 
-[![CI](https://github.com/kongweiguang/livekit-agents-java/actions/workflows/ci.yml/badge.svg)](https://github.com/kongweiguang/livekit-agents-java/actions/workflows/ci.yml)
+[![OpenJa](https://img.shields.io/badge/Community-OpenJa-06D6E8.svg)](https://github.com/open-ja)
+[![CI](https://github.com/open-ja/livekit-agents-java/actions/workflows/ci.yml/badge.svg)](https://github.com/open-ja/livekit-agents-java/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.kongweiguang/livekit-agents.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.kongweiguang/livekit-agents)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#requirements)
-[![livekit-rtc](https://img.shields.io/badge/livekit--rtc-0.1.2-blue.svg)](https://github.com/kongweiguang/livekit-java/releases/tag/v0.1.2)
+[![livekit-rtc](https://img.shields.io/badge/livekit--rtc-0.1.2-blue.svg)](https://github.com/open-ja/livekit-java/releases/tag/v0.1.2)
 [![Core Runtime Deps](https://img.shields.io/badge/Core%20runtime%20deps-2-blue.svg)](#requirements)
 
 **A minimal, vendor-neutral Realtime Voice Workflow Runtime for Java 21.**
 
 `livekit-agents-java` runs the realtime voice path in-process on virtual threads — no Python
 sidecar, no `--enable-preview`, and no provider lock-in. ASR and TTS are small SPIs. External Agent
-frameworks such as **[Ja](https://github.com/kongweiguang/Ja)**, **AgentScope Java**,
+frameworks such as **[Ja](https://github.com/open-ja/ja)**, **AgentScope Java**,
 **Spring AI**, or **LangChain4j** keep ownership of their model, tools, memory, and ReAct loop, and
 plug into the voice runtime through a one-lambda streaming bridge: `Llm.of(...)`,
 `AsyncStream.channel(...)`, and streaming `session.say(AsyncStream<String>)`.
@@ -577,8 +578,9 @@ wsl -d Ubuntu-22.04 -- bash -lc "livekit-server --dev --bind 0.0.0.0"
 
 ## Related Projects
 
-- **[Ja](https://github.com/kongweiguang/Ja)** ([Docs](https://kongweiguang.github.io/ja-docs/)) — Minimal, pure Java 21 backend AI Agent framework (dual-loop runtime, tree sessions, HITL approvals, structured outputs, MCP & Skills) that pairs naturally with `livekit-agents-java` over the `Llm.of(...)` streaming bridge.
-- **[livekit-java](https://github.com/kongweiguang/livekit-java)** — Underlying JDK 21 LiveKit Realtime SDK (`livekit-rtc`) built directly on official Rust `livekit-ffi` via JNA.
+- **[OpenJa（「驾」）](https://github.com/open-ja)** — Pure Java 21 AI Agent & Realtime Voice open-source community.
+- **[ja](https://github.com/open-ja/ja)** ([Docs](https://open-ja.github.io/ja-docs/)) — Minimal, pure Java 21 backend AI Agent framework (dual-loop runtime, tree sessions, HITL approvals, structured outputs, MCP & Skills) that pairs naturally with `livekit-agents-java` over the `Llm.of(...)` streaming bridge.
+- **[livekit-java](https://github.com/open-ja/livekit-java)** — Underlying JDK 21 LiveKit Realtime SDK (`livekit-rtc`) built directly on official Rust `livekit-ffi` via JNA.
 
 ## License
 
